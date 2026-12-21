@@ -15,7 +15,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List
 
-from canx_sdk import Context, EcuNode, ReceivedFrame, decode_sysvar
+from canx_sdk import Context, EcuNode, ReceivedFrame, _apply_local_sysvar, decode_sysvar
 
 
 class RunningNode:
@@ -96,7 +96,7 @@ class CanxWorker:
         elif mtype == "sysvar_changed":
             name = msg["name"]
             val = decode_sysvar(msg["value"])
-            self.sysvars[name] = val
+            _apply_local_sysvar(self.sysvars, name, val)
             await self.dispatch_sysvar(name, val)
         elif mtype == "run_automation":
             asyncio.create_task(self.run_automation_script(msg))

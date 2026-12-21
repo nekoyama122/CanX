@@ -73,10 +73,20 @@ pub fn generate_python_stubs(
     } else {
         for sv in sysvars {
             let ident = sanitize_ident(&sv.name.replace("::", "_"));
+            let grp = sv.effective_group();
             sv_code.push_str(&format!(
-                "    {}: SysVarRef  # {} ({})\n",
-                ident, sv.name, sv.unit
+                "    {}: SysVarRef  # [{}] {} ({})\n",
+                ident, grp, sv.name, sv.unit
             ));
+            if let canx_core::SysVarValue::Struct(ref map) = sv.value {
+                for field_name in map.keys() {
+                    let f_ident = sanitize_ident(&format!("{}_{}", ident, field_name));
+                    sv_code.push_str(&format!(
+                        "    {}: SysVarRef  # [{}] {}.{}\n",
+                        f_ident, grp, sv.name, field_name
+                    ));
+                }
+            }
         }
     }
     fs::write(stubs_dir.join("sysvars.pyi"), sv_code)?;

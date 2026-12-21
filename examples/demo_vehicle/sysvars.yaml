@@ -1,4 +1,5 @@
 - name: Test::MuteBMS
+  group: FaultInjection
   value:
     type: bool
     value: false
@@ -10,6 +11,7 @@
   min: null
   max: null
 - name: Test::OverrideSOC
+  group: FaultInjection
   value:
     type: float
     value: 80.0
@@ -21,6 +23,7 @@
   min: 0.0
   max: 100.0
 - name: Vehicle::Charging
+  group: Vehicle
   value:
     type: bool
     value: false
@@ -32,6 +35,7 @@
   min: null
   max: null
 - name: Vehicle::ThrottlePct
+  group: Vehicle
   value:
     type: float
     value: 35.0
@@ -42,3 +46,60 @@
   description: Driver accelerator pedal position (0-100%)
   min: 0.0
   max: 100.0
+- name: Powertrain::MotorState
+  group: Powertrain
+  value:
+    type: struct
+    value:
+      enabled:
+        type: bool
+        value: true
+      rpm:
+        type: int
+        value: 2400
+      temp_c:
+        type: float
+        value: 46.5
+      torque_nm:
+        type: float
+        value: 120.0
+  initial_value:
+    type: struct
+    value:
+      enabled:
+        type: bool
+        value: true
+      rpm:
+        type: int
+        value: 2400
+      temp_c:
+        type: float
+        value: 46.5
+      torque_nm:
+        type: float
+        value: 120.0
+  unit: ''
+  description: Motor live operating struct (accessible in all modules via Powertrain::MotorState.<field>)
+  min: null
+  max: null
+  fields:
+    - name: enabled
+      unit: ''
+      description: Inverter enable status
+      min: null
+      max: null
+    - name: rpm
+      unit: rpm
+      description: Target/actual motor speed
+      min: 0.0
+      max: 12000.0
+    - name: temp_c
+      unit: °C
+      description: Stator temperature
+      min: -40.0
+      max: 180.0
+    - name: torque_nm
+      unit: Nm
+      description: Motor torque
+      min: -300.0
+      max: 300.0

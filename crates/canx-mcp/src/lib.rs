@@ -22,6 +22,13 @@ pub trait McpBackend: Send + Sync + 'static {
     fn get_dbc_summary(&self, bus_id: Option<&str>) -> Value;
     fn get_sysvars_json(&self) -> Value;
     fn set_sysvar(&self, name: &str, value: Value) -> Result<Value, String>;
+    fn define_sysvar(&self, args: Value) -> Result<Value, String>;
+    fn remove_sysvar(&self, name: &str) -> Result<Value, String>;
+    fn add_topology_node(&self, args: Value) -> Result<Value, String>;
+    fn update_topology_node(&self, args: Value) -> Result<Value, String>;
+    fn delete_topology_node(&self, node_id: &str) -> Result<Value, String>;
+    fn connect_topology_nodes(&self, args: Value) -> Result<Value, String>;
+    fn disconnect_topology_edge(&self, args: Value) -> Result<Value, String>;
     fn control_measurement(&self, action: &str) -> BoxFuture<'_, Result<Value, String>>;
     fn send_frame(
         &self,
@@ -210,11 +217,41 @@ async fn dispatch_tool_call(
     let allow_real = backend.is_safe_mode_unlocked();
     let tool_res: Result<Value, String> = match name {
         "topology_get" => Ok(backend.get_topology_json()),
+        "topology_add_node" => backend.add_topology_node(args),
+        "topology_update_node" => backend.update_topology_node(args),
+        "topology_delete_node" => {
+            let node_id = args.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+            backend.delete_topology_node(node_id)
+        }
+        "topology_connect" => backend.connect_topology_nodes(args),
+        "topology_disconnect" => backend.disconnect_topology_edge(args),
         "dbc_inspect" => {
             let bus_id = args.get("bus_id").and_then(|v| v.as_str());
             Ok(backend.get_dbc_summary(bus_id))
         }
-        "sysvar_list" => Ok(backend.get_sysvars_json()),
+        "sysvar_list" => {
+            let filter_group = args.get("group").and_then(|v| v.as_str());
+            let all = backend.get_sysvars_json();
+            if let Some(grp) = filter_group {
+                if let Some(arr) = all.as_array() {
+                    let filtered: Vec<Value> = arr
+                        .iter()
+                        .filter(|v| v.get("group").and_then(|g| g.as_str()) == Some(grp))
+                        .cloned()
+                        .collect();
+                    Ok(json!({ "group": grp, "sysvars": filtered }))
+                } else {
+                    Ok(all)
+                }
+            } else {
+                Ok(all)
+            }
+        }
+        "sysvar_define" => backend.define_sysvar(args),
+        "sysvar_remove" => {
+            let var_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            backend.remove_sysvar(var_name)
+        }
         "sysvar_set" => {
             let var_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let val = args.get("value").cloned().unwrap_or(Value::Null);
@@ -284,8 +321,84 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "topology_get",
-            "description": "Get the full CanX visual topology (CAN Channels, Live/Replay CAN Buses, ECU Scripts, Automation Scripts, Trace, Scope, LogReplay).",
+            "description": "Get the full CanX visual topology (CAN Channels, Live/Replay CAN Buses, ECU Scripts, Automation Scripts, Trace, Scope, LogReplay, Custom Modules, and edges).",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "topology_add_node",
+            "description": "Create a new module on the live CanX canvas (ECU Network Node, Automation Testcase, Custom Module, CAN Bus, CAN Channel, Trace, Oscilloscope, Log Replay). Optionally write Python/HTML code and connect it to a CAN bus in one call; updates the UI immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["ecu_node", "automation_script", "custom_module", "can_bus", "can_channel", "trace", "oscilloscope", "log_replay"]
+                    },
+                    "name": { "type": "string", "description": "Display name of the module (e.g. 'OBC_Sim', 'Test_OverTemp')" },
+                    "id": { "type": "string", "description": "Optional unique node ID (auto-generated if omitted)" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "config": { "type": "object", "description": "Optional kind-specific config overrides (script_path, ports, panel_widgets, ui_mode, bitrate, mode, etc.)" },
+                    "script_code": { "type": "string", "description": "Optional Python source code to write to the module's script_path (for ecu_node, automation_script, custom_module)" },
+                    "html_code": { "type": "string", "description": "Optional HTML/CSS/JS source code to write to a custom_module's ui/index.html" },
+                    "connect_to_bus": { "type": "string", "description": "Optional CAN bus node_id to connect this new module to immediately" }
+                },
+                "required": ["kind", "name"]
+            }
+        },
+        {
+            "name": "topology_update_node",
+            "description": "Update an existing module's name, position, config (e.g. DBCs, bitrate, custom module ports/widgets, enabled), and optionally overwrite its script_code or html_code. Updates the live UI immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "config": { "type": "object" },
+                    "script_code": { "type": "string" },
+                    "html_code": { "type": "string" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "topology_delete_node",
+            "description": "Delete a module and all edges connected to it from the live topology.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "topology_connect",
+            "description": "Connect two modules (module <-> CAN Bus or CustomModule <-> CustomModule peer ports). Enforces Replay Bus anti-conflict & port compatibility rules.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "target": { "type": "string" },
+                    "source_handle": { "type": "string", "description": "Optional custom module port id or name" },
+                    "target_handle": { "type": "string", "description": "Optional custom module port id or name" }
+                },
+                "required": ["source", "target"]
+            }
+        },
+        {
+            "name": "topology_disconnect",
+            "description": "Remove a wire/edge from the topology by edge_id or by (source, target) pair.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "edge_id": { "type": "string" },
+                    "source": { "type": "string" },
+                    "target": { "type": "string" }
+                }
+            }
         },
         {
             "name": "dbc_inspect",
@@ -299,16 +412,57 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sysvar_list",
-            "description": "List all global System Variables (SysVars) and their live values.",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "sysvar_set",
-            "description": "Update a global System Variable value (notifies Python nodes, Scope, and UI).",
+            "description": "List all global System Variables (including groups and struct fields) and their live values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string" },
+                    "group": { "type": "string", "description": "Optional group name filter" }
+                }
+            }
+        },
+        {
+            "name": "sysvar_define",
+            "description": "Create or edit a global System Variable (supports groups and nested struct types). Immediately syncs to all modules, Python stubs, and UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "old_name": { "type": "string", "description": "Optional existing variable name when renaming/editing" },
+                    "name": { "type": "string", "description": "Variable name, e.g. 'Powertrain::MotorState' or 'Test::TargetSpeed'" },
+                    "group": { "type": "string", "description": "Logical group name, e.g. 'Powertrain', 'Vehicle', 'FaultInjection'" },
+                    "type": { "type": "string", "enum": ["int", "float", "bool", "string", "bytes", "struct"] },
+                    "value": { "description": "Current value (scalar or JSON object for struct)" },
+                    "initial_value": { "description": "Optional initial value (defaults to value)" },
+                    "unit": { "type": "string" },
+                    "description": { "type": "string" },
+                    "min": { "type": "number" },
+                    "max": { "type": "number" },
+                    "fields": {
+                        "type": "array",
+                        "description": "Optional metadata for struct fields: [{ name, unit, description, min, max }]",
+                        "items": { "type": "object" }
+                    }
+                },
+                "required": ["name", "value"]
+            }
+        },
+        {
+            "name": "sysvar_remove",
+            "description": "Delete a global System Variable by name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "sysvar_set",
+            "description": "Update a global System Variable value or a single struct member via dot-path (e.g. 'Powertrain::MotorState.rpm'). Notifies all Python nodes, Scope, Custom Modules, and UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "SysVar name or struct dot-path (e.g. 'Powertrain::MotorState.rpm')" },
                     "value": {}
                 },
                 "required": ["name", "value"]

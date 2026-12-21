@@ -68,6 +68,8 @@ pub struct CanxEngine {
     pub mcp_url: RwLock<String>,
     pub node_logs: RwLock<Vec<NodeLogEvent>>,
     pub custom_events: broadcast::Sender<CustomModuleEvent>,
+    pub project_events: broadcast::Sender<CanxProject>,
+    pub sysvar_events: broadcast::Sender<()>,
     pub port_values: RwLock<HashMap<(String, String), Value>>,
     pub module_ui_states: RwLock<HashMap<String, Value>>,
     pub latest_signals: RwLock<HashMap<String, f64>>,
@@ -84,6 +86,8 @@ impl CanxEngine {
         let sysvars = Arc::new(SysVarStore::new());
         load_sysvars_file(&project_root, &sysvars);
         let (custom_events, _) = broadcast::channel(512);
+        let (project_events, _) = broadcast::channel(128);
+        let (sysvar_events, _) = broadcast::channel(128);
 
         let engine = Arc::new(Self {
             project_root: RwLock::new(project_root),
@@ -100,6 +104,8 @@ impl CanxEngine {
             mcp_url: RwLock::new(String::new()),
             node_logs: RwLock::new(Vec::new()),
             custom_events,
+            project_events,
+            sysvar_events,
             port_values: RwLock::new(HashMap::new()),
             module_ui_states: RwLock::new(HashMap::new()),
             latest_signals: RwLock::new(HashMap::new()),
@@ -128,15 +134,16 @@ impl CanxEngine {
             }
         });
 
-        // 2. SysVar change -> Scope recording + Python Worker forwarding
+        // 2. SysVar change -> Scope recording (including nested Struct numeric fields!) + Python Worker + UI broadcast
         let eng_sv = self.clone();
         tokio::spawn(async move {
             let mut rx = eng_sv.sysvars.subscribe();
             while let Ok(ev) = rx.recv().await {
-                if let Some(num) = ev.value.as_f64() {
-                    let key = format!("sysvar::{}", ev.name);
+                for (path, num) in ev.value.flatten_numeric(&ev.name) {
+                    let key = format!("sysvar::{}", path);
                     eng_sv.scope.push(&key, ev.timestamp_us, num);
                 }
+                let _ = eng_sv.sysvar_events.send(());
                 if let Some(ref bridge) = *eng_sv.py_bridge.lock().await {
                     bridge.send(CoreToPyMessage::SysVarChanged {
                         name: ev.name,
@@ -333,6 +340,7 @@ impl CanxEngine {
         drop(proj);
         self.reload_all_replays();
         let _ = self.save_project();
+        let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
 
@@ -357,6 +365,7 @@ impl CanxEngine {
         self.reload_all_replays();
         self.sync_stubs();
         let _ = self.save_project();
+        let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
 
@@ -368,6 +377,7 @@ impl CanxEngine {
         drop(proj);
         self.replays.write().remove(node_id);
         let _ = self.save_project();
+        let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
 
@@ -378,6 +388,7 @@ impl CanxEngine {
         drop(proj);
         self.reload_all_replays();
         let _ = self.save_project();
+        let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
 
@@ -1375,7 +1386,9 @@ impl CanxEngine {
             }
         }
         for sv in self.sysvars.list() {
-            keys.push(format!("sysvar::{}", sv.name));
+            for leaf in sv.value.leaf_paths(&sv.name) {
+                keys.push(format!("sysvar::{}", leaf));
+            }
         }
         keys.sort();
         keys
@@ -1437,20 +1450,444 @@ impl McpBackend for CanxEngine {
 
     fn set_sysvar(&self, name: &str, value: Value) -> Result<Value, String> {
         let sv = json_to_sysvar(value);
-        if self.sysvars.get(name).is_none() {
+        if self.sysvars.get(name).is_none() && !name.contains('.') {
             self.sysvars.define(SysVarDef {
                 name: name.to_string(),
+                group: String::new(),
                 value: sv.clone(),
                 initial_value: sv.clone(),
                 unit: String::new(),
                 description: "Defined via MCP".to_string(),
                 min: None,
                 max: None,
+                fields: Vec::new(),
             });
+            self.sync_stubs();
+            let _ = self.save_project();
+            let _ = self.sysvar_events.send(());
+        } else if self
+            .sysvars
+            .set(name, sv.clone(), self.now_us(), "mcp")
+            .is_none()
+            && self.sysvars.get(name).is_none()
+        {
+            return Err(format!("SysVar '{}' not found", name));
         } else {
-            self.sysvars.set(name, sv.clone(), self.now_us(), "mcp");
+            let _ = self.save_project();
+            let _ = self.sysvar_events.send(());
         }
         Ok(json!({ "name": name, "value": sv }))
+    }
+
+    fn define_sysvar(&self, args: Value) -> Result<Value, String> {
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing required 'name'")?
+            .to_string();
+        let old_name = args
+            .get("old_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let group = args
+            .get("group")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let type_hint = args.get("type").and_then(|v| v.as_str());
+        let raw_val = args.get("value").cloned().unwrap_or(Value::Null);
+        let raw_init = args
+            .get("initial_value")
+            .cloned()
+            .unwrap_or_else(|| raw_val.clone());
+
+        let value = json_to_sysvar_typed(raw_val, type_hint);
+        let initial_value = json_to_sysvar_typed(raw_init, type_hint);
+        let unit = args
+            .get("unit")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let description = args
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let min = args.get("min").and_then(|v| v.as_f64());
+        let max = args.get("max").and_then(|v| v.as_f64());
+        let fields: Vec<canx_core::SysVarFieldDef> = args
+            .get("fields")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        let def = SysVarDef {
+            name: name.clone(),
+            group,
+            value,
+            initial_value,
+            unit,
+            description,
+            min,
+            max,
+            fields,
+        }
+        .normalize();
+
+        if let Some(old) = old_name {
+            self.sysvars.update_def(old, def.clone(), self.now_us());
+        } else {
+            self.sysvars.define(def.clone());
+        }
+        self.sync_stubs();
+        let _ = self.save_project();
+        let _ = self.sysvar_events.send(());
+        Ok(serde_json::to_value(def).unwrap_or(Value::Null))
+    }
+
+    fn remove_sysvar(&self, name: &str) -> Result<Value, String> {
+        if name.trim().is_empty() {
+            return Err("Missing required 'name'".to_string());
+        }
+        let removed = self.sysvars.remove(name);
+        if !removed {
+            return Err(format!("SysVar '{}' not found", name));
+        }
+        self.sync_stubs();
+        let _ = self.save_project();
+        let _ = self.sysvar_events.send(());
+        Ok(json!({ "removed": true, "name": name }))
+    }
+
+    fn add_topology_node(&self, args: Value) -> Result<Value, String> {
+        let kind_str = args
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing required 'kind'")?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing required 'name'")?
+            .to_string();
+
+        let existing_count = self.project.read().nodes.len();
+        let id = args
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                let slug: String = name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                    .collect();
+                let short = &uuid::Uuid::new_v4().to_string()[..4];
+                format!("{}_{}_{}", kind_str, slug.trim_matches('_'), short)
+            });
+
+        let x = args
+            .get("x")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| 160.0 + ((existing_count % 4) as f64) * 230.0);
+        let y = args
+            .get("y")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| 80.0 + ((existing_count / 4) as f64) * 140.0);
+
+        let cfg_patch = args.get("config").cloned().unwrap_or_else(|| json!({}));
+        let script_code = args.get("script_code").and_then(|v| v.as_str());
+        let html_code = args.get("html_code").and_then(|v| v.as_str());
+
+        let node_kind = match kind_str {
+            "can_channel" => {
+                let mut base = serde_json::to_value(canx_core::CanChannelNodeConfig::default())
+                    .map_err(|e| e.to_string())?;
+                merge_json(&mut base, cfg_patch);
+                let cfg: canx_core::CanChannelNodeConfig =
+                    serde_json::from_value(base).map_err(|e| e.to_string())?;
+                NodeKind::CanChannel(cfg)
+            }
+            "can_bus" => {
+                let mut base = serde_json::to_value(canx_core::CanBusConfig::default())
+                    .map_err(|e| e.to_string())?;
+                merge_json(&mut base, cfg_patch);
+                let cfg: canx_core::CanBusConfig =
+                    serde_json::from_value(base).map_err(|e| e.to_string())?;
+                NodeKind::CanBus(cfg)
+            }
+            "ecu_node" => {
+                let mut base = json!({
+                    "script_path": format!("nodes/{}.py", id),
+                    "enabled": true,
+                    "auto_start": true,
+                    "args": {}
+                });
+                merge_json(&mut base, cfg_patch);
+                let cfg: canx_core::ScriptNodeConfig =
+                    serde_json::from_value(base).map_err(|e| e.to_string())?;
+                let root = self.project_root.read().clone();
+                let sp = resolve_path(&root, &cfg.script_path);
+                if let Some(parent) = sp.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Some(code) = script_code {
+                    std::fs::write(&sp, code).map_err(|e| e.to_string())?;
+                } else if !sp.exists() {
+                    std::fs::write(&sp, default_ecu_node_python(&name))
+                        .map_err(|e| e.to_string())?;
+                }
+                NodeKind::EcuNode(cfg)
+            }
+            "automation_script" => {
+                let mut base = json!({
+                    "script_path": format!("tests/{}.py", id),
+                    "enabled": true,
+                    "auto_start": false,
+                    "args": {}
+                });
+                merge_json(&mut base, cfg_patch);
+                let cfg: canx_core::ScriptNodeConfig =
+                    serde_json::from_value(base).map_err(|e| e.to_string())?;
+                let root = self.project_root.read().clone();
+                let sp = resolve_path(&root, &cfg.script_path);
+                if let Some(parent) = sp.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Some(code) = script_code {
+                    std::fs::write(&sp, code).map_err(|e| e.to_string())?;
+                } else if !sp.exists() {
+                    std::fs::write(&sp, default_testcase_python(&name))
+                        .map_err(|e| e.to_string())?;
+                }
+                NodeKind::AutomationScript(cfg)
+            }
+            "trace" => {
+                let mut base = json!({
+                    "max_entries": 100000,
+                    "display_mode": "chronological",
+                    "auto_record_path": null
+                });
+                merge_json(&mut base, cfg_patch);
+                let cfg: canx_core::TraceNodeConfig =
+                    serde_json::from_value(base).map_err(|e| e.to_string())?;
+                NodeKind::Trace(cfg)
+            }
+            "oscilloscope" => {
+                let mut base = json!({
+                    "time_window_sec": 15.0,
+                    "signals": []
+                });
+                merge_json(&mut base, cfg_patch);
+                let cfg: canx_core::ScopeNodeConfig =
+                    serde_json::from_value(base).map_err(|e| e.to_string())?;
+                NodeKind::Oscilloscope(cfg)
+            }
+            "log_replay" => {
+                let mut base = json!({
+                    "log_path": "logs/sample_drive.asc",
+                    "speed": 1.0,
+                    "loop_playback": true
+                });
+                merge_json(&mut base, cfg_patch);
+                let cfg: canx_core::LogReplayConfig =
+                    serde_json::from_value(base).map_err(|e| e.to_string())?;
+                NodeKind::LogReplay(cfg)
+            }
+            "custom_module" => {
+                let dir = format!("modules/{}", id);
+                let mut base = json!({
+                    "module_dir": dir,
+                    "description": format!("Custom module '{}' created via MCP", name),
+                    "ui_mode": "panel",
+                    "enable_python": true,
+                    "script_path": format!("{}/logic.py", dir),
+                    "html_path": format!("{}/ui/index.html", dir),
+                    "ports": [],
+                    "panel_widgets": []
+                });
+                merge_json(&mut base, cfg_patch);
+                let cfg: canx_core::CustomModuleConfig =
+                    serde_json::from_value(base).map_err(|e| e.to_string())?;
+                let _ = self.ensure_custom_module_scaffold(&id, &name, &cfg);
+                let root = self.project_root.read().clone();
+                if let Some(code) = script_code {
+                    let sp = resolve_path(&root, &cfg.script_path);
+                    std::fs::write(&sp, code).map_err(|e| e.to_string())?;
+                }
+                if let Some(html) = html_code {
+                    let hp = resolve_path(&root, &cfg.html_path);
+                    std::fs::write(&hp, html).map_err(|e| e.to_string())?;
+                }
+                NodeKind::CustomModule(cfg)
+            }
+            other => return Err(format!("Unsupported node kind: '{}'", other)),
+        };
+
+        let node = TopologyNode {
+            id: id.clone(),
+            name: name.clone(),
+            position: canx_core::NodePosition { x, y },
+            kind: node_kind,
+        };
+        self.update_node(node.clone())?;
+
+        let mut connected_edge: Option<TopologyEdge> = None;
+        if let Some(bus_id) = args
+            .get("connect_to_bus")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let edge = TopologyEdge {
+                id: format!("e_{}_{}_{}", id, bus_id, &uuid::Uuid::new_v4().to_string()[..4]),
+                source: id.clone(),
+                source_handle: None,
+                target: bus_id.to_string(),
+                target_handle: None,
+                bus_tap_ratio: None,
+            };
+            self.add_edge(edge.clone())?;
+            connected_edge = Some(edge);
+        }
+
+        self.push_log(
+            "mcp",
+            "info",
+            format!("MCP created {} module '{}' (id={})", kind_str, name, id),
+        );
+        Ok(json!({
+            "created": true,
+            "node": node,
+            "connected_edge": connected_edge
+        }))
+    }
+
+    fn update_topology_node(&self, args: Value) -> Result<Value, String> {
+        let node_id = args
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing required 'node_id'")?;
+        let existing = self
+            .project
+            .read()
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or_else(|| format!("Node '{}' not found", node_id))?;
+
+        let mut node_val = serde_json::to_value(&existing).map_err(|e| e.to_string())?;
+        if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
+            node_val["name"] = Value::String(name.to_string());
+        }
+        if let Some(x) = args.get("x").and_then(|v| v.as_f64()) {
+            node_val["position"]["x"] = json!(x);
+        }
+        if let Some(y) = args.get("y").and_then(|v| v.as_f64()) {
+            node_val["position"]["y"] = json!(y);
+        }
+        if let Some(cfg_patch) = args.get("config") {
+            merge_json(&mut node_val["config"], cfg_patch.clone());
+        }
+
+        let updated: TopologyNode =
+            serde_json::from_value(node_val).map_err(|e| format!("Invalid config update: {}", e))?;
+
+        let root = self.project_root.read().clone();
+        if let Some(code) = args.get("script_code").and_then(|v| v.as_str()) {
+            let sp = match &updated.kind {
+                NodeKind::EcuNode(s) | NodeKind::AutomationScript(s) => Some(&s.script_path),
+                NodeKind::CustomModule(c) => Some(&c.script_path),
+                _ => None,
+            };
+            if let Some(rel) = sp {
+                let p = resolve_path(&root, rel);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&p, code).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(html) = args.get("html_code").and_then(|v| v.as_str()) {
+            if let NodeKind::CustomModule(c) = &updated.kind {
+                let p = resolve_path(&root, &c.html_path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&p, html).map_err(|e| e.to_string())?;
+            }
+        }
+
+        self.update_node(updated.clone())?;
+        Ok(json!({ "updated": true, "node": updated }))
+    }
+
+    fn delete_topology_node(&self, node_id: &str) -> Result<Value, String> {
+        if node_id.trim().is_empty() {
+            return Err("Missing required 'node_id'".to_string());
+        }
+        self.remove_node(node_id)?;
+        Ok(json!({ "deleted": true, "node_id": node_id }))
+    }
+
+    fn connect_topology_nodes(&self, args: Value) -> Result<Value, String> {
+        let source = args
+            .get("source")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing required 'source'")?
+            .to_string();
+        let target = args
+            .get("target")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing required 'target'")?
+            .to_string();
+        let source_handle = args
+            .get("source_handle")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let target_handle = args
+            .get("target_handle")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let edge = TopologyEdge {
+            id: format!("e_{}_{}_{}", source, target, &uuid::Uuid::new_v4().to_string()[..4]),
+            source,
+            source_handle,
+            target,
+            target_handle,
+            bus_tap_ratio: None,
+        };
+        self.add_edge(edge.clone())?;
+        Ok(json!({ "connected": true, "edge": edge }))
+    }
+
+    fn disconnect_topology_edge(&self, args: Value) -> Result<Value, String> {
+        if let Some(eid) = args.get("edge_id").and_then(|v| v.as_str()) {
+            self.remove_edge(eid)?;
+            return Ok(json!({ "disconnected": true, "edge_id": eid }));
+        }
+        let src = args.get("source").and_then(|v| v.as_str());
+        let dst = args.get("target").and_then(|v| v.as_str());
+        if let (Some(s), Some(t)) = (src, dst) {
+            let matching: Vec<String> = self
+                .project
+                .read()
+                .edges
+                .iter()
+                .filter(|e| (e.source == s && e.target == t) || (e.source == t && e.target == s))
+                .map(|e| e.id.clone())
+                .collect();
+            for eid in &matching {
+                self.remove_edge(eid)?;
+            }
+            return Ok(json!({ "disconnected": true, "removed_edges": matching }));
+        }
+        Err("Provide either 'edge_id' or both 'source' and 'target'".to_string())
     }
 
     fn control_measurement(&self, _action: &str) -> BoxFuture<'_, Result<Value, String>> {
@@ -1566,6 +2003,13 @@ impl McpBackend for EngineMcpAdapter {
     fn get_dbc_summary(&self, bus_id: Option<&str>) -> Value { self.0.get_dbc_summary(bus_id) }
     fn get_sysvars_json(&self) -> Value { self.0.get_sysvars_json() }
     fn set_sysvar(&self, name: &str, value: Value) -> Result<Value, String> { self.0.set_sysvar(name, value) }
+    fn define_sysvar(&self, args: Value) -> Result<Value, String> { self.0.define_sysvar(args) }
+    fn remove_sysvar(&self, name: &str) -> Result<Value, String> { self.0.remove_sysvar(name) }
+    fn add_topology_node(&self, args: Value) -> Result<Value, String> { self.0.add_topology_node(args) }
+    fn update_topology_node(&self, args: Value) -> Result<Value, String> { self.0.update_topology_node(args) }
+    fn delete_topology_node(&self, node_id: &str) -> Result<Value, String> { self.0.delete_topology_node(node_id) }
+    fn connect_topology_nodes(&self, args: Value) -> Result<Value, String> { self.0.connect_topology_nodes(args) }
+    fn disconnect_topology_edge(&self, args: Value) -> Result<Value, String> { self.0.disconnect_topology_edge(args) }
 
     fn control_measurement(&self, action: &str) -> BoxFuture<'_, Result<Value, String>> {
         let eng = self.0.clone();
@@ -1672,8 +2116,119 @@ fn json_to_sysvar(v: Value) -> SysVarValue {
             }
         }
         Value::String(s) => SysVarValue::String(s),
-        other => SysVarValue::String(other.to_string()),
+        Value::Array(arr) => {
+            let bytes: Vec<u8> = arr
+                .into_iter()
+                .filter_map(|x| x.as_u64().map(|n| n as u8))
+                .collect();
+            SysVarValue::Bytes(bytes)
+        }
+        Value::Object(map) => {
+            let mut fields = std::collections::BTreeMap::new();
+            for (k, val) in map {
+                fields.insert(k, json_to_sysvar(val));
+            }
+            SysVarValue::Struct(fields)
+        }
+        Value::Null => SysVarValue::String(String::new()),
     }
+}
+
+fn json_to_sysvar_typed(v: Value, type_hint: Option<&str>) -> SysVarValue {
+    match type_hint {
+        Some("int") => SysVarValue::Int(
+            v.as_i64()
+                .or_else(|| v.as_f64().map(|f| f as i64))
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                .unwrap_or(0),
+        ),
+        Some("float") => SysVarValue::Float(
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                .unwrap_or(0.0),
+        ),
+        Some("bool") => SysVarValue::Bool(
+            v.as_bool()
+                .or_else(|| v.as_i64().map(|i| i != 0))
+                .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true") || s == "1"))
+                .unwrap_or(false),
+        ),
+        Some("string") => SysVarValue::String(
+            v.as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| v.to_string()),
+        ),
+        Some("struct") => match v {
+            Value::Object(_) => json_to_sysvar(v),
+            _ => SysVarValue::Struct(std::collections::BTreeMap::new()),
+        },
+        _ => json_to_sysvar(v),
+    }
+}
+
+fn merge_json(target: &mut Value, patch: Value) {
+    match (target, patch) {
+        (Value::Object(t), Value::Object(p)) => {
+            for (k, v) in p {
+                merge_json(t.entry(k).or_insert(Value::Null), v);
+            }
+        }
+        (t, p) => {
+            *t = p;
+        }
+    }
+}
+
+fn default_ecu_node_python(name: &str) -> String {
+    format!(
+        r#""""
+CanX ECU Network Node: {name}
+"""
+from canx_sdk import Context, EcuNode, ReceivedFrame, on_message, on_start, on_timer
+
+
+class {cls}(EcuNode):
+    @on_start
+    async def setup(self, ctx: Context) -> None:
+        ctx.log.info("ECU node '{name}' started")
+
+    @on_timer(100)
+    async def cyclic_100ms(self, ctx: Context) -> None:
+        # Example: read a global SysVar (scalar or struct dot-path) and send a CAN frame
+        # rpm = ctx.sysvar.get("Powertrain::MotorState.rpm", 0)
+        # await ctx.bus().send_frame(0x321, [0x01, 0x02, 0x03, 0x04])
+        pass
+
+    @on_message()
+    async def on_any_frame(self, ctx: Context, frame: ReceivedFrame) -> None:
+        pass
+"#,
+        cls = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .to_string()
+            + "Node"
+    )
+}
+
+fn default_testcase_python(name: &str) -> String {
+    format!(
+        r#""""
+CanX Automation Testcase: {name}
+"""
+from canx_sdk import Context
+
+
+async def run(ctx: Context) -> str:
+    ctx.log.info("Running testcase '{name}'")
+    # Example: modify a global SysVar (or struct field) and wait for expected CAN response
+    # await ctx.sysvar.set("Vehicle::ThrottlePct", 60.0)
+    # await ctx.sleep_ms(300)
+    return "PASS: {name} completed"
+"#
+    )
 }
 
 fn default_custom_module_python(name: &str, cfg: &canx_core::CustomModuleConfig) -> String {
@@ -2105,6 +2660,100 @@ class MeterLogic(CustomNode):
             engine.recent_logs(20)
         );
         assert_eq!(snap2["ui_state"]["doubled"], json!(4200.0));
+
+        engine.stop_measurement().await.expect("stop");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_create_nodes_testcase_and_struct_sysvars() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_mcp_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let engine = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        let mut proj_rx = engine.project_events.subscribe();
+        let mut sv_rx = engine.sysvar_events.subscribe();
+
+        // 1. MCP defines a grouped Struct SysVar
+        engine
+            .define_sysvar(json!({
+                "name": "OBC::Status",
+                "group": "Charging",
+                "type": "struct",
+                "value": { "voltage": 380.5, "current": 16.0, "active": true },
+                "description": "On-Board Charger status struct"
+            }))
+            .expect("define struct sysvar");
+        assert!(sv_rx.try_recv().is_ok(), "UI should receive sysvars-updated broadcast");
+        assert!(engine
+            .list_all_signal_keys()
+            .contains(&"sysvar::OBC::Status.voltage".to_string()));
+
+        // 2. MCP creates a Live CAN Bus
+        engine
+            .add_topology_node(json!({
+                "id": "bus_chg",
+                "kind": "can_bus",
+                "name": "Charging_CAN",
+                "config": { "mode": "live", "bitrate": 500000 }
+            }))
+            .expect("add bus");
+        assert!(proj_rx.try_recv().is_ok(), "UI should receive project-updated broadcast");
+
+        // 3. MCP creates an ECU Network Node with custom Python code and connects it to bus_chg
+        engine
+            .add_topology_node(json!({
+                "id": "ecu_obc",
+                "kind": "ecu_node",
+                "name": "OBC_Sim",
+                "connect_to_bus": "bus_chg",
+                "script_code": r#"from canx_sdk import Context, EcuNode, on_sysvar_change
+
+class ObcNode(EcuNode):
+    @on_sysvar_change("OBC::Status.current")
+    async def on_curr(self, ctx: Context, val) -> None:
+        v = ctx.sysvar.get("OBC::Status.voltage", 0.0)
+        await ctx.sysvar.set("OBC::Status.power_w", float(v) * float(val))
+"#
+            }))
+            .expect("add ecu_node");
+        assert!(tmp_dir.join("nodes/ecu_obc.py").exists());
+
+        // 4. MCP creates an Automation Testcase that modifies a struct field via dot-path and asserts ECU reaction
+        engine
+            .add_topology_node(json!({
+                "id": "tc_obc",
+                "kind": "automation_script",
+                "name": "Test_OBC_Power",
+                "connect_to_bus": "bus_chg",
+                "script_code": r#"from canx_sdk import Context
+
+async def run(ctx: Context) -> str:
+    await ctx.sysvar.set("OBC::Status.current", 20.0)
+    await ctx.sleep_ms(300)
+    p = ctx.sysvar.get("OBC::Status.power_w")
+    assert p == 380.5 * 20.0, f"Unexpected power_w: {p}"
+    return f"PASS: OBC power_w={p}"
+"#
+            }))
+            .expect("add testcase");
+        assert!(tmp_dir.join("tests/tc_obc.py").exists());
+
+        // 5. Run the MCP-created automation testcase end-to-end!
+        let res = engine.run_automation_script("tc_obc").await.expect("run tc_obc");
+        assert!(
+            res.passed,
+            "MCP testcase failed: {}\nLogs: {:?}",
+            res.summary,
+            engine.recent_logs(20)
+        );
+        assert_eq!(
+            engine.sysvars.get("OBC::Status.power_w"),
+            Some(SysVarValue::Float(7610.0))
+        );
 
         engine.stop_measurement().await.expect("stop");
         let _ = std::fs::remove_dir_all(&tmp_dir);

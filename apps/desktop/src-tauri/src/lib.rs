@@ -537,12 +537,28 @@ pub fn run() {
             };
             app.manage(state);
 
-            // Forward CustomModule port/UI events to all native windows
+            // Forward CustomModule port/UI events, Topology updates, and SysVar updates to all native windows
             let app_handle = app.handle().clone();
             let mut rx = engine.custom_events.subscribe();
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx.recv().await {
                     let _ = app_handle.emit("custom-module-event", &ev);
+                }
+            });
+
+            let app_handle_proj = app.handle().clone();
+            let mut rx_proj = engine.project_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(proj) = rx_proj.recv().await {
+                    let _ = app_handle_proj.emit("project-updated", &proj);
+                }
+            });
+
+            let app_handle_sv = app.handle().clone();
+            let mut rx_sv = engine.sysvar_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while rx_sv.recv().await.is_ok() {
+                    let _ = app_handle_sv.emit("sysvars-updated", ());
                 }
             });
             Ok(())

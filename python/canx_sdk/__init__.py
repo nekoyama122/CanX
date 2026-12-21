@@ -117,14 +117,38 @@ class BusHandle:
 
 
 class SysVarClient:
+    """Global System Variable client supporting scalar values, nested structs, dot-paths, and groups."""
     def __init__(self, ctx: "Context"):
         self._ctx = ctx
 
     def get(self, name: str, default: Any = None) -> Any:
-        return self._ctx._sysvars.get(name, default)
+        if name in self._ctx._sysvars:
+            return self._ctx._sysvars[name]
+        # Support dot-path lookup into struct SysVars, e.g. "Powertrain::MotorState.rpm"
+        if "." in name:
+            root, rest = name.split(".", 1)
+            cur = self._ctx._sysvars.get(root)
+            for part in rest.split("."):
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                else:
+                    return default
+            return cur
+        return default
+
+    def all(self) -> Dict[str, Any]:
+        return dict(self._ctx._sysvars)
+
+    def group(self, group_name: str) -> Dict[str, Any]:
+        prefix = f"{group_name}::"
+        return {
+            k: v
+            for k, v in self._ctx._sysvars.items()
+            if self._ctx._sysvar_groups.get(k) == group_name or k.startswith(prefix)
+        }
 
     async def set(self, name: str, value: Any) -> None:
-        self._ctx._sysvars[name] = value
+        _apply_local_sysvar(self._ctx._sysvars, name, value)
         encoded = _encode_sysvar(value)
         await self._ctx._send_rpc({
             "type": "set_sysvar",
@@ -196,10 +220,12 @@ class Context:
         buses: List[str],
         sysvars: Dict[str, Any],
         send_rpc: Callable[[Dict[str, Any]], Awaitable[None]],
+        sysvar_groups: Optional[Dict[str, str]] = None,
     ):
         self.node_id = node_id
         self.buses = buses
         self._sysvars = sysvars
+        self._sysvar_groups = sysvar_groups if sysvar_groups is not None else {}
         self._port_values: Dict[str, Any] = {}
         self._send_rpc = send_rpc
         self.sysvar = SysVarClient(self)
@@ -275,6 +301,23 @@ class CustomNode(EcuNode):
     pass
 
 
+def _apply_local_sysvar(store: Dict[str, Any], name: str, value: Any) -> None:
+    if "." in name and name not in store:
+        root, rest = name.split(".", 1)
+        cur = store.get(root)
+        if isinstance(cur, dict):
+            parts = rest.split(".")
+            for part in parts[:-1]:
+                nxt = cur.get(part)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[part] = nxt
+                cur = nxt
+            cur[parts[-1]] = value
+            return
+    store[name] = value
+
+
 def _encode_sysvar(value: Any) -> Dict[str, Any]:
     if isinstance(value, bool):
         return {"type": "bool", "value": value}
@@ -284,6 +327,8 @@ def _encode_sysvar(value: Any) -> Dict[str, Any]:
         return {"type": "float", "value": value}
     if isinstance(value, (bytes, bytearray)):
         return {"type": "bytes", "value": list(value)}
+    if isinstance(value, dict):
+        return {"type": "struct", "value": {str(k): _encode_sysvar(v) for k, v in value.items()}}
     return {"type": "string", "value": str(value)}
 
 
@@ -292,4 +337,6 @@ def decode_sysvar(payload: Dict[str, Any]) -> Any:
     v = payload.get("value")
     if t == "bytes" and isinstance(v, list):
         return bytes(v)
+    if t == "struct" and isinstance(v, dict):
+        return {k: decode_sysvar(fv) for k, fv in v.items()}
     return v

@@ -78,11 +78,65 @@ function toSysVarValue(val: unknown): SysVarValue {
   if (typeof val === "number") {
     return Number.isInteger(val) ? { type: "int", value: val } : { type: "float", value: val };
   }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const out: Record<string, SysVarValue> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = toSysVarValue(v);
+    }
+    return { type: "struct", value: out };
+  }
   return { type: "string", value: String(val ?? "") };
 }
 
 function sysVarToPrimitive(sv: SysVarValue): unknown {
+  if (sv.type === "struct") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(sv.value)) {
+      out[k] = sysVarToPrimitive(v);
+    }
+    return out;
+  }
   return sv.value;
+}
+
+function flattenSysVarPaths(svs: Array<{ name: string; group?: string; value: SysVarValue }>): Array<{ path: string; label: string }> {
+  const out: Array<{ path: string; label: string }> = [];
+  const walk = (prefix: string, val: SysVarValue, grp: string) => {
+    if (val.type === "struct") {
+      for (const [k, child] of Object.entries(val.value)) {
+        walk(`${prefix}.${k}`, child, grp);
+      }
+    } else {
+      out.push({ path: prefix, label: `[${grp}] ${prefix}` });
+    }
+  };
+  for (const sv of svs) {
+    const grp = sv.group || (sv.name.includes("::") ? sv.name.split("::")[0] : "General");
+    walk(sv.name, sv.value, grp);
+  }
+  return out;
+}
+
+function lookupSysVarPath(svs: Array<{ name: string; value: SysVarValue }>, target: string): unknown {
+  const exact = svs.find((s) => s.name === target);
+  if (exact) return sysVarToPrimitive(exact.value);
+  const dotIdx = target.indexOf(".");
+  if (dotIdx > 0) {
+    const rootName = target.slice(0, dotIdx);
+    const rest = target.slice(dotIdx + 1).split(".");
+    const root = svs.find((s) => s.name === rootName);
+    if (!root) return undefined;
+    let cur: unknown = sysVarToPrimitive(root.value);
+    for (const part of rest) {
+      if (cur && typeof cur === "object" && part in (cur as Record<string, unknown>)) {
+        cur = (cur as Record<string, unknown>)[part];
+      } else {
+        return undefined;
+      }
+    }
+    return cur;
+  }
+  return undefined;
 }
 
 /**
@@ -148,7 +202,19 @@ function buildInjectedHtml(rawHtml: string, bridgeToken: string): string {
     },
     sendAction: (action, payload) => post("ui_action", { action, payload: payload ?? null }),
     getSysVars: () => Object.assign({}, state.sysvars),
-    getSysVar: (name) => state.sysvars[name],
+    getSysVar: (name) => {
+      if (name in state.sysvars) return state.sysvars[name];
+      const idx = name.indexOf(".");
+      if (idx > 0) {
+        let cur = state.sysvars[name.slice(0, idx)];
+        for (const p of name.slice(idx + 1).split(".")) {
+          if (cur && typeof cur === "object" && p in cur) cur = cur[p];
+          else return undefined;
+        }
+        return cur;
+      }
+      return undefined;
+    },
     setSysVar: (name, value) => {
       state.sysvars[name] = value;
       post("set_sysvar", { name, value });
@@ -606,8 +672,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
       return runtime?.ports?.[w.binding_target];
     }
     if (w.binding_kind === "sys_var") {
-      const sv = sysvars.find((s) => s.name === w.binding_target);
-      return sv ? sysVarToPrimitive(sv.value) : undefined;
+      return lookupSysVarPath(sysvars, w.binding_target);
     }
     if (w.binding_kind === "can_signal") {
       return runtime?.can_signals?.[w.binding_target];
@@ -1288,9 +1353,9 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                             </option>
                           ))}
                         {selectedWidget.binding_kind === "sys_var" &&
-                          sysvars.map((sv) => (
-                            <option key={sv.name} value={sv.name}>
-                              {sv.name}
+                          flattenSysVarPaths(sysvars).map((item) => (
+                            <option key={item.path} value={item.path}>
+                              {item.label}
                             </option>
                           ))}
                         {selectedWidget.binding_kind === "can_signal" &&

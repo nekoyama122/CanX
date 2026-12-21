@@ -277,16 +277,27 @@ export type SysVarValue =
   | { type: "float"; value: number }
   | { type: "bool"; value: boolean }
   | { type: "string"; value: string }
-  | { type: "bytes"; value: number[] };
+  | { type: "bytes"; value: number[] }
+  | { type: "struct"; value: Record<string, SysVarValue> };
+
+export interface SysVarFieldDef {
+  name: string;
+  unit: string;
+  description: string;
+  min?: number | null;
+  max?: number | null;
+}
 
 export interface SysVarDef {
   name: string;
+  group?: string;
   value: SysVarValue;
   initial_value: SysVarValue;
   unit: string;
   description: string;
   min?: number | null;
   max?: number | null;
+  fields?: SysVarFieldDef[];
 }
 
 export interface ChannelCapability {
