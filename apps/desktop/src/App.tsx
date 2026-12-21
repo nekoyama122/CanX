@@ -1,18 +1,25 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   Blocks,
   Bot,
   Cable,
   ChevronDown,
+  Clock,
   Cpu,
   Disc3,
+  FileCode2,
   FlaskConical,
+  FolderOpen,
+  FolderPlus,
   ListTree,
   Lock,
   Play,
   Plus,
   Radio,
+  Save,
+  SaveAll,
   ScrollText,
   Square,
   Unlock,
@@ -24,6 +31,7 @@ import { ChannelMappingPanel } from "./components/panels/ChannelMappingPanel";
 import { CustomModulePanel } from "./components/panels/CustomModulePanel";
 import { LogReplayPanel } from "./components/panels/LogReplayPanel";
 import { LogsPanel } from "./components/panels/LogsPanel";
+import { NewProjectDialog, SaveAsDialog } from "./components/panels/ProjectDialogs";
 import { ScopePanel } from "./components/panels/ScopePanel";
 import { SysVarPanel } from "./components/panels/SysVarPanel";
 import { TerminalPanel } from "./components/panels/TerminalPanel";
@@ -39,6 +47,11 @@ export const App: React.FC = () => {
   const init = useCanxStore((s) => s.init);
   const refreshRuntime = useCanxStore((s) => s.refreshRuntime);
   const project = useCanxStore((s) => s.project);
+  const projectRoot = useCanxStore((s) => s.projectRoot);
+  const dirty = useCanxStore((s) => s.dirty);
+  const recentProjects = useCanxStore((s) => s.recentProjects);
+  const openProject = useCanxStore((s) => s.openProject);
+  const saveProjectToDisk = useCanxStore((s) => s.saveProjectToDisk);
   const measurementState = useCanxStore((s) => s.measurementState);
   const toggleMeasurement = useCanxStore((s) => s.toggleMeasurement);
   const terminalDock = useCanxStore((s) => s.terminalDock);
@@ -53,7 +66,10 @@ export const App: React.FC = () => {
   const toasts = useCanxStore((s) => s.toasts);
   const pushToast = useCanxStore((s) => s.pushToast);
 
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [showNewDialog, setShowNewDialog] = useState(false);
+  const [showSaveAsDialog, setShowSaveAsDialog] = useState(false);
   const [termWidth, setTermWidth] = useState(400);
   const [termHeight, setTermHeight] = useState(260);
 
@@ -68,6 +84,27 @@ export const App: React.FC = () => {
       if (cleanup) cleanup();
     };
   }, [init, refreshRuntime]);
+
+  // Global Ctrl+S manual save shortcut on main workbench & standalone windows (unless inside HTML textarea)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        const target = e.target as HTMLElement | null;
+        if (target && target.tagName === "TEXTAREA") return;
+        e.preventDefault();
+        saveProjectToDisk();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [saveProjectToDisk]);
+
+  // Update window document title with project name & dirty asterisk
+  useEffect(() => {
+    if (!windowMode && project) {
+      document.title = `CanX — ${project.name}${dirty ? " *" : ""}`;
+    }
+  }, [windowMode, project, dirty]);
 
   // --- Independent Module Window Mode ---
   if (windowMode) {
@@ -248,15 +285,181 @@ export const App: React.FC = () => {
     window.addEventListener("mouseup", onUp);
   };
 
+  const confirmDiscardIfDirty = async (): Promise<boolean> => {
+    if (!dirty) return true;
+    const saveFirst = window.confirm(
+      `当前工程 "${project?.name ?? ""}" 有未保存的修改。\n\n点击「确定」先保存当前工程再切换，点击「取消」放弃未保存修改直接继续？`
+    );
+    if (saveFirst) {
+      return await saveProjectToDisk();
+    }
+    return true;
+  };
+
+  const handleOpenProjectFolder = async () => {
+    setFileMenuOpen(false);
+    if (!(await confirmDiscardIfDirty())) return;
+    const picked = await openDialog({
+      directory: true,
+      multiple: false,
+      title: "选择 CanX 工程文件夹（包含 project.canx.yaml）",
+      defaultPath: projectRoot || undefined,
+    });
+    if (typeof picked === "string" && picked) {
+      await openProject(picked);
+    }
+  };
+
+  const handleOpenProjectYaml = async () => {
+    setFileMenuOpen(false);
+    if (!(await confirmDiscardIfDirty())) return;
+    const picked = await openDialog({
+      directory: false,
+      multiple: false,
+      title: "打开 CanX 工程文件 (project.canx.yaml)",
+      defaultPath: projectRoot || undefined,
+      filters: [{ name: "CanX Project", extensions: ["yaml", "yml"] }],
+    });
+    if (typeof picked === "string" && picked) {
+      await openProject(picked);
+    }
+  };
+
+  const handleOpenRecent = async (path: string) => {
+    setFileMenuOpen(false);
+    if (path.toLowerCase() === projectRoot.toLowerCase()) return;
+    if (!(await confirmDiscardIfDirty())) return;
+    await openProject(path);
+  };
+
+  const handleOpenNewProject = async () => {
+    setFileMenuOpen(false);
+    if (!(await confirmDiscardIfDirty())) return;
+    setShowNewDialog(true);
+  };
+
   return (
-    <div className="app-shell" onClick={() => addMenuOpen && setAddMenuOpen(false)}>
-      {/* Ultra-Clean Minimalist Antigravity Top Bar */}
+    <div
+      className="app-shell"
+      onClick={() => {
+        if (addMenuOpen) setAddMenuOpen(false);
+        if (fileMenuOpen) setFileMenuOpen(false);
+      }}
+    >
+      {/* Industrial Top Bar with Project File Menu + Manual Save */}
       <header className="topbar">
         <div className="toolbar-group">
           <div className="brand">
             <span className="brand-badge">CanX</span>
-            <span>{project?.name ?? "Loading..."}</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              {project?.name ?? "Loading..."}
+              {dirty && (
+                <span
+                  title="当前工程有未保存修改（按 Ctrl+S 保存）"
+                  style={{ color: "#d97706", fontWeight: 800, fontSize: 14, lineHeight: 1 }}
+                >
+                  *
+                </span>
+              )}
+            </span>
           </div>
+
+          {/* File / Project Management Dropdown */}
+          <div className="dropdown-wrap" onClick={(e) => e.stopPropagation()}>
+            <button
+              className="btn btn-sm"
+              onClick={() => {
+                setFileMenuOpen((v) => !v);
+                setAddMenuOpen(false);
+              }}
+            >
+              文件 <ChevronDown size={11} />
+            </button>
+            {fileMenuOpen && (
+              <div className="dropdown-menu" style={{ minWidth: 250 }}>
+                <button className="dropdown-item" onClick={handleOpenNewProject}>
+                  <FolderPlus size={14} color="#005fb8" /> 新建工程...
+                </button>
+                <button className="dropdown-item" onClick={handleOpenProjectFolder}>
+                  <FolderOpen size={14} color="#005fb8" /> 打开工程文件夹...
+                </button>
+                <button className="dropdown-item" onClick={handleOpenProjectYaml}>
+                  <FileCode2 size={14} color="#475569" /> 打开工程文件 (.canx.yaml)...
+                </button>
+                <div style={{ height: 1, background: "var(--border)", margin: "4px 6px" }} />
+                <button
+                  className="dropdown-item"
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    saveProjectToDisk();
+                  }}
+                >
+                  <Save size={14} color={dirty ? "#005fb8" : "#64748b"} />
+                  <span>保存工程 (Ctrl+S)</span>
+                </button>
+                <button
+                  className="dropdown-item"
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    setShowSaveAsDialog(true);
+                  }}
+                >
+                  <SaveAll size={14} color="#005fb8" /> 工程另存为...
+                </button>
+
+                {recentProjects.length > 0 && (
+                  <>
+                    <div style={{ height: 1, background: "var(--border)", margin: "4px 6px" }} />
+                    <div
+                      style={{
+                        padding: "3px 10px",
+                        fontSize: 10.5,
+                        color: "var(--text-muted)",
+                        fontWeight: 600,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 4,
+                      }}
+                    >
+                      <Clock size={11} /> 最近工程
+                    </div>
+                    {recentProjects.slice(0, 6).map((rp) => (
+                      <button
+                        key={rp.path}
+                        className="dropdown-item"
+                        onClick={() => handleOpenRecent(rp.path)}
+                        title={rp.path}
+                        style={{ flexDirection: "column", alignItems: "flex-start", gap: 1, padding: "5px 10px" }}
+                      >
+                        <span style={{ fontWeight: 600, fontSize: 11.5 }}>{rp.name}</span>
+                        <span
+                          style={{
+                            fontSize: 10,
+                            color: "var(--text-muted)",
+                            fontFamily: "var(--font-mono)",
+                            maxWidth: 220,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {rp.path}
+                        </span>
+                      </button>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          <button
+            className={`btn btn-sm ${dirty ? "btn-primary" : ""}`}
+            onClick={saveProjectToDisk}
+            title="手动保存当前工程拓扑与系统变量 (Ctrl+S)"
+          >
+            <Save size={12} /> {dirty ? "保存 *" : "已保存"}
+          </button>
 
           <div className="divider-v" />
 
@@ -280,7 +483,10 @@ export const App: React.FC = () => {
           <div className="dropdown-wrap" onClick={(e) => e.stopPropagation()}>
             <button
               className="btn btn-primary"
-              onClick={() => setAddMenuOpen((v) => !v)}
+              onClick={() => {
+                setAddMenuOpen((v) => !v);
+                setFileMenuOpen(false);
+              }}
             >
               <Plus size={13} /> 添加模块 <ChevronDown size={12} />
             </button>
@@ -406,12 +612,40 @@ export const App: React.FC = () => {
           </span>
           <span>节点: <b>{project?.nodes.length ?? 0}</b></span>
           <span>连线: <b>{project?.edges.length ?? 0}</b></span>
+          <span
+            style={{
+              fontFamily: "var(--font-mono)",
+              color: "var(--text-muted)",
+              maxWidth: 340,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+            title={projectRoot}
+          >
+            工程: {projectRoot || "—"}
+          </span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 14, fontFamily: "var(--font-mono)" }}>
           <span>MCP: {mcpUrl || "initializing"}</span>
           <span>IDE: {(project?.ide.preferred_ide ?? "vscode").toUpperCase()}</span>
         </div>
       </footer>
+
+      {/* Project Modals */}
+      {showNewDialog && (
+        <NewProjectDialog
+          defaultParentDir={projectRoot.replace(/[\\/][^\\/]+$/, "")}
+          onClose={() => setShowNewDialog(false)}
+        />
+      )}
+      {showSaveAsDialog && (
+        <SaveAsDialog
+          currentName={project?.name ?? "CanXProject"}
+          currentRoot={projectRoot}
+          onClose={() => setShowSaveAsDialog(false)}
+        />
+      )}
 
       {/* Toast Notifications */}
       <div className="toast-stack">

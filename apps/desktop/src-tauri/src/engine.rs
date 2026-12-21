@@ -25,6 +25,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentProjectEntry {
+    pub name: String,
+    pub path: String,
+    pub last_opened_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomModuleEvent {
     /// "port_rx" | "port_tx" | "ui_state"
     pub kind: String,
@@ -55,8 +62,10 @@ pub struct AutomationResult {
 
 pub struct CanxEngine {
     pub project_root: RwLock<PathBuf>,
+    pub demo_template_dir: RwLock<PathBuf>,
     pub sdk_root: PathBuf,
     pub project: RwLock<CanxProject>,
+    pub dirty: AtomicBool,
     pub bus_dbcs: RwLock<HashMap<String, DbcDatabase>>,
     pub sysvars: Arc<SysVarStore>,
     pub trace: Arc<TraceBuffer>,
@@ -70,6 +79,7 @@ pub struct CanxEngine {
     pub custom_events: broadcast::Sender<CustomModuleEvent>,
     pub project_events: broadcast::Sender<CanxProject>,
     pub sysvar_events: broadcast::Sender<()>,
+    pub workspace_events: broadcast::Sender<()>,
     pub port_values: RwLock<HashMap<(String, String), Value>>,
     pub module_ui_states: RwLock<HashMap<String, Value>>,
     pub latest_signals: RwLock<HashMap<String, f64>>,
@@ -88,11 +98,14 @@ impl CanxEngine {
         let (custom_events, _) = broadcast::channel(512);
         let (project_events, _) = broadcast::channel(128);
         let (sysvar_events, _) = broadcast::channel(128);
+        let (workspace_events, _) = broadcast::channel(128);
 
         let engine = Arc::new(Self {
-            project_root: RwLock::new(project_root),
+            project_root: RwLock::new(project_root.clone()),
+            demo_template_dir: RwLock::new(project_root),
             sdk_root,
             project: RwLock::new(project),
+            dirty: AtomicBool::new(false),
             bus_dbcs: RwLock::new(HashMap::new()),
             sysvars,
             trace: Arc::new(TraceBuffer::new(200_000)),
@@ -106,6 +119,7 @@ impl CanxEngine {
             custom_events,
             project_events,
             sysvar_events,
+            workspace_events,
             port_values: RwLock::new(HashMap::new()),
             module_ui_states: RwLock::new(HashMap::new()),
             latest_signals: RwLock::new(HashMap::new()),
@@ -228,16 +242,74 @@ impl CanxEngine {
         }
     }
 
-    pub fn load_project(&self, dir: PathBuf) -> Result<CanxProject, String> {
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+        let _ = self.workspace_events.send(());
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed)
+    }
+
+    pub fn list_recent_projects(&self) -> Vec<RecentProjectEntry> {
+        load_recent_projects_file()
+    }
+
+    pub fn record_recent_project(&self, name: &str, dir: &Path) {
+        let mut list = load_recent_projects_file();
+        let canonical = dir
+            .canonicalize()
+            .unwrap_or_else(|_| dir.to_path_buf())
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        list.retain(|e| !e.path.eq_ignore_ascii_case(&canonical));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        list.insert(
+            0,
+            RecentProjectEntry {
+                name: name.to_string(),
+                path: canonical,
+                last_opened_ms: now_ms,
+            },
+        );
+        list.truncate(12);
+        save_recent_projects_file(&list);
+    }
+
+    pub fn load_project(&self, raw_path: PathBuf) -> Result<CanxProject, String> {
+        // Support selecting either the project folder OR the project.canx.yaml file itself
+        let dir = if raw_path.is_file() {
+            raw_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or(raw_path)
+        } else {
+            raw_path
+        };
+
         let yaml_path = dir.join("project.canx.yaml");
         let text = std::fs::read_to_string(&yaml_path)
-            .map_err(|e| format!("Failed to read {}: {}", yaml_path.display(), e))?;
+            .map_err(|e| format!("无法读取工程文件 {}: {}", yaml_path.display(), e))?;
         let proj: CanxProject = serde_yaml::from_str(&text)
-            .map_err(|e| format!("Invalid project.canx.yaml: {}", e))?;
+            .map_err(|e| format!("工程配置文件格式无效 (project.canx.yaml): {}", e))?;
+
+        // Clear all previous project runtime state cleanly
+        self.trace.clear();
+        self.scope.clear();
+        self.node_logs.write().clear();
+        self.port_values.write().clear();
+        self.module_ui_states.write().clear();
+        self.latest_signals.write().clear();
+        self.replays.write().clear();
 
         *self.project_root.write() = dir.clone();
         *self.project.write() = proj.clone();
         load_sysvars_file(&dir, &self.sysvars);
+        self.apply_virtual_channel_settings();
         self.reload_all_dbcs();
         self.reload_all_replays();
         self.sync_stubs();
@@ -245,9 +317,85 @@ impl CanxEngine {
         if !mcp_url.is_empty() {
             self.write_mcp_config(&mcp_url);
         }
+
+        self.dirty.store(false, Ordering::Relaxed);
+        self.record_recent_project(&proj.name, &dir);
+        let _ = self.project_events.send(proj.clone());
+        let _ = self.sysvar_events.send(());
+        let _ = self.workspace_events.send(());
         Ok(proj)
     }
 
+    /// Safely open a project (stops active measurement first so real hardware handles are released cleanly).
+    pub async fn open_project(&self, raw_path: PathBuf) -> Result<CanxProject, String> {
+        if *self.state.read() != MeasurementState::Idle {
+            let _ = self.stop_measurement().await;
+        }
+        self.load_project(raw_path)
+    }
+
+    /// Create a new structured CanX project folder from a template and switch into it.
+    pub async fn create_project(
+        &self,
+        parent_dir: PathBuf,
+        name: String,
+        description: String,
+        template: String,
+    ) -> Result<CanxProject, String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("工程名称不能为空".to_string());
+        }
+        let folder_slug: String = clean_name
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+                _ => c,
+            })
+            .collect();
+        let project_dir = parent_dir.join(folder_slug.trim());
+        if project_dir.join("project.canx.yaml").exists() {
+            return Err(format!(
+                "目标目录已存在工程：{}",
+                project_dir.display()
+            ));
+        }
+
+        std::fs::create_dir_all(&project_dir).map_err(|e| e.to_string())?;
+        for sub in ["databases", "nodes", "tests", "logs", "modules"] {
+            std::fs::create_dir_all(project_dir.join(sub)).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::write(
+            project_dir.join(".gitignore"),
+            ".canx/\n.mcp.json\n__pycache__/\n*.pyc\n*.blf\n",
+        );
+
+        if template == "copy_demo" {
+            let demo_src = self.demo_template_dir.read().clone();
+            if demo_src.join("project.canx.yaml").exists() {
+                copy_dir_filtered(&demo_src, &project_dir)?;
+                // Update copied project name & description
+                let mut proj = load_project_or_default(&project_dir);
+                proj.name = clean_name.to_string();
+                if !description.trim().is_empty() {
+                    proj.description = description.trim().to_string();
+                }
+                let yaml = serde_yaml::to_string(&proj).map_err(|e| e.to_string())?;
+                std::fs::write(project_dir.join("project.canx.yaml"), yaml)
+                    .map_err(|e| e.to_string())?;
+                return self.open_project(project_dir).await;
+            }
+        }
+
+        let proj = build_template_project(clean_name, description.trim(), &template);
+        let yaml = serde_yaml::to_string(&proj).map_err(|e| e.to_string())?;
+        std::fs::write(project_dir.join("project.canx.yaml"), yaml).map_err(|e| e.to_string())?;
+        std::fs::write(project_dir.join("sysvars.yaml"), "[]\n").map_err(|e| e.to_string())?;
+
+        self.open_project(project_dir).await
+    }
+
+    /// Explicit Manual Save: writes `project.canx.yaml`, `sysvars.yaml`, and syncs CustomModule manifests.
     pub fn save_project(&self) -> Result<(), String> {
         let root = self.project_root.read().clone();
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -258,15 +406,117 @@ impl CanxEngine {
         let svs = self.sysvars.list();
         let sv_yaml = serde_yaml::to_string(&svs).map_err(|e| e.to_string())?;
         std::fs::write(root.join("sysvars.yaml"), sv_yaml).map_err(|e| e.to_string())?;
+
+        for node in &proj.nodes {
+            if let NodeKind::CustomModule(cfg) = &node.kind {
+                let _ = self.ensure_custom_module_scaffold(&node.id, &node.name, cfg);
+            }
+        }
+
+        self.dirty.store(false, Ordering::Relaxed);
+        self.record_recent_project(&proj.name, &root);
+        let _ = self.workspace_events.send(());
         Ok(())
     }
 
+    /// Save As: deep-copy project assets/scripts/modules into a new directory and switch to it.
+    pub async fn save_project_as(
+        &self,
+        target_dir: PathBuf,
+        new_name: Option<String>,
+    ) -> Result<CanxProject, String> {
+        if *self.state.read() != MeasurementState::Idle {
+            let _ = self.stop_measurement().await;
+        }
+        let old_root = self.project_root.read().clone();
+        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+
+        if old_root != target_dir {
+            for sub in ["databases", "nodes", "tests", "logs", "modules"] {
+                let src = old_root.join(sub);
+                let dst = target_dir.join(sub);
+                if src.exists() {
+                    copy_dir_filtered(&src, &dst)?;
+                } else {
+                    let _ = std::fs::create_dir_all(&dst);
+                }
+            }
+            if old_root.join(".gitignore").exists() {
+                let _ = std::fs::copy(old_root.join(".gitignore"), target_dir.join(".gitignore"));
+            }
+        }
+
+        {
+            let mut proj = self.project.write();
+            if let Some(n) = new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                proj.name = n.to_string();
+            }
+        }
+        *self.project_root.write() = target_dir.clone();
+        self.save_project()?;
+        self.sync_stubs();
+        let mcp_url = self.mcp_url.read().clone();
+        if !mcp_url.is_empty() {
+            self.write_mcp_config(&mcp_url);
+        }
+        let cloned = self.project.read().clone();
+        let _ = self.project_events.send(cloned.clone());
+        let _ = self.workspace_events.send(());
+        Ok(cloned)
+    }
+
+    /// Import an external DBC / Log / Python file into the project folder (optional copy) and return a clean relative path.
+    pub fn import_project_asset(
+        &self,
+        source_path: &str,
+        category: &str,
+        copy_into_project: bool,
+    ) -> Result<String, String> {
+        let src = PathBuf::from(source_path);
+        if !src.exists() {
+            return Err(format!("文件不存在：{}", src.display()));
+        }
+        let root = self.project_root.read().clone();
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let canon_src = src.canonicalize().unwrap_or_else(|_| src.clone());
+
+        // Already inside the current project -> return portable relative path
+        if let Ok(rel) = canon_src.strip_prefix(&canon_root) {
+            return Ok(rel.to_string_lossy().replace('\\', "/"));
+        }
+
+        if !copy_into_project {
+            return Ok(src.to_string_lossy().replace('\\', "/"));
+        }
+
+        let sub = match category {
+            "dbc" => "databases",
+            "log" => "logs",
+            "node" => "nodes",
+            "test" => "tests",
+            _ => "assets",
+        };
+        let dst_dir = root.join(sub);
+        std::fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+        let fname = src
+            .file_name()
+            .ok_or("无效的文件名")?
+            .to_string_lossy()
+            .to_string();
+        let dst = dst_dir.join(&fname);
+        if dst != src {
+            std::fs::copy(&src, &dst).map_err(|e| format!("复制文件到工程失败: {}", e))?;
+        }
+        Ok(format!("{}/{}", sub, fname))
+    }
+
     pub fn update_project(&self, proj: CanxProject) -> Result<(), String> {
-        *self.project.write() = proj;
+        *self.project.write() = proj.clone();
         self.reload_all_dbcs();
         self.reload_all_replays();
         self.sync_stubs();
-        let _ = self.save_project();
+        self.mark_dirty();
+        let _ = self.project_events.send(proj);
         Ok(())
     }
 
@@ -339,7 +589,7 @@ impl CanxEngine {
         let cloned = proj.clone();
         drop(proj);
         self.reload_all_replays();
-        let _ = self.save_project();
+        self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
@@ -347,6 +597,11 @@ impl CanxEngine {
     pub fn update_node(&self, node: TopologyNode) -> Result<CanxProject, String> {
         let custom_scaffold_target = match &node.kind {
             NodeKind::CustomModule(cfg) => Some((node.id.clone(), node.name.clone(), cfg.clone())),
+            _ => None,
+        };
+        let script_starter_target = match &node.kind {
+            NodeKind::EcuNode(sc) => Some((false, node.name.clone(), sc.script_path.clone())),
+            NodeKind::AutomationScript(sc) => Some((true, node.name.clone(), sc.script_path.clone())),
             _ => None,
         };
         let mut proj = self.project.write();
@@ -360,11 +615,27 @@ impl CanxEngine {
         if let Some((nid, name, cfg)) = custom_scaffold_target {
             let _ = self.ensure_custom_module_scaffold(&nid, &name, &cfg);
         }
+        if let Some((is_test, name, rel_path)) = script_starter_target {
+            if !rel_path.trim().is_empty() {
+                let p = resolve_path(&self.project_root.read(), &rel_path);
+                if !p.exists() {
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let tpl = if is_test {
+                        default_testcase_python(&name)
+                    } else {
+                        default_ecu_node_python(&name)
+                    };
+                    let _ = std::fs::write(&p, tpl);
+                }
+            }
+        }
         self.apply_virtual_channel_settings();
         self.reload_all_dbcs();
         self.reload_all_replays();
         self.sync_stubs();
-        let _ = self.save_project();
+        self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
@@ -376,7 +647,7 @@ impl CanxEngine {
         let cloned = proj.clone();
         drop(proj);
         self.replays.write().remove(node_id);
-        let _ = self.save_project();
+        self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
@@ -387,12 +658,12 @@ impl CanxEngine {
         let cloned = proj.clone();
         drop(proj);
         self.reload_all_replays();
-        let _ = self.save_project();
+        self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
 
-    /// Lightweight coordinate update when finishing a node drag (avoids reloading DBCs/stubs)
+    /// Lightweight coordinate update when finishing a node drag (marks dirty; saved on manual Save)
     pub fn move_node(&self, node_id: &str, x: f64, y: f64) -> Result<CanxProject, String> {
         let mut proj = self.project.write();
         if let Some(n) = proj.nodes.iter_mut().find(|n| n.id == node_id) {
@@ -401,11 +672,11 @@ impl CanxEngine {
         }
         let cloned = proj.clone();
         drop(proj);
-        let _ = self.save_project();
+        self.mark_dirty();
         Ok(cloned)
     }
 
-    /// Lightweight resize of a horizontal CAN Bus rail length (and optional x shift if dragged from left end)
+    /// Lightweight resize of a horizontal CAN Bus rail length (marks dirty; saved on manual Save)
     pub fn resize_bus(&self, node_id: &str, x: f64, length: f64) -> Result<CanxProject, String> {
         let mut proj = self.project.write();
         if let Some(n) = proj.nodes.iter_mut().find(|n| n.id == node_id) {
@@ -416,7 +687,7 @@ impl CanxEngine {
         }
         let cloned = proj.clone();
         drop(proj);
-        let _ = self.save_project();
+        self.mark_dirty();
         Ok(cloned)
     }
 
@@ -432,7 +703,7 @@ impl CanxEngine {
         }
         let cloned = proj.clone();
         drop(proj);
-        let _ = self.save_project();
+        self.mark_dirty();
         Ok(cloned)
     }
 
@@ -1463,7 +1734,7 @@ impl McpBackend for CanxEngine {
                 fields: Vec::new(),
             });
             self.sync_stubs();
-            let _ = self.save_project();
+            self.mark_dirty();
             let _ = self.sysvar_events.send(());
         } else if self
             .sysvars
@@ -1473,7 +1744,7 @@ impl McpBackend for CanxEngine {
         {
             return Err(format!("SysVar '{}' not found", name));
         } else {
-            let _ = self.save_project();
+            self.mark_dirty();
             let _ = self.sysvar_events.send(());
         }
         Ok(json!({ "name": name, "value": sv }))
@@ -1542,7 +1813,7 @@ impl McpBackend for CanxEngine {
             self.sysvars.define(def.clone());
         }
         self.sync_stubs();
-        let _ = self.save_project();
+        self.mark_dirty();
         let _ = self.sysvar_events.send(());
         Ok(serde_json::to_value(def).unwrap_or(Value::Null))
     }
@@ -1556,7 +1827,7 @@ impl McpBackend for CanxEngine {
             return Err(format!("SysVar '{}' not found", name));
         }
         self.sync_stubs();
-        let _ = self.save_project();
+        self.mark_dirty();
         let _ = self.sysvar_events.send(());
         Ok(json!({ "removed": true, "name": name }))
     }
@@ -2101,7 +2372,167 @@ fn load_sysvars_file(root: &Path, store: &SysVarStore) {
     if let Ok(text) = std::fs::read_to_string(p) {
         if let Ok(defs) = serde_yaml::from_str::<Vec<SysVarDef>>(&text) {
             store.load_defs(defs);
+            return;
         }
+    }
+    store.load_defs(Vec::new());
+}
+
+fn recent_projects_config_path() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .or_else(|_| std::env::var("XDG_CONFIG_HOME"))
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("CanX").join("recent_projects.json")
+}
+
+pub fn load_recent_projects_file() -> Vec<RecentProjectEntry> {
+    let p = recent_projects_config_path();
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<RecentProjectEntry>>(&text).unwrap_or_default()
+}
+
+fn save_recent_projects_file(list: &[RecentProjectEntry]) {
+    let p = recent_projects_config_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(p, text);
+    }
+}
+
+fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".canx" || name == "__pycache__" || name == ".mcp.json" || name == ".git" {
+            continue;
+        }
+        let s_path = entry.path();
+        let d_path = dst.join(&name);
+        if s_path.is_dir() {
+            copy_dir_filtered(&s_path, &d_path)?;
+        } else if s_path.is_file() {
+            std::fs::copy(&s_path, &d_path).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn build_template_project(name: &str, description: &str, template: &str) -> CanxProject {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+
+    match template {
+        "single_canfd" => {
+            nodes.push(TopologyNode {
+                id: "ch_1".into(),
+                name: "CAN Channel 1".into(),
+                position: canx_core::NodePosition { x: 40.0, y: 164.0 },
+                kind: NodeKind::CanChannel(canx_core::CanChannelNodeConfig::default()),
+            });
+            nodes.push(TopologyNode {
+                id: "bus_live_1".into(),
+                name: "Live_CAN1".into(),
+                position: canx_core::NodePosition { x: 290.0, y: 175.0 },
+                kind: NodeKind::CanBus(canx_core::CanBusConfig::default()),
+            });
+            nodes.push(TopologyNode {
+                id: "trace_1".into(),
+                name: "Trace".into(),
+                position: canx_core::NodePosition { x: 380.0, y: 290.0 },
+                kind: NodeKind::Trace(canx_core::TraceNodeConfig {
+                    max_entries: 100_000,
+                    display_mode: "chronological".into(),
+                    auto_record_path: None,
+                }),
+            });
+            nodes.push(TopologyNode {
+                id: "scope_1".into(),
+                name: "Oscilloscope".into(),
+                position: canx_core::NodePosition { x: 640.0, y: 290.0 },
+                kind: NodeKind::Oscilloscope(canx_core::ScopeNodeConfig {
+                    time_window_sec: 15.0,
+                    signals: vec![],
+                    layout_mode: None,
+                    show_points: None,
+                }),
+            });
+            for (eid, src, dst) in [
+                ("e_ch1_bus1", "ch_1", "bus_live_1"),
+                ("e_bus1_trace1", "bus_live_1", "trace_1"),
+                ("e_bus1_scope1", "bus_live_1", "scope_1"),
+            ] {
+                edges.push(TopologyEdge {
+                    id: eid.into(),
+                    source: src.into(),
+                    source_handle: None,
+                    target: dst.into(),
+                    target_handle: None,
+                    bus_tap_ratio: None,
+                });
+            }
+        }
+        "dual_live_replay" => {
+            let mut base = build_template_project(name, description, "single_canfd");
+            nodes.append(&mut base.nodes);
+            edges.append(&mut base.edges);
+            nodes.push(TopologyNode {
+                id: "replay_1".into(),
+                name: "Log Replay".into(),
+                position: canx_core::NodePosition { x: 40.0, y: 464.0 },
+                kind: NodeKind::LogReplay(canx_core::LogReplayConfig {
+                    log_path: String::new(),
+                    speed: 1.0,
+                    loop_playback: true,
+                    id_whitelist: vec![],
+                    id_blacklist: vec![],
+                }),
+            });
+            nodes.push(TopologyNode {
+                id: "bus_replay_1".into(),
+                name: "Replay_CAN".into(),
+                position: canx_core::NodePosition { x: 290.0, y: 475.0 },
+                kind: NodeKind::CanBus(canx_core::CanBusConfig {
+                    mode: BusMode::Replay,
+                    termination_resistor: false,
+                    ..Default::default()
+                }),
+            });
+            edges.push(TopologyEdge {
+                id: "e_rep1_busrep1".into(),
+                source: "replay_1".into(),
+                source_handle: None,
+                target: "bus_replay_1".into(),
+                target_handle: None,
+                bus_tap_ratio: None,
+            });
+            edges.push(TopologyEdge {
+                id: "e_busrep1_scope1".into(),
+                source: "bus_replay_1".into(),
+                source_handle: None,
+                target: "scope_1".into(),
+                target_handle: None,
+                bus_tap_ratio: None,
+            });
+        }
+        _ => {
+            // "blank" -> empty canvas ready for custom architecture
+        }
+    }
+
+    CanxProject {
+        name: name.to_string(),
+        version: "0.1.0".to_string(),
+        description: description.to_string(),
+        ide: Default::default(),
+        nodes,
+        edges,
     }
 }
 
@@ -2757,5 +3188,84 @@ async def run(ctx: Context) -> str:
 
         engine.stop_measurement().await.expect("stop");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_project_create_manual_save_save_as_and_open() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let demo_dir = repo_root.join("examples").join("demo_vehicle");
+        let base_tmp = std::env::temp_dir().join(format!("canx_proj_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_tmp).unwrap();
+
+        let engine = CanxEngine::new(demo_dir, sdk_dir);
+        assert!(!engine.is_dirty());
+
+        // 1. Create a new project from single_canfd template
+        let created = engine
+            .create_project(
+                base_tmp.clone(),
+                "Bench_A".into(),
+                "Bench A test".into(),
+                "single_canfd".into(),
+            )
+            .await
+            .expect("create project");
+        assert_eq!(created.name, "Bench_A");
+        assert_eq!(created.nodes.len(), 4);
+        assert!(!engine.is_dirty());
+        let proj_a_dir = base_tmp.join("Bench_A");
+        assert!(proj_a_dir.join("project.canx.yaml").exists());
+        assert!(proj_a_dir.join("databases").exists());
+
+        // 2. Edit topology -> MUST mark dirty WITHOUT overwriting disk until manual save!
+        let disk_before = std::fs::read_to_string(proj_a_dir.join("project.canx.yaml")).unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "ecu_temp",
+                "kind": "ecu_node",
+                "name": "Temp_ECU",
+                "connect_to_bus": "bus_live_1"
+            }))
+            .expect("add node");
+        assert!(engine.is_dirty(), "Editing topology must set dirty flag");
+        let disk_after_edit = std::fs::read_to_string(proj_a_dir.join("project.canx.yaml")).unwrap();
+        assert_eq!(disk_before, disk_after_edit, "Manual save mode must NOT auto-overwrite project.canx.yaml");
+
+        // 3. Manual save persists to disk and clears dirty flag
+        engine.save_project().expect("manual save");
+        assert!(!engine.is_dirty());
+        let disk_after_save = std::fs::read_to_string(proj_a_dir.join("project.canx.yaml")).unwrap();
+        assert!(disk_after_save.contains("ecu_temp"));
+
+        // 4. Import external asset copies into databases/ and returns portable relative path
+        let ext_dbc = base_tmp.join("external_test.dbc");
+        std::fs::write(&ext_dbc, "VERSION \"\"\n").unwrap();
+        let rel = engine
+            .import_project_asset(&ext_dbc.to_string_lossy(), "dbc", true)
+            .expect("import dbc");
+        assert_eq!(rel, "databases/external_test.dbc");
+        assert!(proj_a_dir.join("databases/external_test.dbc").exists());
+
+        // 5. Save As copies all assets & scripts cleanly into Bench_B
+        let proj_b_dir = base_tmp.join("Bench_B");
+        let saved_b = engine
+            .save_project_as(proj_b_dir.clone(), Some("Bench_B".into()))
+            .await
+            .expect("save as");
+        assert_eq!(saved_b.name, "Bench_B");
+        assert!(proj_b_dir.join("databases/external_test.dbc").exists());
+        assert!(proj_b_dir.join("nodes/ecu_temp.py").exists());
+
+        // 6. Open Bench_A via its project.canx.yaml file directly
+        let reopened = engine
+            .open_project(proj_a_dir.join("project.canx.yaml"))
+            .await
+            .expect("open via yaml path");
+        assert_eq!(reopened.name, "Bench_A");
+        assert!(!engine.is_dirty());
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

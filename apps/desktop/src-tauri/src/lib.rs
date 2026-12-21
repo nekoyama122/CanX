@@ -9,7 +9,9 @@ use canx_core::{
 use canx_hal::{ChannelRuntimeStats, DetectedDevice};
 use canx_mcp::start_mcp_server;
 use canx_storage::{FixedTraceRow, ScopeSeriesWindow, TracePage, TraceQuery};
-use engine::{AutomationResult, CanxEngine, EngineMcpAdapter};
+use engine::{
+    load_recent_projects_file, AutomationResult, CanxEngine, EngineMcpAdapter, RecentProjectEntry,
+};
 use pty::{PtyManager, PtySessionInfo, SharedPtyManager};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -79,6 +81,8 @@ fn get_workspace_info(state: State<AppState>) -> Value {
     json!({
         "project_root": state.engine.project_root.read().to_string_lossy(),
         "project": state.engine.project.read().clone(),
+        "dirty": state.engine.is_dirty(),
+        "recent_projects": state.engine.list_recent_projects(),
         "state": *state.engine.state.read(),
         "mcp_url": state.engine.mcp_url.read().clone(),
         "safe_mode_unlocked": state.engine.safe_mode_unlocked.load(Ordering::Relaxed),
@@ -86,17 +90,77 @@ fn get_workspace_info(state: State<AppState>) -> Value {
 }
 
 #[tauri::command]
-fn load_project_dir(app: AppHandle, state: State<AppState>, dir: String) -> Result<CanxProject, String> {
-    let proj = state.engine.load_project(PathBuf::from(dir))?;
-    let _ = app.emit("project-updated", &proj);
+async fn create_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    parent_dir: String,
+    name: String,
+    description: String,
+    template: String,
+) -> Result<CanxProject, String> {
+    let proj = state
+        .engine
+        .create_project(PathBuf::from(parent_dir), name, description, template)
+        .await?;
+    let _ = app.emit("measurement-state", *state.engine.state.read());
     Ok(proj)
 }
 
+#[tauri::command]
+async fn load_project_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dir: String,
+) -> Result<CanxProject, String> {
+    let proj = state.engine.open_project(PathBuf::from(dir)).await?;
+    let _ = app.emit("measurement-state", *state.engine.state.read());
+    Ok(proj)
+}
+
+/// Update in-memory project topology (e.g. Auto-Layout or IDE preference) and mark dirty until manual Save.
 #[tauri::command]
 fn save_project(app: AppHandle, state: State<AppState>, project: CanxProject) -> Result<(), String> {
     state.engine.update_project(project.clone())?;
     let _ = app.emit("project-updated", &project);
     Ok(())
+}
+
+/// Explicit manual save (`Ctrl+S` / Save button): persists `project.canx.yaml` and `sysvars.yaml` to disk.
+#[tauri::command]
+fn save_project_disk(state: State<AppState>) -> Result<(), String> {
+    state.engine.save_project()
+}
+
+#[tauri::command]
+async fn save_project_as(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_dir: String,
+    new_name: Option<String>,
+) -> Result<CanxProject, String> {
+    let proj = state
+        .engine
+        .save_project_as(PathBuf::from(target_dir), new_name)
+        .await?;
+    let _ = app.emit("measurement-state", *state.engine.state.read());
+    Ok(proj)
+}
+
+#[tauri::command]
+fn list_recent_projects(state: State<AppState>) -> Vec<RecentProjectEntry> {
+    state.engine.list_recent_projects()
+}
+
+#[tauri::command]
+fn import_project_asset(
+    state: State<AppState>,
+    source_path: String,
+    category: String,
+    copy_into_project: bool,
+) -> Result<String, String> {
+    state
+        .engine
+        .import_project_asset(&source_path, &category, copy_into_project)
 }
 
 #[tauri::command]
@@ -286,7 +350,7 @@ fn list_sysvars(state: State<AppState>) -> Vec<SysVarDef> {
 fn define_sysvar(app: AppHandle, state: State<AppState>, def: SysVarDef) -> Result<(), String> {
     state.engine.sysvars.define(def);
     state.engine.sync_stubs();
-    state.engine.save_project()?;
+    state.engine.mark_dirty();
     let _ = app.emit("sysvars-updated", ());
     Ok(())
 }
@@ -303,7 +367,7 @@ fn update_sysvar_def(
         .sysvars
         .update_def(&old_name, def, state.engine.now_us());
     state.engine.sync_stubs();
-    state.engine.save_project()?;
+    state.engine.mark_dirty();
     let _ = app.emit("sysvars-updated", ());
     Ok(())
 }
@@ -311,6 +375,7 @@ fn update_sysvar_def(
 #[tauri::command]
 fn reset_sysvars(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     state.engine.sysvars.reset_all();
+    state.engine.mark_dirty();
     let _ = app.emit("sysvars-updated", ());
     Ok(())
 }
@@ -329,7 +394,7 @@ fn set_sysvar(app: AppHandle, state: State<AppState>, name: String, value: SysVa
 fn remove_sysvar(app: AppHandle, state: State<AppState>, name: String) -> Result<(), String> {
     state.engine.sysvars.remove(&name);
     state.engine.sync_stubs();
-    state.engine.save_project()?;
+    state.engine.mark_dirty();
     let _ = app.emit("sysvars-updated", ());
     Ok(())
 }
@@ -522,8 +587,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let (demo_dir, sdk_dir) = locate_repo_paths();
+            // Restore last opened project if it still exists on disk; otherwise default to bundled demo_vehicle
+            let initial_dir = load_recent_projects_file()
+                .into_iter()
+                .map(|e| PathBuf::from(e.path))
+                .find(|p| p.join("project.canx.yaml").exists())
+                .unwrap_or_else(|| demo_dir.clone());
+
             let engine = tauri::async_runtime::block_on(async {
-                let eng = CanxEngine::new(demo_dir, sdk_dir);
+                let eng = CanxEngine::new(initial_dir.clone(), sdk_dir);
+                *eng.demo_template_dir.write() = demo_dir;
+                let proj_name = eng.project.read().name.clone();
+                eng.record_recent_project(&proj_name, &initial_dir);
                 let adapter = Arc::new(EngineMcpAdapter(eng.clone()));
                 if let Ok(url) = start_mcp_server(adapter, 18765).await {
                     eng.write_mcp_config(&url);
@@ -537,7 +612,7 @@ pub fn run() {
             };
             app.manage(state);
 
-            // Forward CustomModule port/UI events, Topology updates, and SysVar updates to all native windows
+            // Forward CustomModule port/UI events, Topology updates, SysVar updates, and Workspace changes to all native windows
             let app_handle = app.handle().clone();
             let mut rx = engine.custom_events.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -561,13 +636,26 @@ pub fn run() {
                     let _ = app_handle_sv.emit("sysvars-updated", ());
                 }
             });
+
+            let app_handle_ws = app.handle().clone();
+            let mut rx_ws = engine.workspace_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while rx_ws.recv().await.is_ok() {
+                    let _ = app_handle_ws.emit("workspace-changed", ());
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             open_module_window,
             get_workspace_info,
+            create_project,
             load_project_dir,
             save_project,
+            save_project_disk,
+            save_project_as,
+            list_recent_projects,
+            import_project_asset,
             upsert_node,
             delete_node,
             connect_nodes,

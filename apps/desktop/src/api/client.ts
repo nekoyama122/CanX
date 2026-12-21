@@ -9,6 +9,7 @@ import type {
   FixedTraceRow,
   MeasurementState,
   NodeLogEvent,
+  RecentProjectEntry,
   ReplayStatusEvent,
   ScopeSeriesWindow,
   SysVarDef,
@@ -36,8 +37,24 @@ export const api = {
     }),
 
   getWorkspaceInfo: () => invoke<WorkspaceInfo>("get_workspace_info"),
+  createProject: (parentDir: string, name: string, description: string, template: string) =>
+    invoke<CanxProject>("create_project", { parentDir, name, description, template }),
   loadProjectDir: (dir: string) => invoke<CanxProject>("load_project_dir", { dir }),
   saveProject: (project: CanxProject) => invoke<void>("save_project", { project }),
+  saveProjectDisk: () => invoke<void>("save_project_disk"),
+  saveProjectAs: (targetDir: string, newName?: string) =>
+    invoke<CanxProject>("save_project_as", { targetDir, newName: newName ?? null }),
+  listRecentProjects: () => invoke<RecentProjectEntry[]>("list_recent_projects"),
+  importProjectAsset: (
+    sourcePath: string,
+    category: "dbc" | "log" | "node" | "test",
+    copyIntoProject = true
+  ) =>
+    invoke<string>("import_project_asset", {
+      sourcePath,
+      category,
+      copyIntoProject,
+    }),
   upsertNode: (node: TopologyNode) => invoke<CanxProject>("upsert_node", { node }),
   deleteNode: (nodeId: string) => invoke<CanxProject>("delete_node", { nodeId }),
   connectNodes: (edge: TopologyEdge) => invoke<CanxProject>("connect_nodes", { edge }),

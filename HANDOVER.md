@@ -135,19 +135,18 @@ f:\project_gen2\CanX\
 
 ### 当前验证与交付状态
 - **前端构建**：`npm run build`（`tsc && vite build`）0 错误。
-- **后端测试**：`cargo test --workspace` **13/13 全部通过（0 失败）**：
+- **后端测试**：`cargo test --workspace` **14/14 全部通过（0 失败）**：
   - `canx-codec` (1): DBC 解析与 Intel/Motorola 编解码回环
   - `canx-core` (3): Replay 防冲突、CustomModule 端口校验与路由、SysVar 分组与结构体点路径
   - `canx-hal` (3): Virtual VN1630 环回与 Bus-Off、Vector XL 64-bit 精确 ABI 校验、CAN-FD 位定时与 DLC 映射
   - `canx-storage` (3): Scope 窗口边界、回退时间戳重置、时间对齐降采样
-  - `canx-desktop` (3): Demo 全链路 E2E、CustomModule 脚手架与点对点端口路由 E2E、MCP 创建节点/Testcase/分组结构体 SysVar E2E
+  - `canx-desktop` (4): Demo 全链路 E2E、CustomModule 脚手架与点对点端口路由 E2E、MCP 创建节点/Testcase/分组结构体 SysVar E2E、工程创建/手动保存/另存为/打开与资产导入 E2E
 - **便携打包**：已通过 `build-portable.ps1` 生成 `dist-portable/CanX-Portable-win64.zip`（**4.54 MB**，内含 `CanX.exe` 14.13 MB + `python/` + `examples/demo_vehicle/`）。注：若需让便携包包含本次最新的 MCP 工具与结构体 SysVar，重跑一次 `.\build-portable.ps1` 即可。
 - **Git 同步**：已推送至 `origin/dev`（最新 commit `168f3af`）。
 
 ### 建议下一阶段推进方向（按优先级）
 1. **真实 VN1630 实机联调与微调**：在装有 `vxlapi64.dll` 与 VN1630 盒子的测试机上实测通道枚举、Classic CAN / CAN-FD 收发、只听模式与真实负载率统计，按实机反馈打磨细节。
-2. **原生文件弹窗与工程管理**：接入已安装的 `tauri-plugin-dialog`，支持新建/打开工程目录、浏览加载 `.dbc` / `.asc` / `.csv` / `.py` 文件，并可视化管理多工程切换。
-3. **更多 CAN 硬件驱动扩展**：基于 `CanDriver` trait 扩展 PCAN (`PCANBasic.dll`)、周立功 ZLG (`zlgcan.dll`)、Kvaser、同星等驱动。
-4. **Python 节点强隔离选项（按需）**：在 `PythonBridge` 增加可选「每节点独立 Python 进程」模式，彻底隔离阻塞脚本或崩溃风险。
-5. **Trace / 示波器进阶能力**：Trace 十万行虚拟滚动、列宽拖拽、`.blf` 二进制日志读写；示波器触发捕获（Trigger）、PNG/CSV 导出。
-6. **后续阶段**：CDD / ODX + ISO-TP + UDS 诊断解析引擎。
+2. **更多 CAN 硬件驱动扩展**：基于 `CanDriver` trait 扩展 PCAN (`PCANBasic.dll`)、周立功 ZLG (`zlgcan.dll`)、Kvaser、同星等驱动。
+3. **Python 节点强隔离选项（按需）**：在 `PythonBridge` 增加可选「每节点独立 Python 进程」模式，彻底隔离阻塞脚本或崩溃风险。
+4. **Trace / 示波器进阶能力**：Trace 十万行虚拟滚动、列宽拖拽、`.blf` 二进制日志读写；示波器触发捕获（Trigger）、PNG/CSV 导出。
+5. **后续阶段**：CDD / ODX + ISO-TP + UDS 诊断解析引擎。

@@ -7,6 +7,7 @@ import type {
   DetectedDevice,
   MeasurementState,
   NodeLogEvent,
+  RecentProjectEntry,
   ReplayStatusEvent,
   SysVarDef,
   TopologyEdge,
@@ -24,6 +25,8 @@ export interface ToastNotice {
 interface CanxStore {
   projectRoot: string;
   project: CanxProject | null;
+  dirty: boolean;
+  recentProjects: RecentProjectEntry[];
   measurementState: MeasurementState;
   mcpUrl: string;
   safeModeUnlocked: boolean;
@@ -39,7 +42,12 @@ interface CanxStore {
   toasts: ToastNotice[];
 
   init: () => Promise<() => void>;
+  refreshWorkspace: () => Promise<void>;
   refreshRuntime: () => Promise<void>;
+  createProject: (parentDir: string, name: string, description: string, template: string) => Promise<boolean>;
+  openProject: (path: string) => Promise<boolean>;
+  saveProjectToDisk: () => Promise<boolean>;
+  saveProjectAs: (targetDir: string, newName?: string) => Promise<boolean>;
   selectNode: (nodeId: string | null) => void;
   setTerminalDock: (pos: TerminalDockPosition) => void;
 
@@ -68,6 +76,8 @@ let toastSeq = 1;
 export const useCanxStore = create<CanxStore>((set, get) => ({
   projectRoot: "",
   project: null,
+  dirty: false,
+  recentProjects: [],
   measurementState: "idle",
   mcpUrl: "",
   safeModeUnlocked: false,
@@ -90,6 +100,29 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     }, 4000);
   },
 
+  refreshWorkspace: async () => {
+    try {
+      const [info, sysvars, replays] = await Promise.all([
+        api.getWorkspaceInfo(),
+        api.listSysvars(),
+        api.listReplayStatuses(),
+      ]);
+      set({
+        projectRoot: info.project_root,
+        project: info.project,
+        dirty: info.dirty,
+        recentProjects: info.recent_projects ?? [],
+        measurementState: info.state,
+        mcpUrl: info.mcp_url,
+        safeModeUnlocked: info.safe_mode_unlocked,
+        sysvars,
+        replays,
+      });
+    } catch {
+      // ignore transient errors
+    }
+  },
+
   init: async () => {
     try {
       const info = await api.getWorkspaceInfo();
@@ -101,6 +134,8 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
       set({
         projectRoot: info.project_root,
         project: info.project,
+        dirty: info.dirty,
+        recentProjects: info.recent_projects ?? [],
         measurementState: info.state,
         mcpUrl: info.mcp_url,
         safeModeUnlocked: info.safe_mode_unlocked,
@@ -124,11 +159,64 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
       listen("sysvars-updated", () => {
         api.listSysvars().then((sysvars) => set({ sysvars })).catch(() => {});
       }),
+      listen("workspace-changed", () => {
+        get().refreshWorkspace();
+      }),
     ]);
 
     return () => {
       unlisteners.forEach((u) => u());
     };
+  },
+
+  createProject: async (parentDir, name, description, template) => {
+    try {
+      await api.createProject(parentDir, name, description, template);
+      await get().refreshWorkspace();
+      set({ selectedNodeId: null });
+      get().pushToast("success", `已创建并打开工程：${name}`);
+      return true;
+    } catch (e) {
+      get().pushToast("error", `创建工程失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  openProject: async (path) => {
+    try {
+      const proj = await api.loadProjectDir(path);
+      await get().refreshWorkspace();
+      set({ selectedNodeId: null });
+      get().pushToast("success", `已打开工程：${proj.name}`);
+      return true;
+    } catch (e) {
+      get().pushToast("error", `打开工程失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  saveProjectToDisk: async () => {
+    try {
+      await api.saveProjectDisk();
+      await get().refreshWorkspace();
+      get().pushToast("success", `工程已保存：${get().project?.name ?? ""}`);
+      return true;
+    } catch (e) {
+      get().pushToast("error", `保存工程失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  saveProjectAs: async (targetDir, newName) => {
+    try {
+      const proj = await api.saveProjectAs(targetDir, newName);
+      await get().refreshWorkspace();
+      get().pushToast("success", `工程已另存为：${proj.name}`);
+      return true;
+    } catch (e) {
+      get().pushToast("error", `另存为失败: ${String(e)}`);
+      return false;
+    }
   },
 
   refreshRuntime: async () => {

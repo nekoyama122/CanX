@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Database, Plus, Radio, Trash2 } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { Database, FolderOpen, Plus, Radio, Trash2 } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { BusMode, TopologyNode } from "../../types/canx";
@@ -10,7 +11,9 @@ interface CanBusPanelProps {
 
 export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
+  const projectRoot = useCanxStore((s) => s.projectRoot);
   const upsertNode = useCanxStore((s) => s.upsertNode);
+  const pushToast = useCanxStore((s) => s.pushToast);
 
   const busNodes = (project?.nodes ?? []).filter((n) => n.kind === "can_bus");
   const activeBus = (nodeId ? busNodes.find((n) => n.id === nodeId) : busNodes[0]) ?? null;
@@ -162,6 +165,32 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
             onChange={(e) => setNewDbcPath(e.target.value)}
             placeholder="输入相对工程目录或绝对路径 .dbc 文件"
           />
+          <button
+            className="btn btn-sm"
+            onClick={async () => {
+              const picked = await open({
+                directory: false,
+                multiple: false,
+                title: "选择 DBC 数据库文件（外部文件将自动复制到工程 databases/ 目录）",
+                defaultPath: projectRoot || undefined,
+                filters: [{ name: "CAN Database (*.dbc)", extensions: ["dbc"] }],
+              });
+              if (typeof picked === "string" && picked) {
+                try {
+                  const rel = await api.importProjectAsset(picked, "dbc", true);
+                  setNewDbcPath(rel);
+                  if (!cfg.dbc_files.includes(rel)) {
+                    updateCfg({ dbc_files: [...cfg.dbc_files, rel] });
+                    pushToast("success", `已挂载 DBC：${rel}`);
+                  }
+                } catch (e) {
+                  pushToast("error", String(e));
+                }
+              }
+            }}
+          >
+            <FolderOpen size={12} /> 浏览 DBC...
+          </button>
           <button
             className="btn btn-primary btn-sm"
             onClick={() => {

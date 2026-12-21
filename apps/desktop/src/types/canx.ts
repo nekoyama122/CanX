@@ -205,9 +205,17 @@ export interface CanxProject {
   edges: TopologyEdge[];
 }
 
+export interface RecentProjectEntry {
+  name: string;
+  path: string;
+  last_opened_ms: number;
+}
+
 export interface WorkspaceInfo {
   project_root: string;
   project: CanxProject;
+  dirty: boolean;
+  recent_projects: RecentProjectEntry[];
   state: MeasurementState;
   mcp_url: string;
   safe_mode_unlocked: boolean;

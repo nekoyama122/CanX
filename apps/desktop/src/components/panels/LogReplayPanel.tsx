@@ -1,5 +1,6 @@
 import React from "react";
-import { Disc3, Pause, Play, Repeat, Square } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { Disc3, FolderOpen, Pause, Play, Repeat, Square } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { TopologyNode } from "../../types/canx";
@@ -10,6 +11,7 @@ interface LogReplayPanelProps {
 
 export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
+  const projectRoot = useCanxStore((s) => s.projectRoot);
   const replays = useCanxStore((s) => s.replays);
   const upsertNode = useCanxStore((s) => s.upsertNode);
   const refreshRuntime = useCanxStore((s) => s.refreshRuntime);
@@ -66,12 +68,37 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="field">
           <label>日志文件路径（.asc / .csv）</label>
-          <input
-            className="input"
-            style={{ fontFamily: "var(--font-mono)" }}
-            value={cfg.log_path}
-            onChange={(e) => updateCfg({ log_path: e.target.value })}
-          />
+          <div style={{ display: "flex", gap: 6 }}>
+            <input
+              className="input"
+              style={{ flex: 1, fontFamily: "var(--font-mono)" }}
+              value={cfg.log_path}
+              onChange={(e) => updateCfg({ log_path: e.target.value })}
+            />
+            <button
+              className="btn btn-sm"
+              onClick={async () => {
+                const picked = await open({
+                  directory: false,
+                  multiple: false,
+                  title: "选择 CAN 日志文件（外部文件将自动复制到工程 logs/ 目录）",
+                  defaultPath: projectRoot || undefined,
+                  filters: [{ name: "CAN Log (*.asc, *.csv)", extensions: ["asc", "csv"] }],
+                });
+                if (typeof picked === "string" && picked) {
+                  try {
+                    const rel = await api.importProjectAsset(picked, "log", true);
+                    updateCfg({ log_path: rel });
+                    pushToast("success", `已加载回放日志：${rel}`);
+                  } catch (e) {
+                    pushToast("error", String(e));
+                  }
+                }
+              }}
+            >
+              <FolderOpen size={12} /> 浏览日志...
+            </button>
+          </div>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
