@@ -27,10 +27,15 @@
 5. **全局系统变量（SysVars）分组与结构体**：
    - 支持 **分组（Group）** 与嵌套 **结构体（Struct）**，支持点路径读写（如 `Powertrain::MotorState.rpm`）。
    - 全模块通用：Python（`ctx.sysvar.get/set/group` + `@on_sysvar_change`）、示波器（自动展平结构体数值成员实时绘图）、自定义模组 Panel/HTML、MCP CLI Agent 与独立系统变量管理窗口（左分组树 + 表格内展开结构体成员滑块/开关控制）。
-6. **内置多标签 AI 终端 & 完整 MCP 闭环**：
+6. **工程管理体系（手动保存模式）**：
+   - 顶栏新增 **「文件 ▾」** 菜单，支持 **新建工程（4 套模板：单路 CAN-FD / 双路实时+回放 / 复制 Demo / 空白）**、**打开工程（文件夹或 `.canx.yaml`）**、**最近工程持久化（`%APPDATA%\CanX\recent_projects.json`，启动自动恢复上次工程）**、**手动保存（`Ctrl+S` + `*` 未保存标记）**、**工程另存为（完整深拷贝 `databases/nodes/tests/logs/modules`）**。
+   - 切换工程时自动停测量（释放真实 VN1630 句柄与 Python Worker）、清空旧工程 Trace/Scope/日志/回放/端口态、重写新工程 `.mcp.json` 与 `.canx/stubs/` 并跨窗口同步。
+   - `CanBusPanel` 与 `LogReplayPanel` 均已接入原生文件浏览弹窗，选中工程外部 `.dbc` / `.asc` / `.csv` 后自动复制到工程 `databases/` / `logs/` 并转为便携相对路径。
+7. **内置多标签 AI 终端 & 完整 MCP 闭环**：
    - 支持 **多终端会话标签页**（`+ 新建` / 独立关闭），快捷按钮为 **`agy` / `claude` / `codex`**（已移除 `gemini`）；支持停靠左/下/右/弹出独立窗口，折叠隐藏时改为 CSS 隐藏不卸载组件，后端维护 256KB 历史缓冲，开关终端永不丢失进程与输出。
-   - 内置 MCP Server（`http://127.0.0.1:18765/mcp`，自动写 `.mcp.json`）已补齐 **全套拓扑与系统变量增删改连线工具**（`topology_add_node` / `update` / `delete` / `connect` / `disconnect`、`sysvar_define` / `remove` / `set` / `list`、`dbc_inspect`、`measurement_control`、`bus_send_frame/signal`、`trace_query`、`scope_get_stats`、`replay_control`、`automation_run`），并通过 `project_events` / `sysvar_events` 实时刷新桌面端画布与窗口。
-7. **暂缓项**：
+   - 内置 MCP Server（`http://127.0.0.1:18765/mcp`，自动写工程根目录 `.mcp.json`）已补齐 **全套拓扑与系统变量增删改连线工具**（`topology_add_node` / `update` / `delete` / `connect` / `disconnect`、`sysvar_define` / `remove` / `set` / `list`、`dbc_inspect`、`measurement_control`、`bus_send_frame/signal`、`trace_query`、`scope_get_stats`、`replay_control`、`automation_run`），并通过 `project_events` / `sysvar_events` / `workspace_events` 实时刷新桌面端画布与窗口。
+   - **各 CLI Agent 自动加载 MCP 现状**：`claude` 会自动发现工程目录 `.mcp.json`（首次需信任确认）；`agy` 需配置 `~/.gemini/config/mcp_config.json`（或工作区插件 `.agents/plugins/.../mcp_config.json`）；`codex` 需配置 `~/.codex/config.toml` 或启动传 `-c mcp_servers.canx.url="$env:CANX_MCP_URL"`。
+8. **暂缓项**：
    - **CDD / UDS 诊断解析**已确认延后开发（`CanBusConfig` 已预留 `cdd_files`）。
 
 ---
@@ -89,8 +94,8 @@ f:\project_gen2\CanX\
 ├── examples/demo_vehicle/     # 演示工程（Live+Replay 总线、DBC、BMS/MCU、烟雾测试、含结构体示例的 sysvars.yaml）
 └── apps/desktop/
     ├── src-tauri/src/
-    │   ├── engine.rs          # CanxEngine（真实 VN1630 TX/RX 生命周期、端口路由、MCP 写操作与实时广播、3项 E2E 单测）
-    │   ├── lib.rs             # Tauri v2 Commands（优先按 exe 目录定位便携路径、多会话 PTY、跨窗口事件转发）
+    │   ├── engine.rs          # CanxEngine（工程管理、真实 VN1630 TX/RX、端口路由、MCP 写操作与广播、4项 E2E 单测）
+    │   ├── lib.rs             # Tauri v2 Commands（便携路径、工程创建/打开/保存/另存为、多会话 PTY、跨窗口同步）
     │   ├── pty.rs             # 多会话 PtyManager（HashMap<session_id> + 256KB 历史缓冲）
     │   └── ide.rs             # VS Code / PyCharm 外部脚本启动器
     └── src/
@@ -103,8 +108,9 @@ f:\project_gen2\CanX\
                 ├── ScopePanel.tsx          # CANoe Graphics 风格示波器（左表右图、Step 波形、双游标、SignalSearchModal）
                 ├── CustomModulePanel.tsx   # 自定义模组独立窗口（运行视图 + 拖拽 Panel Designer + HTML 编辑器 + 接口配置）
                 ├── ChannelMappingPanel.tsx # 通道映射 + 只听模式 + Virtual VN1630 故障注入
-                ├── CanBusPanel.tsx         # Live/Replay 模式、波特率/采样点、DBC 管理
-                ├── LogReplayPanel.tsx      # 独立回放控制
+                ├── CanBusPanel.tsx         # Live/Replay 模式、波特率/采样点、DBC 原生浏览导入与预览
+                ├── LogReplayPanel.tsx      # 独立回放控制 + 日志原生浏览导入
+                ├── ProjectDialogs.tsx      # 新建工程（4套模板）与工程另存为模态框
                 ├── SysVarPanel.tsx         # 左侧分组树 + 结构体可展开树表与成员字段编辑器
                 ├── TerminalPanel.tsx       # 多标签持久化 xterm.js 终端（agy/claude/codex）
                 └── LogsPanel.tsx           # 运行日志台
