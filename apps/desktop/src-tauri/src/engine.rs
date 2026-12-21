@@ -698,59 +698,80 @@ impl CanxEngine {
             });
         }
 
-        // Launch Python Worker for ECU nodes and Automation Scripts
+        // Launch Python Worker for ECU nodes and Automation Scripts (gracefully degraded if Python is not installed on target machine)
         let root = self.project_root.read().clone();
         let py_exe = resolve_python_executable(&root, proj.ide.python_executable.as_deref());
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<PyToCoreMessage>();
 
-        let bridge = PythonBridge::spawn(&py_exe, &self.sdk_root, &root, in_tx)
-            .await
-            .map_err(|e| format!("Failed to start Python worker ({}): {}", py_exe, e))?;
-
-        let ecu_nodes: Vec<PyNodeDescriptor> = proj
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.kind {
-                NodeKind::EcuNode(sc) if sc.enabled => Some(PyNodeDescriptor {
-                    node_id: n.id.clone(),
-                    name: n.name.clone(),
-                    script_path: sc.script_path.clone(),
-                    buses: proj.connected_buses(&n.id),
-                }),
-                NodeKind::CustomModule(cm) if cm.enable_python && !cm.script_path.trim().is_empty() => {
-                    Some(PyNodeDescriptor {
-                        node_id: n.id.clone(),
-                        name: n.name.clone(),
-                        script_path: cm.script_path.clone(),
-                        buses: proj.connected_buses(&n.id),
+        match PythonBridge::spawn(&py_exe, &self.sdk_root, &root, in_tx).await {
+            Ok(bridge) => {
+                let ecu_nodes: Vec<PyNodeDescriptor> = proj
+                    .nodes
+                    .iter()
+                    .filter_map(|n| match &n.kind {
+                        NodeKind::EcuNode(sc) if sc.enabled => Some(PyNodeDescriptor {
+                            node_id: n.id.clone(),
+                            name: n.name.clone(),
+                            script_path: sc.script_path.clone(),
+                            buses: proj.connected_buses(&n.id),
+                        }),
+                        NodeKind::CustomModule(cm)
+                            if cm.enable_python && !cm.script_path.trim().is_empty() =>
+                        {
+                            Some(PyNodeDescriptor {
+                                node_id: n.id.clone(),
+                                name: n.name.clone(),
+                                script_path: cm.script_path.clone(),
+                                buses: proj.connected_buses(&n.id),
+                            })
+                        }
+                        _ => None,
                     })
-                }
-                _ => None,
-            })
-            .collect();
+                    .collect();
 
-        let sv_map: HashMap<String, SysVarValue> = self
-            .sysvars
-            .list()
-            .into_iter()
-            .map(|d| (d.name, d.value))
-            .collect();
+                let sv_map: HashMap<String, SysVarValue> = self
+                    .sysvars
+                    .list()
+                    .into_iter()
+                    .map(|d| (d.name, d.value))
+                    .collect();
 
-        bridge.send(CoreToPyMessage::StartNodes {
-            nodes: ecu_nodes,
-            sysvars: sv_map,
-        });
+                bridge.send(CoreToPyMessage::StartNodes {
+                    nodes: ecu_nodes,
+                    sysvars: sv_map,
+                });
 
-        *self.py_bridge.lock().await = Some(bridge);
-        self.push_log("system", "info", "Measurement started (Virtual/Mapped Channels + Python Worker active)");
+                *self.py_bridge.lock().await = Some(bridge);
+                self.push_log(
+                    "system",
+                    "info",
+                    "Measurement started (Virtual/Mapped Channels + Python Worker active)",
+                );
 
-        // Pump incoming messages from Python Worker
-        let eng = self.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = in_rx.recv().await {
-                eng.handle_py_message(msg).await;
+                // Pump incoming messages from Python Worker
+                let eng = self.clone();
+                tokio::spawn(async move {
+                    while let Some(msg) = in_rx.recv().await {
+                        eng.handle_py_message(msg).await;
+                    }
+                });
             }
-        });
+            Err(e) => {
+                self.push_log(
+                    "python_worker",
+                    "warn",
+                    format!(
+                        "Python 运行环境未就绪 ({}): {}。已跳过 Python 脚本节点，CAN 硬件通道与 Trace/示波器正常运行。",
+                        py_exe, e
+                    ),
+                );
+                self.push_log(
+                    "system",
+                    "info",
+                    "Measurement started (Hardware/Virtual Channels active; Python Worker skipped)",
+                );
+            }
+        }
 
         Ok(())
     }

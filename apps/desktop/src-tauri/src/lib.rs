@@ -481,17 +481,36 @@ async fn pty_close(state: State<'_, AppState>, session_id: String) -> Result<(),
 }
 
 fn locate_repo_paths() -> (PathBuf, PathBuf) {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut cur = Some(cwd.as_path());
-    while let Some(dir) = cur {
-        let sdk = dir.join("python");
-        let demo = dir.join("examples").join("demo_vehicle");
-        if sdk.join("canx_sdk").exists() && demo.exists() {
-            return (demo, sdk);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
         }
-        cur = dir.parent();
     }
-    (cwd.clone(), cwd.join("python"))
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+
+    for start in &roots {
+        let mut cur = Some(start.as_path());
+        while let Some(dir) = cur {
+            let sdk = dir.join("python");
+            let demo = dir.join("examples").join("demo_vehicle");
+            if sdk.join("canx_sdk").exists() && demo.exists() {
+                return (demo, sdk);
+            }
+            cur = dir.parent();
+        }
+    }
+
+    let fallback = roots
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("."));
+    (
+        fallback.join("examples").join("demo_vehicle"),
+        fallback.join("python"),
+    )
 }
 
 pub fn run() {

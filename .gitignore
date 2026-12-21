@@ -8,6 +8,7 @@ apps/desktop/src-tauri/gen/
 node_modules/
 apps/desktop/node_modules/
 apps/desktop/dist/
+dist-portable/
 *.tsbuildinfo
 
 # Python
