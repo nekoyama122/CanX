@@ -1,0 +1,141 @@
+import React from "react";
+import { Disc3, Pause, Play, Repeat, Square } from "lucide-react";
+import { api } from "../../api/client";
+import { useCanxStore } from "../../store/useCanxStore";
+import type { TopologyNode } from "../../types/canx";
+
+interface LogReplayPanelProps {
+  nodeId?: string;
+}
+
+export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
+  const project = useCanxStore((s) => s.project);
+  const replays = useCanxStore((s) => s.replays);
+  const upsertNode = useCanxStore((s) => s.upsertNode);
+  const refreshRuntime = useCanxStore((s) => s.refreshRuntime);
+  const pushToast = useCanxStore((s) => s.pushToast);
+
+  const replayNodes = (project?.nodes ?? []).filter((n) => n.kind === "log_replay");
+  const activeNode =
+    (nodeId ? replayNodes.find((n) => n.id === nodeId) : replayNodes[0]) ?? null;
+
+  if (!activeNode || activeNode.kind !== "log_replay") {
+    return <div className="empty-state">未找到对应的 Log Replay 模块。</div>;
+  }
+
+  const cfg = activeNode.config;
+  const status = replays.find((r) => r.node_id === activeNode.id);
+
+  const updateCfg = (patch: Partial<typeof cfg>) => {
+    const next: TopologyNode = {
+      ...activeNode,
+      config: { ...cfg, ...patch },
+    };
+    upsertNode(next);
+  };
+
+  const cmd = async (action: string, value?: number) => {
+    try {
+      await api.controlReplay(activeNode.id, action, value);
+      await refreshRuntime();
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  const curSec = (status?.current_us ?? 0) / 1_000_000;
+  const durSec = Math.max(0.01, (status?.duration_us ?? 1) / 1_000_000);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <Disc3 size={17} color="#d97706" />
+        <h3 style={{ fontSize: 15, fontWeight: 600 }}>
+          独立日志回放 — <span style={{ color: "#b45309" }}>{activeNode.name}</span>
+        </h3>
+        <span className="pill pill-amber">
+          回放总线：{status?.bus_id || "未连接"}
+        </span>
+        {status && (
+          <span className="pill pill-blue">
+            {status.state.toUpperCase()} · {status.current_index} / {status.total_frames} 帧
+          </span>
+        )}
+      </div>
+
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div className="field">
+          <label>日志文件路径（.asc / .csv）</label>
+          <input
+            className="input"
+            style={{ fontFamily: "var(--font-mono)" }}
+            value={cfg.log_path}
+            onChange={(e) => updateCfg({ log_path: e.target.value })}
+          />
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button className="btn btn-run btn-sm" onClick={() => cmd("play")}>
+            <Play size={12} /> 播放
+          </button>
+          <button className="btn btn-sm" onClick={() => cmd("pause")}>
+            <Pause size={12} /> 暂停
+          </button>
+          <button className="btn btn-sm" onClick={() => cmd("stop")}>
+            <Square size={12} /> 停止
+          </button>
+
+          <select
+            className="select"
+            value={cfg.speed}
+            onChange={(e) => {
+              const spd = Number(e.target.value);
+              updateCfg({ speed: spd });
+              cmd("set_speed", spd);
+            }}
+          >
+            <option value={0.25}>0.25x 倍速</option>
+            <option value={0.5}>0.5x 倍速</option>
+            <option value={1.0}>1.0x 实时</option>
+            <option value={2.0}>2.0x 快速</option>
+            <option value={5.0}>5.0x 极速</option>
+          </select>
+
+          <button
+            className={`btn btn-sm ${cfg.loop_playback ? "btn-primary" : ""}`}
+            onClick={() => {
+              const next = !cfg.loop_playback;
+              updateCfg({ loop_playback: next });
+              cmd("set_loop", next ? 1 : 0);
+            }}
+          >
+            <Repeat size={12} /> 循环：{cfg.loop_playback ? "开" : "关"}
+          </button>
+        </div>
+
+        {/* Timeline Scrubber */}
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, minWidth: 60 }}>
+            {curSec.toFixed(2)}s
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={durSec}
+            step={0.02}
+            value={Math.min(curSec, durSec)}
+            onChange={(e) => cmd("seek_sec", Number(e.target.value))}
+            style={{ flex: 1, accentColor: "#d97706" }}
+          />
+          <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, minWidth: 60 }}>
+            {durSec.toFixed(2)}s
+          </span>
+        </div>
+
+        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+          零冲突隔离：日志回放仅注入其连接的独立 <b>Replay 总线</b>，不会与实时总线的 ECU 节点或自动化测试脚本冲突。
+        </div>
+      </div>
+    </div>
+  );
+};

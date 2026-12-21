@@ -1,0 +1,13 @@
+[package]
+name = "canx-hal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+canx-core = { path = "../canx-core" }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+libloading.workspace = true
+tracing.workspace = true

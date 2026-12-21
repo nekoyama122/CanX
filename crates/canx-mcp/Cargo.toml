@@ -1,0 +1,13 @@
+[package]
+name = "canx-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+anyhow.workspace = true

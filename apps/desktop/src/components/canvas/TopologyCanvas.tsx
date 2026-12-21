@@ -1,0 +1,1535 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  applyNodeChanges,
+  Background,
+  BackgroundVariant,
+  BaseEdge,
+  ConnectionMode,
+  Controls,
+  Handle,
+  MiniMap,
+  Position,
+  ReactFlow,
+  ReactFlowProvider,
+  useInternalNode,
+  useReactFlow,
+  useStore,
+  useUpdateNodeInternals,
+  type Connection,
+  type Edge,
+  type EdgeProps,
+  type FinalConnectionState,
+  type Node,
+  type NodeChange,
+  type NodeProps,
+} from "@xyflow/react";
+import {
+  Activity,
+  Blocks,
+  Cable,
+  Cpu,
+  Disc3,
+  ExternalLink,
+  FlaskConical,
+  ListTree,
+  Play,
+  Radio,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { useCanxStore } from "../../store/useCanxStore";
+import type { CanxProject, TopologyNode } from "../../types/canx";
+
+const DEFAULT_BUS_LENGTH = 680;
+const BUS_RAIL_HEIGHT = 54;
+
+type CanxFlowData = {
+  topo: TopologyNode;
+  running: boolean;
+  busLength?: number;
+  onDoubleClick: (node: TopologyNode) => void;
+  onRunAuto: (id: string) => void;
+  onBusResizePreview?: (busId: string, x: number, length: number) => void;
+  onBusResizeCommit?: (busId: string, x: number, length: number) => void;
+};
+
+type BusEdgeData = {
+  isReplay: boolean;
+  busTapRatio: number | null;
+  laneIndex: number;
+  laneCount: number;
+  peerLabel?: string;
+  peerColor?: string;
+  onTapCommit: (edgeId: string, ratio: number | null) => void;
+};
+
+const PORT_KIND_COLOR: Record<string, string> = {
+  can_bus: "#005fb8",
+  signal: "#0f7b3e",
+  event: "#c26a00",
+  json: "#6d28d9",
+};
+
+function getHandleCenter(
+  node: ReturnType<typeof useInternalNode>,
+  handleId?: string | null
+): { x: number; y: number; side: Position } {
+  if (!node) return { x: 0, y: 0, side: Position.Right };
+  const absX = node.internals.positionAbsolute.x;
+  const absY = node.internals.positionAbsolute.y;
+  const bounds = node.internals.handleBounds?.source ?? [];
+  if (handleId) {
+    const found = bounds.find((h) => h.id === handleId);
+    if (found) {
+      return {
+        x: absX + found.x + found.width / 2,
+        y: absY + found.y + found.height / 2,
+        side: found.position,
+      };
+    }
+  }
+  const w = node.measured.width ?? 200;
+  const h = node.measured.height ?? 84;
+  return { x: absX + w / 2, y: absY + h / 2, side: Position.Right };
+}
+
+/**
+ * Build an aesthetic orthogonal SVG path with smooth rounded corners (fillet radius `r`).
+ */
+function buildRoundedOrthogonalPath(
+  pts: Array<{ x: number; y: number }>,
+  radius = 10
+): string {
+  if (pts.length < 2) return "";
+  if (pts.length === 2) {
+    return `M ${pts[0].x} ${pts[0].y} L ${pts[1].x} ${pts[1].y}`;
+  }
+
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const next = pts[i + 1];
+
+    const v1x = curr.x - prev.x;
+    const v1y = curr.y - prev.y;
+    const len1 = Math.hypot(v1x, v1y);
+
+    const v2x = next.x - curr.x;
+    const v2y = next.y - curr.y;
+    const len2 = Math.hypot(v2x, v2y);
+
+    if (len1 < 1 || len2 < 1) {
+      d += ` L ${curr.x} ${curr.y}`;
+      continue;
+    }
+
+    const r = Math.min(radius, len1 / 2, len2 / 2);
+    const p1x = curr.x - (v1x / len1) * r;
+    const p1y = curr.y - (v1y / len1) * r;
+    const p2x = curr.x + (v2x / len2) * r;
+    const p2y = curr.y + (v2y / len2) * r;
+
+    d += ` L ${p1x} ${p1y} Q ${curr.x} ${curr.y} ${p2x} ${p2y}`;
+  }
+  const last = pts[pts.length - 1];
+  d += ` L ${last.x} ${last.y}`;
+  return d;
+}
+
+/**
+ * Custom 60fps Auto-Optimized Perpendicular CAN Bus Edge:
+ * - Always drops strictly perpendicular to the horizontal bus (zero pointless bends).
+ * - Uses smooth rounded orthogonal corners whenever a module extends outside the bus endpoints.
+ * - Renders a draggable tap junction circle directly on the horizontal CAN Bus rail.
+ */
+const CanBusPerpendicularEdge: React.FC<EdgeProps> = ({
+  id,
+  source,
+  target,
+  sourceHandleId,
+  targetHandleId,
+  selected,
+  style,
+  data,
+}) => {
+  const edgeData = (data ?? {}) as unknown as BusEdgeData;
+  const srcNode = useInternalNode(source);
+  const dstNode = useInternalNode(target);
+  const { screenToFlowPosition } = useReactFlow();
+  const [dragRatio, setDragRatio] = useState<number | null>(null);
+
+  if (!srcNode || !dstNode) return null;
+
+  const isSrcBus = srcNode.type === "canBusRail";
+  const isDstBus = dstNode.type === "canBusRail";
+
+  // Peer-to-peer CustomModule <-> CustomModule orthogonal port connection!
+  if (!isSrcBus && !isDstBus) {
+    const p1 = getHandleCenter(srcNode, sourceHandleId);
+    const p2 = getHandleCenter(dstNode, targetHandleId);
+    const offset = 24;
+    const stepOut = (pt: { x: number; y: number; side: Position }) => {
+      switch (pt.side) {
+        case Position.Left:
+          return { x: pt.x - offset, y: pt.y };
+        case Position.Right:
+          return { x: pt.x + offset, y: pt.y };
+        case Position.Top:
+          return { x: pt.x, y: pt.y - offset };
+        case Position.Bottom:
+          return { x: pt.x, y: pt.y + offset };
+      }
+    };
+    const o1 = stepOut(p1);
+    const o2 = stepOut(p2);
+
+    const pts: Array<{ x: number; y: number }> = [{ x: p1.x, y: p1.y }, o1];
+    const horiz1 = p1.side === Position.Left || p1.side === Position.Right;
+    const horiz2 = p2.side === Position.Left || p2.side === Position.Right;
+    if (horiz1 && horiz2) {
+      const midX = (o1.x + o2.x) / 2;
+      pts.push({ x: midX, y: o1.y }, { x: midX, y: o2.y });
+    } else if (!horiz1 && !horiz2) {
+      const midY = (o1.y + o2.y) / 2;
+      pts.push({ x: o1.x, y: midY }, { x: o2.x, y: midY });
+    } else if (horiz1) {
+      pts.push({ x: o2.x, y: o1.y });
+    } else {
+      pts.push({ x: o1.x, y: o2.y });
+    }
+    pts.push(o2, { x: p2.x, y: p2.y });
+
+    const peerPath = buildRoundedOrthogonalPath(pts, 8);
+    const midPt = pts[Math.floor(pts.length / 2)];
+    const stroke = selected ? "#005fb8" : edgeData.peerColor ?? "#0f7b3e";
+
+    return (
+      <g>
+        <BaseEdge
+          id={id}
+          path={peerPath}
+          interactionWidth={22}
+          style={{ ...style, stroke, strokeWidth: selected ? 3 : 2 }}
+        />
+        <circle cx={p1.x} cy={p1.y} r={3.5} fill={stroke} />
+        <circle cx={p2.x} cy={p2.y} r={3.5} fill="#ffffff" stroke={stroke} strokeWidth={2} />
+        {edgeData.peerLabel && (
+          <g transform={`translate(${midPt.x}, ${midPt.y - 10})`} style={{ pointerEvents: "none" }}>
+            <rect
+              x={-Math.max(36, edgeData.peerLabel.length * 3.5 + 8)}
+              y={-9}
+              width={Math.max(72, edgeData.peerLabel.length * 7 + 16)}
+              height={16}
+              rx={2}
+              fill="#ffffff"
+              stroke={selected ? "#005fb8" : "#c5cdd8"}
+              strokeWidth={1}
+            />
+            <text
+              textAnchor="middle"
+              dominantBaseline="central"
+              y={-1}
+              fontSize={10}
+              fontFamily="Consolas, monospace"
+              fill={selected ? "#005fb8" : "#334155"}
+            >
+              {edgeData.peerLabel}
+            </text>
+          </g>
+        )}
+      </g>
+    );
+  }
+
+  const busNode = isSrcBus ? srcNode : dstNode;
+  const modNode = isSrcBus ? dstNode : srcNode;
+  const busData = busNode.data as unknown as CanxFlowData | undefined;
+
+  const busLeft = busNode.internals.positionAbsolute.x;
+  const busW = busData?.busLength ?? busNode.measured.width ?? DEFAULT_BUS_LENGTH;
+  const busH = busNode.measured.height ?? BUS_RAIL_HEIGHT;
+  const busRight = busLeft + busW;
+  const busY = busNode.internals.positionAbsolute.y + busH / 2;
+
+  const modLeft = modNode.internals.positionAbsolute.x;
+  const modTop = modNode.internals.positionAbsolute.y;
+  const modW = modNode.measured.width ?? 185;
+  const modH = modNode.measured.height ?? 76;
+  const modRight = modLeft + modW;
+  const modBottom = modTop + modH;
+  const modCenterX = modLeft + modW / 2;
+  const modCenterY = modTop + modH / 2;
+
+  const effectiveRatio = dragRatio ?? edgeData.busTapRatio;
+  const isInlineLeft = modRight <= busLeft + 24 && modTop < busY + 14 && modBottom > busY - 14;
+  const isInlineRight = modLeft >= busRight - 24 && modTop < busY + 14 && modBottom > busY - 14;
+
+  let path = "";
+  let tapX = busLeft + busW / 2;
+  let tapMovable = true;
+
+  if (isInlineLeft) {
+    tapX = busLeft + 3;
+    tapMovable = false;
+    if (busY >= modTop + 8 && busY <= modBottom - 8) {
+      path = buildRoundedOrthogonalPath([
+        { x: modRight, y: busY },
+        { x: tapX, y: busY },
+      ]);
+    } else {
+      const midX = (modRight + tapX) / 2;
+      path = buildRoundedOrthogonalPath([
+        { x: modRight, y: modCenterY },
+        { x: midX, y: modCenterY },
+        { x: midX, y: busY },
+        { x: tapX, y: busY },
+      ]);
+    }
+  } else if (isInlineRight) {
+    tapX = busRight - 3;
+    tapMovable = false;
+    if (busY >= modTop + 8 && busY <= modBottom - 8) {
+      path = buildRoundedOrthogonalPath([
+        { x: modLeft, y: busY },
+        { x: tapX, y: busY },
+      ]);
+    } else {
+      const midX = (modLeft + tapX) / 2;
+      path = buildRoundedOrthogonalPath([
+        { x: modLeft, y: modCenterY },
+        { x: midX, y: modCenterY },
+        { x: midX, y: busY },
+        { x: tapX, y: busY },
+      ]);
+    }
+  } else {
+    const isAbove = modCenterY < busY;
+    const modEdgeY = isAbove ? modBottom : modTop;
+    const desiredX = effectiveRatio != null ? busLeft + effectiveRatio * busW : modCenterX;
+    tapX = Math.max(busLeft + 14, Math.min(busRight - 14, desiredX));
+
+    const modAnchorX =
+      tapX >= modLeft + 14 && tapX <= modRight - 14
+        ? tapX
+        : Math.max(modLeft + 14, Math.min(modRight - 14, modCenterX));
+
+    if (Math.abs(modAnchorX - tapX) < 1.5) {
+      path = `M ${tapX} ${modEdgeY} L ${tapX} ${busY}`;
+    } else {
+      const laneOffset =
+        edgeData.laneCount > 1
+          ? (edgeData.laneIndex - (edgeData.laneCount - 1) / 2) * 14
+          : 0;
+      const midY = (modEdgeY + busY) / 2 + laneOffset;
+      path = buildRoundedOrthogonalPath([
+        { x: modAnchorX, y: modEdgeY },
+        { x: modAnchorX, y: midY },
+        { x: tapX, y: midY },
+        { x: tapX, y: busY },
+      ]);
+    }
+  }
+
+  const strokeColor = selected
+    ? "#1a73e8"
+    : edgeData.isReplay
+    ? "#d97706"
+    : "#1a73e8";
+
+  const startDragTap = (e: React.PointerEvent<SVGCircleElement>) => {
+    if (!tapMovable) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    let latestRatio = Math.max(0.02, Math.min(0.98, (tapX - busLeft) / busW));
+
+    const onMove = (ev: PointerEvent) => {
+      const flowPt = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
+      latestRatio = Math.max(0.02, Math.min(0.98, (flowPt.x - busLeft) / busW));
+      setDragRatio(latestRatio);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      setDragRatio(null);
+      edgeData.onTapCommit?.(id, latestRatio);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  return (
+    <g>
+      <BaseEdge id={id} path={path} interactionWidth={24} style={style} />
+      <circle
+        cx={tapX}
+        cy={busY}
+        r={selected ? 6.5 : 5}
+        fill={selected ? strokeColor : "#ffffff"}
+        stroke={strokeColor}
+        strokeWidth={2.4}
+        style={{
+          cursor: tapMovable ? "ew-resize" : "default",
+          pointerEvents: "all",
+        }}
+        onPointerDown={startDragTap}
+      >
+        <title>
+          {tapMovable ? "拖动圆点可沿总线微调接入位置" : "总线端点接入"}
+        </title>
+      </circle>
+    </g>
+  );
+};
+
+/**
+ * Horizontal CAN Bus Rail Node:
+ * - Adjustable length via sleek left & right end resize grips!
+ * - Zero visible fixed dots; dense invisible magnetic snap handles across the full length
+ *   so dropping a wire ANYWHERE along the bus snaps cleanly and reliably!
+ */
+const CanBusRailNode: React.FC<NodeProps> = ({ id, data, selected, positionAbsoluteX }) => {
+  const { topo, busLength, onDoubleClick, onBusResizePreview, onBusResizeCommit } =
+    data as unknown as CanxFlowData;
+  const isConnecting = useStore((s) => Boolean(s.connection?.inProgress));
+  const { screenToFlowPosition } = useReactFlow();
+  const updateNodeInternals = useUpdateNodeInternals();
+
+  const length =
+    busLength ?? (topo.kind === "can_bus" ? topo.config.length : undefined) ?? DEFAULT_BUS_LENGTH;
+
+  // Dense invisible snap points along the bus (spaced ~70px apart) so React Flow snaps anywhere!
+  const snapStops = useMemo(() => {
+    const count = Math.max(4, Math.min(28, Math.round(length / 70)));
+    return Array.from({ length: count + 1 }, (_, i) => i / count);
+  }, [length]);
+
+  useEffect(() => {
+    updateNodeInternals(id);
+  }, [id, length, snapStops.length, updateNodeInternals]);
+
+  if (topo.kind !== "can_bus") return null;
+  const isLive = topo.config.mode === "live";
+
+  const startResize = (side: "left" | "right", e: React.PointerEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+
+    const startX = positionAbsoluteX;
+    const startLen = length;
+    const startFlowX = screenToFlowPosition({ x: e.clientX, y: e.clientY }).x;
+
+    let latestX = startX;
+    let latestLen = startLen;
+
+    const onMove = (ev: PointerEvent) => {
+      const currFlowX = screenToFlowPosition({ x: ev.clientX, y: ev.clientY }).x;
+      const dx = currFlowX - startFlowX;
+      if (side === "right") {
+        latestX = startX;
+        latestLen = Math.max(240, Math.min(2400, startLen + dx));
+      } else {
+        const clampedLen = Math.max(240, Math.min(2400, startLen - dx));
+        latestX = startX + (startLen - clampedLen);
+        latestLen = clampedLen;
+      }
+      onBusResizePreview?.(id, latestX, latestLen);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      onBusResizeCommit?.(id, latestX, latestLen);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  return (
+    <div
+      className={`canx-bus-rail ${isLive ? "live" : "replay"} ${selected ? "selected" : ""}`}
+      style={{ width: length }}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onDoubleClick(topo);
+      }}
+      title="双击打开总线与 DBC 配置；拖动左右两端可调整总线长度；拖线至任意位置自动吸附"
+    >
+      {/* Visual highlight zone while dragging a wire */}
+      {isConnecting && (
+        <div
+          style={{
+            position: "absolute",
+            inset: "6px 0",
+            borderRadius: 10,
+            background: isLive ? "rgba(26, 115, 232, 0.08)" : "rgba(217, 119, 6, 0.09)",
+            border: `1.5px dashed ${isLive ? "#1a73e8" : "#d97706"}`,
+            pointerEvents: "none",
+          }}
+        />
+      )}
+
+      {/* Dense invisible magnetic snap handles along the entire bus bar (type="source" required by ConnectionMode.Loose!) */}
+      {snapStops.map((ratio, idx) => (
+        <Handle
+          key={idx}
+          id={`bus-snap-${idx}`}
+          type="source"
+          position={Position.Top}
+          isConnectable={true}
+          style={{
+            left: `${ratio * 100}%`,
+            top: "50%",
+            transform: "translate(-50%, -50%)",
+            width: 32,
+            height: 44,
+            borderRadius: 8,
+            opacity: 0,
+            pointerEvents: isConnecting ? "all" : "none",
+            zIndex: isConnecting ? 10 : 0,
+          }}
+        />
+      ))}
+
+      {/* Clean Horizontal Bus Trunk Line */}
+      <div className="canx-bus-line" />
+
+      {/* Left & Right Drag-to-Resize End Grips */}
+      <div
+        className="bus-resize-grip nodrag nopan"
+        style={{ left: -7 }}
+        title="向左/右拖动调整总线左端长度"
+        onPointerDown={(e) => startResize("left", e)}
+      />
+      <div
+        className="bus-resize-grip nodrag nopan"
+        style={{ right: -7 }}
+        title="向左/右拖动调整总线右端长度"
+        onPointerDown={(e) => startResize("right", e)}
+      />
+
+      {/* Minimalist Floating Bus Pill Label (offset cleanly above left end so wires never overlap text) */}
+      <div className="canx-bus-label">
+        <Radio size={12} color={isLive ? "#1a73e8" : "#d97706"} />
+        <span>{topo.name}</span>
+        <span className={`pill ${isLive ? "pill-blue" : "pill-amber"}`}>
+          {isLive ? "LIVE" : "REPLAY"}
+        </span>
+        <span style={{ color: "var(--text-secondary)", fontWeight: 500, fontSize: 11 }}>
+          {(topo.config.bitrate / 1000).toFixed(0)}k
+          {topo.config.is_fd ? `/${(topo.config.data_bitrate / 1_000_000).toFixed(0)}M FD` : ""} ·{" "}
+          {topo.config.dbc_files.length} DBC
+        </span>
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Compact Antigravity-style Card for non-bus modules.
+ */
+const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
+  const { topo, running, onDoubleClick, onRunAuto } = data as unknown as CanxFlowData;
+
+  const meta = (() => {
+    switch (topo.kind) {
+      case "can_channel":
+        return {
+          icon: <Cable size={14} color="#1a73e8" />,
+          badge: topo.config.mapping.is_virtual ? "Virtual" : "Real HW",
+          badgeCls: topo.config.mapping.is_virtual ? "pill-blue" : "pill-green",
+        };
+      case "ecu_node":
+        return {
+          icon: <Cpu size={14} color="#7c3aed" />,
+          badge: "ECU",
+          badgeCls: "pill-purple",
+        };
+      case "automation_script":
+        return {
+          icon: <FlaskConical size={14} color="#d93025" />,
+          badge: "Test",
+          badgeCls: "pill-rose",
+        };
+      case "trace":
+        return {
+          icon: <ListTree size={14} color="#1a73e8" />,
+          badge: "Trace",
+          badgeCls: "pill-blue",
+        };
+      case "oscilloscope":
+        return {
+          icon: <Activity size={14} color="#188038" />,
+          badge: "Scope",
+          badgeCls: "pill-green",
+        };
+      case "log_replay":
+        return {
+          icon: <Disc3 size={14} color="#d97706" />,
+          badge: "Replay",
+          badgeCls: "pill-amber",
+        };
+      default:
+        return { icon: null, badge: "", badgeCls: "pill-slate" };
+    }
+  })();
+
+  return (
+    <div
+      className={`canx-node ${selected ? "selected" : ""}`}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onDoubleClick(topo);
+      }}
+      title="双击打开独立窗口 / IDE；拖线到总线任意位置自动连接；右键可删除"
+    >
+      <Handle id="top" type="source" position={Position.Top} />
+      <Handle id="bottom" type="source" position={Position.Bottom} />
+      <Handle id="left" type="source" position={Position.Left} />
+      <Handle id="right" type="source" position={Position.Right} />
+
+      <div className="canx-node-hdr">
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          {meta.icon}
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {topo.name}
+          </span>
+        </div>
+        <span className={`pill ${meta.badgeCls}`}>{meta.badge}</span>
+      </div>
+
+      <div className="canx-node-body">
+        {topo.kind === "can_channel" && (
+          <>
+            <div style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-primary)" }}>
+              {topo.config.mapping.device_serial} · CH{topo.config.mapping.hardware_channel}
+            </div>
+            {topo.config.fault_bus_off && (
+              <span className="pill pill-rose" style={{ width: "fit-content" }}>
+                Bus-Off
+              </span>
+            )}
+          </>
+        )}
+
+        {(topo.kind === "ecu_node" || topo.kind === "automation_script") && (
+          <>
+            <div
+              style={{
+                fontFamily: "var(--font-mono)",
+                fontSize: 11,
+                color: "var(--text-secondary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {topo.config.script_path}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 3 }}>
+              <span
+                style={{
+                  fontSize: 11,
+                  color: running && topo.config.enabled ? "#188038" : "var(--text-muted)",
+                  fontWeight: 500,
+                }}
+              >
+                ● {running && topo.config.enabled ? "运行中" : "空闲"}
+              </span>
+              <div style={{ display: "flex", gap: 4 }}>
+                {topo.kind === "automation_script" && (
+                  <button
+                    className="btn btn-sm btn-run nodrag"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRunAuto(topo.id);
+                    }}
+                  >
+                    <Play size={10} /> 运行
+                  </button>
+                )}
+                <button
+                  className="btn btn-sm nodrag"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDoubleClick(topo);
+                  }}
+                >
+                  <ExternalLink size={10} /> IDE
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        {topo.kind === "log_replay" && (
+          <div style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+            {topo.config.log_path || "(未选择日志)"} · {topo.config.speed}x
+          </div>
+        )}
+
+        {topo.kind === "trace" && <div style={{ fontSize: 11 }}>双击打开独立 Trace 窗口</div>}
+
+        {topo.kind === "oscilloscope" && (
+          <div style={{ fontSize: 11 }}>
+            {topo.config.signals.length} 个监控信号 · 窗口 {topo.config.time_window_sec}s
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Custom Multi-Port Module Node:
+ * Renders user-defined named ports on Left / Right / Top / Bottom edges with type color coding.
+ * Supports both CAN Bus attachment and peer-to-peer CustomModule <-> CustomModule wiring!
+ */
+const CustomModuleFlowNode: React.FC<NodeProps> = ({ id, data, selected }) => {
+  const { topo, running, onDoubleClick } = data as unknown as CanxFlowData;
+  const updateNodeInternals = useUpdateNodeInternals();
+
+  const ports = topo.kind === "custom_module" ? topo.config.ports : [];
+  const portSig = ports.map((p) => `${p.id}:${p.side}:${p.kind}:${p.direction}`).join("|");
+
+  useEffect(() => {
+    updateNodeInternals(id);
+  }, [id, portSig, updateNodeInternals]);
+
+  if (topo.kind !== "custom_module") return null;
+
+  const leftPorts = ports.filter((p) => p.side === "left");
+  const rightPorts = ports.filter((p) => p.side === "right");
+  const topPorts = ports.filter((p) => p.side === "top");
+  const bottomPorts = ports.filter((p) => p.side === "bottom");
+
+  const sideRows = Math.max(leftPorts.length, rightPorts.length, 1);
+  const minH = Math.max(82, 46 + sideRows * 22);
+  const minW = Math.max(210, Math.max(topPorts.length, bottomPorts.length) * 78 + 44);
+
+  const dirGlyph = (d: string) => (d === "input" ? "▸" : d === "output" ? "◂" : "◆");
+
+  return (
+    <div
+      className={`canx-node canx-custom-node ${selected ? "selected" : ""}`}
+      style={{ minWidth: minW, minHeight: minH, position: "relative" }}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onDoubleClick(topo);
+      }}
+      title="双击打开自定义模组（拖拽 UI 设计器 / HTML 代码 / 自定义接口编辑器）"
+    >
+      {/* Top Ports */}
+      {topPorts.map((p, idx) => {
+        const pct = ((idx + 1) / (topPorts.length + 1)) * 100;
+        const c = PORT_KIND_COLOR[p.kind] ?? "#005fb8";
+        return (
+          <React.Fragment key={p.id}>
+            <Handle
+              id={p.id}
+              type="source"
+              position={Position.Top}
+              style={{
+                left: `${pct}%`,
+                top: -5,
+                width: 10,
+                height: 10,
+                background: p.direction === "input" ? "#ffffff" : c,
+                border: `2px solid ${c}`,
+              }}
+              title={`${p.name} (${p.direction} / ${p.kind})`}
+            />
+            <span
+              style={{
+                position: "absolute",
+                left: `${pct}%`,
+                top: 4,
+                transform: "translateX(-50%)",
+                fontSize: 9,
+                fontFamily: "var(--font-mono)",
+                color: c,
+                pointerEvents: "none",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {p.name}
+            </span>
+          </React.Fragment>
+        );
+      })}
+
+      {/* Bottom Ports */}
+      {bottomPorts.map((p, idx) => {
+        const pct = ((idx + 1) / (bottomPorts.length + 1)) * 100;
+        const c = PORT_KIND_COLOR[p.kind] ?? "#005fb8";
+        return (
+          <React.Fragment key={p.id}>
+            <Handle
+              id={p.id}
+              type="source"
+              position={Position.Bottom}
+              style={{
+                left: `${pct}%`,
+                bottom: -5,
+                width: 10,
+                height: 10,
+                background: p.direction === "input" ? "#ffffff" : c,
+                border: `2px solid ${c}`,
+              }}
+              title={`${p.name} (${p.direction} / ${p.kind})`}
+            />
+            <span
+              style={{
+                position: "absolute",
+                left: `${pct}%`,
+                bottom: 4,
+                transform: "translateX(-50%)",
+                fontSize: 9,
+                fontFamily: "var(--font-mono)",
+                color: c,
+                pointerEvents: "none",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {p.name}
+            </span>
+          </React.Fragment>
+        );
+      })}
+
+      {/* Header */}
+      <div
+        className="canx-node-hdr"
+        style={{
+          marginTop: topPorts.length > 0 ? 12 : 0,
+          background: "#edf3fb",
+          borderBottomColor: "#c9d7ea",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <Blocks size={13} color="#005fb8" />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {topo.name}
+          </span>
+        </div>
+        <span className={`pill ${topo.config.ui_mode === "html" ? "pill-purple" : "pill-blue"}`}>
+          {topo.config.ui_mode === "html" ? "HTML" : "PANEL"}
+        </span>
+      </div>
+
+      {/* Body with Left & Right Port Rows */}
+      <div
+        className="canx-node-body"
+        style={{
+          paddingBottom: bottomPorts.length > 0 ? 16 : 8,
+          gap: 4,
+        }}
+      >
+        {ports.length === 0 ? (
+          <div style={{ fontSize: 11, color: "var(--text-muted)", textAlign: "center", padding: "6px 0" }}>
+            空模组 · 双击编辑接口与 UI
+          </div>
+        ) : (
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 14, minHeight: sideRows * 20 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
+              {leftPorts.map((p) => {
+                const c = PORT_KIND_COLOR[p.kind] ?? "#005fb8";
+                return (
+                  <div
+                    key={p.id}
+                    style={{
+                      position: "relative",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 4,
+                      height: 18,
+                      fontSize: 10,
+                      fontFamily: "var(--font-mono)",
+                      color: "#1e293b",
+                    }}
+                  >
+                    <Handle
+                      id={p.id}
+                      type="source"
+                      position={Position.Left}
+                      style={{
+                        left: -15,
+                        top: "50%",
+                        transform: "translateY(-50%)",
+                        width: 10,
+                        height: 10,
+                        background: p.direction === "input" ? "#ffffff" : c,
+                        border: `2px solid ${c}`,
+                      }}
+                      title={`${p.name} (${p.direction} / ${p.kind})`}
+                    />
+                    <span style={{ color: c, fontWeight: 700 }}>{dirGlyph(p.direction)}</span>
+                    <span>{p.name}</span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-end" }}>
+              {rightPorts.map((p) => {
+                const c = PORT_KIND_COLOR[p.kind] ?? "#005fb8";
+                return (
+                  <div
+                    key={p.id}
+                    style={{
+                      position: "relative",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 4,
+                      height: 18,
+                      fontSize: 10,
+                      fontFamily: "var(--font-mono)",
+                      color: "#1e293b",
+                    }}
+                  >
+                    <span>{p.name}</span>
+                    <span style={{ color: c, fontWeight: 700 }}>{dirGlyph(p.direction)}</span>
+                    <Handle
+                      id={p.id}
+                      type="source"
+                      position={Position.Right}
+                      style={{
+                        right: -15,
+                        top: "50%",
+                        transform: "translateY(-50%)",
+                        width: 10,
+                        height: 10,
+                        background: p.direction === "input" ? "#ffffff" : c,
+                        border: `2px solid ${c}`,
+                      }}
+                      title={`${p.name} (${p.direction} / ${p.kind})`}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            fontSize: 10,
+            color: "var(--text-muted)",
+            borderTop: "1px solid #eceff4",
+            paddingTop: 4,
+            marginTop: 2,
+          }}
+        >
+          <span>{ports.length} 接口 · {topo.config.panel_widgets.length} 控件</span>
+          <span style={{ color: running && topo.config.enable_python ? "#0f7b3e" : "var(--text-muted)" }}>
+            {topo.config.enable_python ? (running ? "● PY运行" : "○ PY") : "纯UI"}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const nodeTypes = {
+  canBusRail: CanBusRailNode,
+  canxModule: CanxModuleNode,
+  customModule: CustomModuleFlowNode,
+};
+
+const edgeTypes = {
+  busPerp: CanBusPerpendicularEdge,
+};
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  type: "edge" | "node";
+  id: string;
+  label: string;
+  node?: TopologyNode;
+}
+
+/**
+ * Automatic Schematic Topology Optimizer:
+ * Arranges horizontal Live & Replay buses in clean swimlanes, sizes bus lengths to fit all attached
+ * modules, aligns channels/replays on the left, ECUs/Tests neatly above, Trace/Scope cleanly below,
+ * and clears manual tap offsets so every wire is 100% straight and perpendicular!
+ */
+function computeAutoLayout(project: CanxProject): CanxProject {
+  const nodes = project.nodes.map((n) => ({
+    ...n,
+    position: { ...n.position },
+    config: { ...n.config } as any,
+  })) as TopologyNode[];
+  const edges = project.edges.map((e) => ({ ...e, bus_tap_ratio: null }));
+
+  const buses = nodes.filter((n) => n.kind === "can_bus");
+  const liveBuses = buses.filter((b) => b.kind === "can_bus" && b.config.mode === "live");
+  const replayBuses = buses.filter((b) => b.kind === "can_bus" && b.config.mode === "replay");
+  const orderedBuses = [...liveBuses, ...replayBuses];
+
+  const placed = new Set<string>();
+  const BUS_START_X = 290;
+  let currentY = 175;
+
+  const connectedPeers = (busId: string) => {
+    const peerIds = new Set<string>();
+    for (const e of edges) {
+      if (e.source === busId) peerIds.add(e.target);
+      else if (e.target === busId) peerIds.add(e.source);
+    }
+    return nodes.filter((n) => peerIds.has(n.id));
+  };
+
+  for (let bi = 0; bi < orderedBuses.length; bi++) {
+    const bus = orderedBuses[bi];
+    if (bus.kind !== "can_bus") continue;
+    const peers = connectedPeers(bus.id);
+
+    const leftPeers = peers.filter(
+      (p) => (p.kind === "can_channel" || p.kind === "log_replay") && !placed.has(p.id)
+    );
+    const topPeers = peers.filter(
+      (p) => (p.kind === "ecu_node" || p.kind === "automation_script") && !placed.has(p.id)
+    );
+    const bottomPeers = peers.filter(
+      (p) => (p.kind === "trace" || p.kind === "oscilloscope" || p.kind === "custom_module") && !placed.has(p.id)
+    );
+
+    const maxCols = Math.max(topPeers.length, bottomPeers.length, 2);
+    const busLen = Math.max(540, maxCols * 225 + 60);
+
+    bus.position = { x: BUS_START_X, y: currentY };
+    bus.config.length = busLen;
+    placed.add(bus.id);
+
+    // Inline left (CAN Channel / Log Replay)
+    leftPeers.forEach((p, idx) => {
+      p.position = { x: 40, y: currentY - 12 + idx * 96 };
+      placed.add(p.id);
+    });
+
+    // Evenly spaced row above bus (ECUs & Test Scripts)
+    topPeers.forEach((p, idx) => {
+      const spacing = busLen / (topPeers.length + 1);
+      p.position = { x: Math.round(BUS_START_X + spacing * (idx + 1) - 92), y: currentY - 145 };
+      placed.add(p.id);
+    });
+
+    // Evenly spaced row below bus (Trace & Scope)
+    bottomPeers.forEach((p, idx) => {
+      const spacing = busLen / (bottomPeers.length + 1);
+      p.position = { x: Math.round(BUS_START_X + spacing * (idx + 1) - 92), y: currentY + 115 };
+      placed.add(p.id);
+    });
+
+    currentY += 320;
+  }
+
+  // Place any unconnected floating modules neatly at the bottom
+  let orphanX = 40;
+  for (const n of nodes) {
+    if (!placed.has(n.id)) {
+      n.position = { x: orphanX, y: currentY };
+      orphanX += 220;
+    }
+  }
+
+  return { ...project, nodes, edges };
+}
+
+const TopologyCanvasInner: React.FC = () => {
+  const project = useCanxStore((s) => s.project);
+  const measurementState = useCanxStore((s) => s.measurementState);
+  const selectedNodeId = useCanxStore((s) => s.selectedNodeId);
+  const selectNode = useCanxStore((s) => s.selectNode);
+  const openNodeWindow = useCanxStore((s) => s.openNodeWindow);
+  const moveNode = useCanxStore((s) => s.moveNode);
+  const resizeBus = useCanxStore((s) => s.resizeBus);
+  const applyAutoLayout = useCanxStore((s) => s.applyAutoLayout);
+  const updateEdgeTap = useCanxStore((s) => s.updateEdgeTap);
+  const deleteNode = useCanxStore((s) => s.deleteNode);
+  const connectNodes = useCanxStore((s) => s.connectNodes);
+  const disconnectEdge = useCanxStore((s) => s.disconnectEdge);
+  const runAutomationNode = useCanxStore((s) => s.runAutomationNode);
+
+  const { screenToFlowPosition, fitView } = useReactFlow();
+  const [rfNodes, setRfNodes] = useState<Node[]>([]);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const draggingNodeIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const close = () => setCtxMenu(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.closest(".xterm"))
+      ) {
+        return;
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedEdgeId) {
+        e.preventDefault();
+        disconnectEdge(selectedEdgeId);
+        setSelectedEdgeId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedEdgeId, disconnectEdge]);
+
+  const handleBusResizePreview = useCallback((busId: string, x: number, length: number) => {
+    setRfNodes((prev) =>
+      prev.map((n) =>
+        n.id === busId
+          ? {
+              ...n,
+              position: { ...n.position, x },
+              data: { ...n.data, busLength: length },
+            }
+          : n
+      )
+    );
+  }, []);
+
+  const handleBusResizeCommit = useCallback(
+    (busId: string, x: number, length: number) => {
+      resizeBus(busId, x, length);
+    },
+    [resizeBus]
+  );
+
+  // Sync project nodes -> local React Flow state (ZERO circular dependencies!)
+  useEffect(() => {
+    if (!project) return;
+    setRfNodes((prev) => {
+      const prevMap = new Map(prev.map((n) => [n.id, n]));
+      return project.nodes.map((n) => {
+        const existing = prevMap.get(n.id);
+        const keepPos =
+          existing && draggingNodeIdsRef.current.has(n.id) ? existing.position : n.position;
+        return {
+          id: n.id,
+          type:
+            n.kind === "can_bus"
+              ? "canBusRail"
+              : n.kind === "custom_module"
+              ? "customModule"
+              : "canxModule",
+          position: keepPos,
+          selected: n.id === selectedNodeId,
+          data: {
+            topo: n,
+            running: measurementState === "running",
+            busLength: n.kind === "can_bus" ? n.config.length ?? DEFAULT_BUS_LENGTH : undefined,
+            onDoubleClick: openNodeWindow,
+            onRunAuto: runAutomationNode,
+            onBusResizePreview: handleBusResizePreview,
+            onBusResizeCommit: handleBusResizeCommit,
+          } satisfies CanxFlowData,
+        };
+      });
+    });
+  }, [
+    project,
+    measurementState,
+    selectedNodeId,
+    openNodeWindow,
+    runAutomationNode,
+    handleBusResizePreview,
+    handleBusResizeCommit,
+  ]);
+
+  const handleTapCommit = useCallback(
+    (edgeId: string, ratio: number | null) => {
+      updateEdgeTap(edgeId, ratio);
+    },
+    [updateEdgeTap]
+  );
+
+  const flowEdges: Edge[] = useMemo(() => {
+    if (!project) return [];
+    const nodeMap = new Map(project.nodes.map((n) => [n.id, n]));
+
+    // Count edges per bus so L-bend lanes never overlap
+    const busEdgeLists = new Map<string, string[]>();
+    for (const e of project.edges) {
+      const s = nodeMap.get(e.source);
+      const t = nodeMap.get(e.target);
+      const bid = s?.kind === "can_bus" ? s.id : t?.kind === "can_bus" ? t.id : null;
+      if (bid) {
+        const arr = busEdgeLists.get(bid) ?? [];
+        arr.push(e.id);
+        busEdgeLists.set(bid, arr);
+      }
+    }
+
+    return project.edges.map((e) => {
+      const srcNode = nodeMap.get(e.source);
+      const dstNode = nodeMap.get(e.target);
+      const isReplay =
+        (srcNode?.kind === "can_bus" && srcNode.config.mode === "replay") ||
+        (dstNode?.kind === "can_bus" && dstNode.config.mode === "replay");
+      const isSelected = e.id === selectedEdgeId;
+
+      const bid =
+        srcNode?.kind === "can_bus"
+          ? srcNode.id
+          : dstNode?.kind === "can_bus"
+          ? dstNode.id
+          : null;
+      const laneArr = bid ? busEdgeLists.get(bid) ?? [] : [];
+      const laneIndex = Math.max(0, laneArr.indexOf(e.id));
+
+      const isPeerCustom =
+        srcNode?.kind === "custom_module" && dstNode?.kind === "custom_module";
+      let peerLabel: string | undefined;
+      let peerColor: string | undefined;
+      if (isPeerCustom) {
+        const sp = srcNode.config.ports.find(
+          (p) => p.id === e.source_handle || p.name === e.source_handle
+        );
+        const tp = dstNode.config.ports.find(
+          (p) => p.id === e.target_handle || p.name === e.target_handle
+        );
+        if (sp && tp) {
+          peerLabel = `${sp.name} → ${tp.name}`;
+          peerColor = PORT_KIND_COLOR[sp.kind] ?? "#0f7b3e";
+        }
+      }
+
+      return {
+        id: e.id,
+        source: e.source,
+        sourceHandle: e.source_handle ?? undefined,
+        target: e.target,
+        targetHandle: e.target_handle ?? undefined,
+        type: "busPerp",
+        selected: isSelected,
+        focusable: true,
+        selectable: true,
+        animated: measurementState === "running" && !isReplay,
+        style: {
+          stroke: isSelected
+            ? "#005fb8"
+            : isPeerCustom
+            ? peerColor ?? "#0f7b3e"
+            : isReplay
+            ? "#d97706"
+            : "#64748b",
+          strokeWidth: isSelected ? 3.2 : 2,
+        },
+        data: {
+          isReplay,
+          busTapRatio: e.bus_tap_ratio ?? null,
+          laneIndex,
+          laneCount: laneArr.length,
+          peerLabel,
+          peerColor,
+          onTapCommit: handleTapCommit,
+        } satisfies BusEdgeData,
+      };
+    });
+  }, [project, measurementState, selectedEdgeId, handleTapCommit]);
+
+  const onNodesChange = useCallback(
+    (changes: NodeChange[]) => {
+      for (const ch of changes) {
+        if (ch.type === "position") {
+          if (ch.dragging) draggingNodeIdsRef.current.add(ch.id);
+          else draggingNodeIdsRef.current.delete(ch.id);
+        }
+        if (ch.type === "select" && ch.selected) {
+          selectNode(ch.id);
+          setSelectedEdgeId(null);
+        }
+      }
+      setRfNodes((nds) => applyNodeChanges(changes, nds));
+    },
+    [selectNode]
+  );
+
+  const onNodeDragStart = useCallback(
+    (_: unknown, node: Node) => {
+      draggingNodeIdsRef.current.add(node.id);
+      if (!project || node.type === "canBusRail") return;
+      for (const e of project.edges) {
+        if ((e.source === node.id || e.target === node.id) && e.bus_tap_ratio != null) {
+          updateEdgeTap(e.id, null);
+        }
+      }
+    },
+    [project, updateEdgeTap]
+  );
+
+  const onNodeDragStop = useCallback(
+    (_: unknown, node: Node) => {
+      draggingNodeIdsRef.current.delete(node.id);
+      moveNode(node.id, Math.round(node.position.x), Math.round(node.position.y));
+    },
+    [moveNode]
+  );
+
+  const onConnect = useCallback(
+    (conn: Connection) => {
+      if (!conn.source || !conn.target) return;
+      const cleanHandle = (h?: string | null) =>
+        !h || h.startsWith("bus-snap-") || ["top", "bottom", "left", "right"].includes(h)
+          ? null
+          : h;
+      connectNodes({
+        id: `e_${conn.source}_${conn.target}_${Date.now()}`,
+        source: conn.source,
+        source_handle: cleanHandle(conn.sourceHandle),
+        target: conn.target,
+        target_handle: cleanHandle(conn.targetHandle),
+        bus_tap_ratio: null,
+      });
+    },
+    [connectNodes]
+  );
+
+  // Guaranteed magnetic drop onto ANYWHERE along ANY horizontal CAN Bus rail!
+  const onConnectEnd = useCallback(
+    (event: MouseEvent | TouchEvent, connectionState: FinalConnectionState) => {
+      if (connectionState.isValid || !connectionState.fromNode || !project) return;
+
+      const clientX =
+        "changedTouches" in event ? event.changedTouches[0]?.clientX ?? 0 : event.clientX;
+      const clientY =
+        "changedTouches" in event ? event.changedTouches[0]?.clientY ?? 0 : event.clientY;
+      const dropPt = screenToFlowPosition({ x: clientX, y: clientY });
+      const fromId = connectionState.fromNode.id;
+      const rawFromHandle = connectionState.fromHandle?.id ?? null;
+      const cleanFromHandle =
+        !rawFromHandle ||
+        rawFromHandle.startsWith("bus-snap-") ||
+        ["top", "bottom", "left", "right"].includes(rawFromHandle)
+          ? null
+          : rawFromHandle;
+
+      // Find any CAN Bus rail whose horizontal bounding box contains the drop point (with generous 44px margin)
+      for (const n of rfNodes) {
+        if (n.id === fromId) continue;
+        const topo = (n.data as unknown as CanxFlowData)?.topo;
+        if (!topo) continue;
+
+        if (topo.kind === "can_bus") {
+          const busLen =
+            (n.data as unknown as CanxFlowData)?.busLength ??
+            topo.config.length ??
+            DEFAULT_BUS_LENGTH;
+          const left = n.position.x - 28;
+          const right = n.position.x + busLen + 28;
+          const centerY = n.position.y + BUS_RAIL_HEIGHT / 2;
+
+          if (dropPt.x >= left && dropPt.x <= right && Math.abs(dropPt.y - centerY) <= 44) {
+            connectNodes({
+              id: `e_${fromId}_${n.id}_${Date.now()}`,
+              source: fromId,
+              source_handle: cleanFromHandle,
+              target: n.id,
+              target_handle: null,
+              bus_tap_ratio: null,
+            });
+            return;
+          }
+        }
+      }
+    },
+    [project, rfNodes, screenToFlowPosition, connectNodes]
+  );
+
+  const handleAutoLayout = async () => {
+    if (!project) return;
+    const optimized = computeAutoLayout(project);
+    await applyAutoLayout(optimized);
+    setTimeout(() => fitView({ padding: 0.14, duration: 280 }), 60);
+  };
+
+  return (
+    <div style={{ width: "100%", height: "100%", position: "relative" }}>
+      <ReactFlow
+        nodes={rfNodes}
+        edges={flowEdges}
+        nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
+        connectionMode={ConnectionMode.Loose}
+        connectionRadius={44}
+        onNodesChange={onNodesChange}
+        onNodeDragStart={onNodeDragStart}
+        onNodeDragStop={onNodeDragStop}
+        onConnect={onConnect}
+        onConnectEnd={onConnectEnd}
+        onEdgeClick={(_, edge) => {
+          setSelectedEdgeId(edge.id);
+          selectNode(null);
+        }}
+        onPaneClick={() => {
+          setSelectedEdgeId(null);
+          selectNode(null);
+          setCtxMenu(null);
+        }}
+        onEdgeContextMenu={(ev, edge) => {
+          ev.preventDefault();
+          setSelectedEdgeId(edge.id);
+          setCtxMenu({
+            x: ev.clientX,
+            y: ev.clientY,
+            type: "edge",
+            id: edge.id,
+            label: `${edge.source} ↔ ${edge.target}`,
+          });
+        }}
+        onNodeContextMenu={(ev, node) => {
+          ev.preventDefault();
+          const topo = (node.data as unknown as CanxFlowData)?.topo;
+          if (!topo) return;
+          selectNode(node.id);
+          setCtxMenu({
+            x: ev.clientX,
+            y: ev.clientY,
+            type: "node",
+            id: node.id,
+            label: topo.name,
+            node: topo,
+          });
+        }}
+        onEdgesDelete={(deleted) => {
+          deleted.forEach((e) => disconnectEdge(e.id));
+          setSelectedEdgeId(null);
+        }}
+        deleteKeyCode={["Delete", "Backspace"]}
+        fitView
+        fitViewOptions={{ padding: 0.14 }}
+        proOptions={{ hideAttribution: true }}
+      >
+        <Background variant={BackgroundVariant.Dots} gap={20} size={1.1} color="#d5dce6" />
+        <Controls showInteractive={false} />
+        <MiniMap
+          style={{
+            background: "#ffffff",
+            border: "1px solid #e5e7eb",
+            borderRadius: 8,
+          }}
+          maskColor="rgba(241, 243, 244, 0.72)"
+          nodeColor={(n) => {
+            const topo = (n.data as unknown as CanxFlowData)?.topo;
+            if (!topo) return "#94a3b8";
+            if (topo.kind === "can_bus") return topo.config.mode === "live" ? "#1a73e8" : "#d97706";
+            if (topo.kind === "can_channel") return "#60a5fa";
+            if (topo.kind === "log_replay") return "#f59e0b";
+            if (topo.kind === "custom_module") return "#005fb8";
+            return "#8b5cf6";
+          }}
+        />
+      </ReactFlow>
+
+      {/* Top-Right Floating Auto-Layout Optimizer Button */}
+      <div style={{ position: "absolute", top: 10, right: 12, zIndex: 15 }}>
+        <button
+          className="btn"
+          style={{ boxShadow: "var(--shadow-sm)" }}
+          onClick={handleAutoLayout}
+          title="自动优化总线长度、模块排布和垂直连线"
+        >
+          <Sparkles size={12} color="#005fb8" /> 自动优化拓扑
+        </button>
+      </div>
+
+      {/* Subtle Floating Hint Bar */}
+      <div
+        style={{
+          position: "absolute",
+          left: 10,
+          bottom: 10,
+          background: "#f4f6f9",
+          border: "1px solid var(--border-strong)",
+          borderRadius: 2,
+          padding: "3px 9px",
+          fontSize: 11,
+          color: "var(--text-secondary)",
+          pointerEvents: "none",
+        }}
+      >
+        拖线至总线任意位置自动吸附 · 拖动总线两端调整长度 · 双击打开独立窗口 · 选中连线按 <b>Del</b> 或右键删除
+      </div>
+
+      {/* Right-Click Context Menu */}
+      {ctxMenu && (
+        <div
+          className="context-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div
+            style={{
+              padding: "4px 10px 6px",
+              fontSize: 11,
+              color: "var(--text-muted)",
+              borderBottom: "1px solid var(--border)",
+              marginBottom: 4,
+            }}
+          >
+            {ctxMenu.label}
+          </div>
+          {ctxMenu.type === "edge" ? (
+            <button
+              className="context-menu-item danger"
+              onClick={() => {
+                disconnectEdge(ctxMenu.id);
+                setSelectedEdgeId(null);
+                setCtxMenu(null);
+              }}
+            >
+              <Trash2 size={13} /> 删除连线 (Delete)
+            </button>
+          ) : (
+            <>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  if (ctxMenu.node) openNodeWindow(ctxMenu.node);
+                  setCtxMenu(null);
+                }}
+              >
+                <ExternalLink size={13} /> 打开独立窗口 / IDE
+              </button>
+              <button
+                className="context-menu-item danger"
+                onClick={() => {
+                  deleteNode(ctxMenu.id);
+                  setCtxMenu(null);
+                }}
+              >
+                <Trash2 size={13} /> 删除模块
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const TopologyCanvas: React.FC = () => (
+  <ReactFlowProvider>
+    <TopologyCanvasInner />
+  </ReactFlowProvider>
+);

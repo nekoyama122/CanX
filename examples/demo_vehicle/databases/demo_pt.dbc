@@ -1,0 +1,39 @@
+VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_: BMS MCU VCU Cluster
+
+BO_ 256 BMS_Status: 8 BMS
+ SG_ PackSOC : 0|10@1+ (0.1,0) [0|100] "%" VCU,Cluster
+ SG_ PackVoltage : 10|12@1+ (0.2,0) [0|800] "V" VCU
+ SG_ PackCurrent : 24|16@1- (0.1,0) [-500|500] "A" VCU
+ SG_ PackTemp : 40|8@1+ (1,-40) [-40|215] "degC" VCU,Cluster
+ SG_ FaultLevel : 48|2@1+ (1,0) [0|3] "" VCU,Cluster
+ SG_ RollingCounter : 52|4@1+ (1,0) [0|15] "" VCU
+
+BO_ 272 MCU_Status: 8 MCU
+ SG_ MotorSpeed : 0|16@1- (1,0) [-15000|15000] "rpm" VCU,Cluster
+ SG_ MotorTorque : 16|16@1- (0.1,0) [-500|500] "Nm" VCU
+ SG_ InverterTemp : 32|8@1+ (1,-40) [-40|215] "degC" VCU
+ SG_ DriveReady : 40|1@1+ (1,0) [0|1] "" VCU,Cluster
+
+BO_ 288 VCU_Command: 8 VCU
+ SG_ TorqueReq : 0|16@1- (0.1,0) [-400|400] "Nm" MCU
+ SG_ ChargeEnable : 16|1@1+ (1,0) [0|1] "" BMS
+ SG_ DriveMode : 20|3@1+ (1,0) [0|7] "" MCU,Cluster
+
+BO_ 512 Cluster_Alert: 8 Cluster
+ SG_ LowSocWarn : 0|1@1+ (1,0) [0|1] "" VCU
+ SG_ OverTempWarn : 1|1@1+ (1,0) [0|1] "" VCU
+ SG_ VehicleSpeed : 8|16@1+ (0.01,0) [0|300] "km/h" VCU
+
+VAL_ 256 FaultLevel 0 "NoFault" 1 "Warning" 2 "Critical" 3 "Emergency" ;
+VAL_ 288 DriveMode 0 "Park" 1 "Eco" 2 "Normal" 3 "Sport" 4 "Reverse" ;
+
+BA_ "GenMsgCycleTime" BO_ 256 50;
+BA_ "GenMsgCycleTime" BO_ 272 50;
+BA_ "GenMsgCycleTime" BO_ 288 100;
+BA_ "GenMsgCycleTime" BO_ 512 100;

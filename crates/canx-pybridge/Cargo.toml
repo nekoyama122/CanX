@@ -1,0 +1,14 @@
+[package]
+name = "canx-pybridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+canx-core = { path = "../canx-core" }
+canx-codec = { path = "../canx-codec" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true

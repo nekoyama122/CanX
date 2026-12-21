@@ -1,0 +1,10 @@
+[package]
+name = "canx-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true

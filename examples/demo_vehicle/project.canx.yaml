@@ -1,0 +1,200 @@
+name: Demo Vehicle Powertrain
+version: 0.1.0
+description: Demo CanX project showcasing Hardware-Agnostic CAN Channel Mapping (Virtual VN1630), Horizontal Bus Topology, Python ECU Nodes, Automation Script, Trace, Oscilloscope, and Isolated Replay Bus.
+ide:
+  preferred_ide: vscode
+  custom_command: null
+  python_executable: null
+nodes:
+- id: ch_pt_1
+  name: CAN Channel 1
+  position:
+    x: 127.0
+    y: 42.0
+  kind: can_channel
+  config:
+    logical_channel: 1
+    enabled: true
+    silent: false
+    mapping:
+      driver_kind: virtual_vn1630
+      device_serial: VN1630-VIRT-0001
+      hardware_channel: 1
+      is_virtual: true
+    virtual_loopback_to: null
+    fault_drop_rate_pct: 0.0
+    fault_latency_us: 0
+    fault_bus_off: false
+- id: bus_pt_live
+  name: Powertrain_FD
+  position:
+    x: 114.0
+    y: 191.0
+  kind: can_bus
+  config:
+    mode: live
+    is_fd: true
+    bitrate: 500000
+    data_bitrate: 2000000
+    sample_point: 80.0
+    data_sample_point: 75.0
+    sjw: 1
+    termination_resistor: true
+    length: 1062.0
+    dbc_files:
+    - databases/demo_pt.dbc
+    cdd_files: []
+- id: ecu_bms
+  name: BMS_Sim
+  position:
+    x: 341.0
+    y: 26.0
+  kind: ecu_node
+  config:
+    script_path: nodes/bms_sim.py
+    enabled: true
+    auto_start: true
+    args: {}
+- id: ecu_mcu
+  name: MCU_Sim
+  position:
+    x: 551.0
+    y: 28.0
+  kind: ecu_node
+  config:
+    script_path: nodes/mcu_sim.py
+    enabled: true
+    auto_start: true
+    args: {}
+- id: auto_smoke
+  name: Smoke Test
+  position:
+    x: 768.0
+    y: 28.0
+  kind: automation_script
+  config:
+    script_path: tests/test_powertrain_smoke.py
+    enabled: true
+    auto_start: false
+    args: {}
+- id: trace_live
+  name: Trace (Live)
+  position:
+    x: 427.0
+    y: 267.0
+  kind: trace
+  config:
+    max_entries: 100000
+    display_mode: chronological
+    auto_record_path: null
+- id: scope_main
+  name: Oscilloscope
+  position:
+    x: 723.0
+    y: 283.0
+  kind: oscilloscope
+  config:
+    time_window_sec: 0.61
+    signals:
+    - key: bus_pt_live::BMS_Status.PackSOC
+      label: Live PackSOC
+      color: '#2563eb'
+      visible: true
+      unit: '%'
+    - key: bus_pt_live::MCU_Status.MotorSpeed
+      label: Live MotorSpeed
+      color: '#16a34a'
+      visible: true
+      unit: rpm
+    layout_mode: separate
+    show_points: true
+- id: replay_src_1
+  name: Log Replay (.asc)
+  position:
+    x: 241.0
+    y: 391.0
+  kind: log_replay
+  config:
+    log_path: logs/sample_drive.asc
+    speed: 1.0
+    loop_playback: true
+    id_whitelist: []
+    id_blacklist: []
+- id: bus_pt_replay
+  name: Powertrain_Replay
+  position:
+    x: 276.0
+    y: 484.0
+  kind: can_bus
+  config:
+    mode: replay
+    is_fd: false
+    bitrate: 500000
+    data_bitrate: 2000000
+    sample_point: 80.0
+    data_sample_point: 75.0
+    sjw: 1
+    termination_resistor: false
+    length: 680.0
+    dbc_files:
+    - databases/demo_pt.dbc
+    cdd_files: []
+- id: trace_replay
+  name: Trace (Replay)
+  position:
+    x: 371.0
+    y: 589.0
+  kind: trace
+  config:
+    max_entries: 100000
+    display_mode: chronological
+    auto_record_path: null
+edges:
+- id: e_ch_bus
+  source: ch_pt_1
+  source_handle: null
+  target: bus_pt_live
+  target_handle: null
+  bus_tap_ratio: null
+- id: e_bus_bms
+  source: bus_pt_live
+  source_handle: null
+  target: ecu_bms
+  target_handle: null
+  bus_tap_ratio: null
+- id: e_bus_auto
+  source: bus_pt_live
+  source_handle: null
+  target: auto_smoke
+  target_handle: null
+  bus_tap_ratio: null
+- id: e_bus_trace_live
+  source: bus_pt_live
+  source_handle: null
+  target: trace_live
+  target_handle: null
+  bus_tap_ratio: null
+- id: e_bus_scope_live
+  source: bus_pt_live
+  source_handle: null
+  target: scope_main
+  target_handle: null
+  bus_tap_ratio: null
+- id: e_rep_bus
+  source: replay_src_1
+  source_handle: null
+  target: bus_pt_replay
+  target_handle: null
+  bus_tap_ratio: null
+- id: e_rep_trace
+  source: bus_pt_replay
+  source_handle: null
+  target: trace_replay
+  target_handle: null
+  bus_tap_ratio: null
+- id: e_ecu_mcu_bus_pt_live_1797790424918
+  source: ecu_mcu
+  source_handle: null
+  target: bus_pt_live
+  target_handle: null
+  bus_tap_ratio: null

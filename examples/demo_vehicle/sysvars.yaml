@@ -1,0 +1,44 @@
+- name: Test::MuteBMS
+  value:
+    type: bool
+    value: false
+  initial_value:
+    type: bool
+    value: false
+  unit: ''
+  description: Fault injection flag to silence BMS_Status frames
+  min: null
+  max: null
+- name: Test::OverrideSOC
+  value:
+    type: float
+    value: 80.0
+  initial_value:
+    type: float
+    value: 78.5
+  unit: '%'
+  description: Override BMS PackSOC immediately
+  min: 0.0
+  max: 100.0
+- name: Vehicle::Charging
+  value:
+    type: bool
+    value: false
+  initial_value:
+    type: bool
+    value: false
+  unit: ''
+  description: Battery charging mode active
+  min: null
+  max: null
+- name: Vehicle::ThrottlePct
+  value:
+    type: float
+    value: 35.0
+  initial_value:
+    type: float
+    value: 35.0
+  unit: '%'
+  description: Driver accelerator pedal position (0-100%)
+  min: 0.0
+  max: 100.0

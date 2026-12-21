@@ -1,0 +1,1694 @@
+import { listen } from "@tauri-apps/api/event";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Blocks,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  Gauge as GaugeIcon,
+  LayoutGrid,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Settings2,
+  Sliders,
+  Trash2,
+} from "lucide-react";
+import { api } from "../../api/client";
+import { useCanxStore } from "../../store/useCanxStore";
+import type {
+  CustomModuleConfig,
+  CustomModuleEvent,
+  CustomRuntimeSnapshot,
+  ModulePort,
+  PanelBindingKind,
+  PanelWidget,
+  PanelWidgetKind,
+  PortDirection,
+  PortKind,
+  PortSide,
+  SysVarValue,
+  TopologyNode,
+} from "../../types/canx";
+
+type TabMode = "run" | "designer" | "html" | "ports";
+
+const WIDGET_PALETTE: Array<{
+  kind: PanelWidgetKind;
+  label: string;
+  defaultW: number;
+  defaultH: number;
+  defaultBinding: PanelBindingKind;
+  defaultColor: string;
+}> = [
+  { kind: "button", label: "按钮 Button", defaultW: 128, defaultH: 44, defaultBinding: "port_out", defaultColor: "#005fb8" },
+  { kind: "toggle", label: "开关 Toggle", defaultW: 144, defaultH: 48, defaultBinding: "port_out", defaultColor: "#0f7b3e" },
+  { kind: "slider", label: "滑块 Slider", defaultW: 224, defaultH: 64, defaultBinding: "port_out", defaultColor: "#005fb8" },
+  { kind: "number_input", label: "数值输入 Input", defaultW: 168, defaultH: 58, defaultBinding: "port_out", defaultColor: "#005fb8" },
+  { kind: "value_display", label: "数值显示 Display", defaultW: 168, defaultH: 68, defaultBinding: "port_in", defaultColor: "#005fb8" },
+  { kind: "led", label: "指示灯 LED", defaultW: 120, defaultH: 68, defaultBinding: "port_in", defaultColor: "#16a34a" },
+  { kind: "gauge", label: "仪表盘 Gauge", defaultW: 168, defaultH: 152, defaultBinding: "port_in", defaultColor: "#005fb8" },
+  { kind: "label", label: "文本标签 Label", defaultW: 160, defaultH: 36, defaultBinding: "none", defaultColor: "#334155" },
+  { kind: "log_box", label: "事件日志 LogBox", defaultW: 280, defaultH: 144, defaultBinding: "none", defaultColor: "#334155" },
+];
+
+function snap8(v: number): number {
+  return Math.max(0, Math.round(v / 8) * 8);
+}
+
+function parseScalarValue(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed !== "" && !Number.isNaN(Number(trimmed))) return Number(trimmed);
+  try {
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      return JSON.parse(trimmed);
+    }
+  } catch {
+    // keep string
+  }
+  return raw;
+}
+
+function toSysVarValue(val: unknown): SysVarValue {
+  if (typeof val === "boolean") return { type: "bool", value: val };
+  if (typeof val === "number") {
+    return Number.isInteger(val) ? { type: "int", value: val } : { type: "float", value: val };
+  }
+  return { type: "string", value: String(val ?? "") };
+}
+
+function sysVarToPrimitive(sv: SysVarValue): unknown {
+  return sv.value;
+}
+
+/**
+ * Inject the `window.canx` JS Bridge into a user's custom HTML document so it can run inside
+ * a sandboxed iframe and seamlessly talk to CanX ports, Python logic, SysVars, and CAN buses.
+ */
+function buildInjectedHtml(rawHtml: string, bridgeToken: string): string {
+  const bridgeScript = `<script>
+(function() {
+  const TOKEN = ${JSON.stringify(bridgeToken)};
+  const state = {
+    meta: { id: "", name: "", ports: [], connected_buses: [] },
+    ports: {},
+    sysvars: {},
+    can_signals: {},
+    ui_state: null,
+    ready: false
+  };
+  const readyCbs = [];
+  const portCbs = [];
+  const stateCbs = [];
+  const svCbs = [];
+
+  function post(type, payload) {
+    window.parent.postMessage({ __canx_token: TOKEN, type, payload }, "*");
+  }
+
+  window.addEventListener("message", function(ev) {
+    const d = ev.data;
+    if (!d || d.__canx_token !== TOKEN) return;
+    if (d.type === "snapshot") {
+      state.meta = d.payload.meta || state.meta;
+      state.ports = d.payload.ports || {};
+      state.sysvars = d.payload.sysvars || {};
+      state.can_signals = d.payload.can_signals || {};
+      state.ui_state = d.payload.ui_state;
+      if (!state.ready) {
+        state.ready = true;
+        readyCbs.forEach(fn => { try { fn(state.meta); } catch (e) { console.error(e); } });
+      }
+      svCbs.forEach(fn => { try { fn(state.sysvars); } catch (e) {} });
+    } else if (d.type === "port_event") {
+      const { port, value } = d.payload;
+      state.ports[port] = value;
+      portCbs.forEach(item => {
+        if (item.port === "*" || item.port === port) {
+          try { item.fn(port, value); } catch (e) { console.error(e); }
+        }
+      });
+    } else if (d.type === "ui_state") {
+      state.ui_state = d.payload;
+      stateCbs.forEach(fn => { try { fn(d.payload); } catch (e) { console.error(e); } });
+    }
+  });
+
+  window.canx = {
+    getMeta: () => state.meta,
+    getPort: (name) => state.ports[name],
+    getAllPorts: () => Object.assign({}, state.ports),
+    emitPort: (port, value) => {
+      state.ports[port] = value;
+      post("emit_port", { port, value });
+    },
+    sendAction: (action, payload) => post("ui_action", { action, payload: payload ?? null }),
+    getSysVars: () => Object.assign({}, state.sysvars),
+    getSysVar: (name) => state.sysvars[name],
+    setSysVar: (name, value) => {
+      state.sysvars[name] = value;
+      post("set_sysvar", { name, value });
+    },
+    getCanSignals: () => Object.assign({}, state.can_signals),
+    sendCanSignal: (busId, message, signals) => post("send_can_signal", { busId, message, signals }),
+    sendCanFrame: (busId, id, data, isExtended, isFd) =>
+      post("send_can_frame", { busId, id, data, isExtended: !!isExtended, isFd: !!isFd }),
+    onReady: (fn) => {
+      if (state.ready) { try { fn(state.meta); } catch (e) {} }
+      else readyCbs.push(fn);
+    },
+    onPort: (port, fn) => portCbs.push({ port, fn }),
+    onState: (fn) => stateCbs.push(fn),
+    onSysVar: (fn) => svCbs.push(fn),
+  };
+
+  window.addEventListener("DOMContentLoaded", function() {
+    post("iframe_ready", {});
+  });
+})();
+</script>`;
+
+  if (rawHtml.includes("</head>")) {
+    return rawHtml.replace("</head>", `${bridgeScript}\n</head>`);
+  }
+  if (rawHtml.includes("<body")) {
+    return rawHtml.replace("<body", `${bridgeScript}\n<body`);
+  }
+  return `${bridgeScript}\n${rawHtml}`;
+}
+
+/**
+ * Export the dragged Panel Designer widgets into a clean standalone HTML/CSS/JS file powered by `window.canx`.
+ */
+function exportPanelToHtml(moduleName: string, widgets: PanelWidget[]): string {
+  const widgetsJson = JSON.stringify(widgets, null, 2);
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>${moduleName}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f4f6f9; font-family: "Segoe UI", system-ui, sans-serif; font-size: 12px; color: #161c24; }
+    #stage { position: relative; min-height: 100vh; padding: 12px; }
+    .w { position: absolute; background: #fff; border: 1px solid #c5cdd8; border-radius: 3px; padding: 6px 8px; display: flex; flex-direction: column; justify-content: center; }
+    .w-lbl { font-size: 11px; color: #526072; margin-bottom: 4px; font-weight: 600; }
+    .w-val { font-family: Consolas, monospace; font-size: 18px; font-weight: 700; color: #005fb8; }
+    button.act { width: 100%; height: 100%; border: none; border-radius: 2px; color: #fff; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div id="stage"></div>
+  <script>
+    const WIDGETS = ${widgetsJson};
+    const stage = document.getElementById("stage");
+    const refs = {};
+
+    function writeBinding(w, val) {
+      if (w.binding_kind === "port_out" && w.binding_target) window.canx.emitPort(w.binding_target, val);
+      else if (w.binding_kind === "sys_var" && w.binding_target) window.canx.setSysVar(w.binding_target, val);
+      else window.canx.sendAction(w.label || w.id, val);
+    }
+
+    function readBinding(w) {
+      if (w.binding_kind === "port_in" || w.binding_kind === "port_out") return window.canx.getPort(w.binding_target);
+      if (w.binding_kind === "sys_var") return window.canx.getSysVar(w.binding_target);
+      if (w.binding_kind === "can_signal") return window.canx.getCanSignals()[w.binding_target];
+      return undefined;
+    }
+
+    WIDGETS.forEach(w => {
+      const el = document.createElement("div");
+      el.className = "w";
+      el.style.left = w.x + "px";
+      el.style.top = w.y + "px";
+      el.style.width = w.w + "px";
+      el.style.height = w.h + "px";
+      if (w.kind === "button") {
+        el.style.padding = "3px";
+        const b = document.createElement("button");
+        b.className = "act";
+        b.style.background = w.color || "#005fb8";
+        b.textContent = w.label;
+        b.onclick = () => writeBinding(w, Number.isNaN(Number(w.on_value)) ? w.on_value : Number(w.on_value));
+        el.appendChild(b);
+      } else if (w.kind === "slider") {
+        el.innerHTML = '<div class="w-lbl">' + w.label + ' <span class="sv"></span></div><input type="range" min="' + w.min + '" max="' + w.max + '" step="' + w.step + '" />';
+        const inp = el.querySelector("input");
+        const sv = el.querySelector(".sv");
+        inp.oninput = () => { sv.textContent = inp.value + " " + (w.unit || ""); writeBinding(w, Number(inp.value)); };
+        refs[w.id] = { inp, sv };
+      } else {
+        el.innerHTML = '<div class="w-lbl">' + w.label + '</div><div class="w-val">--</div>';
+        refs[w.id] = { valEl: el.querySelector(".w-val") };
+      }
+      stage.appendChild(el);
+    });
+
+    function refresh() {
+      WIDGETS.forEach(w => {
+        const v = readBinding(w);
+        if (refs[w.id]?.valEl && v !== undefined) {
+          refs[w.id].valEl.textContent = String(v) + (w.unit ? " " + w.unit : "");
+        }
+      });
+    }
+
+    window.canx.onReady(refresh);
+    window.canx.onPort("*", refresh);
+    window.canx.onSysVar(refresh);
+  </script>
+</body>
+</html>
+`;
+}
+
+/** SVG precision industrial gauge used in both Run view and Panel Designer */
+const MiniGauge: React.FC<{ value: number; min: number; max: number; unit: string; color: string }> = ({
+  value,
+  min,
+  max,
+  unit,
+  color,
+}) => {
+  const span = max - min || 1;
+  const pct = Math.max(0, Math.min(1, (value - min) / span));
+  const startAngle = -210;
+  const endAngle = 30;
+  const angle = startAngle + pct * (endAngle - startAngle);
+  const rad = (angle * Math.PI) / 180;
+  const cx = 60;
+  const cy = 62;
+  const r = 44;
+  const nx = cx + Math.cos(rad) * (r - 6);
+  const ny = cy + Math.sin(rad) * (r - 6);
+
+  const arcPt = (deg: number) => {
+    const a = (deg * Math.PI) / 180;
+    return `${(cx + Math.cos(a) * r).toFixed(1)},${(cy + Math.sin(a) * r).toFixed(1)}`;
+  };
+
+  return (
+    <svg viewBox="0 0 120 98" style={{ width: "100%", height: "100%", display: "block" }}>
+      <path
+        d={`M ${arcPt(startAngle)} A ${r} ${r} 0 1 1 ${arcPt(endAngle)}`}
+        fill="none"
+        stroke="#dce2ea"
+        strokeWidth={8}
+        strokeLinecap="round"
+      />
+      {pct > 0.005 && (
+        <path
+          d={`M ${arcPt(startAngle)} A ${r} ${r} 0 ${pct > 0.75 ? 1 : 0} 1 ${arcPt(angle)}`}
+          fill="none"
+          stroke={color || "#005fb8"}
+          strokeWidth={8}
+          strokeLinecap="round"
+        />
+      )}
+      <line x1={cx} y1={cy} x2={nx} y2={ny} stroke="#161c24" strokeWidth={2.2} strokeLinecap="round" />
+      <circle cx={cx} cy={cy} r={4} fill="#161c24" />
+      <text x={cx} y={84} textAnchor="middle" fontSize={13} fontFamily="Consolas, monospace" fontWeight={700} fill="#161c24">
+        {Number.isFinite(value) ? value.toFixed(1) : "--"}
+      </text>
+      <text x={cx} y={95} textAnchor="middle" fontSize={9} fill="#64748b">
+        {unit || `${min}..${max}`}
+      </text>
+    </svg>
+  );
+};
+
+export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => {
+  const project = useCanxStore((s) => s.project);
+  const sysvars = useCanxStore((s) => s.sysvars);
+  const upsertNode = useCanxStore((s) => s.upsertNode);
+  const pushToast = useCanxStore((s) => s.pushToast);
+
+  const node = useMemo(() => {
+    if (!project) return null;
+    const found = nodeId
+      ? project.nodes.find((n) => n.id === nodeId && n.kind === "custom_module")
+      : project.nodes.find((n) => n.kind === "custom_module");
+    return found && found.kind === "custom_module" ? found : null;
+  }, [project, nodeId]);
+
+  const [tab, setTab] = useState<TabMode>("run");
+  const [runtime, setRuntime] = useState<CustomRuntimeSnapshot | null>(null);
+  const [eventLog, setEventLog] = useState<string[]>([]);
+  const [availableSignals, setAvailableSignals] = useState<string[]>([]);
+
+  // HTML Editor & Sandbox state
+  const [htmlCode, setHtmlCode] = useState<string>("");
+  const [htmlDirty, setHtmlDirty] = useState(false);
+  const [iframeKey, setIframeKey] = useState(1);
+  const [showSdkRef, setShowSdkRef] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const bridgeToken = useMemo(() => `canx_${nodeId ?? "cm"}_${Math.random().toString(36).slice(2, 8)}`, [nodeId]);
+
+  // Panel Designer local editable draft
+  const [draftWidgets, setDraftWidgets] = useState<PanelWidget[]>([]);
+  const [selectedWidgetId, setSelectedWidgetId] = useState<string | null>(null);
+  const [designerDirty, setDesignerDirty] = useState(false);
+
+  // Ports & Meta draft
+  const [draftName, setDraftName] = useState("");
+  const [draftDesc, setDraftDesc] = useState("");
+  const [draftUiMode, setDraftUiMode] = useState<"panel" | "html">("panel");
+  const [draftEnablePy, setDraftEnablePy] = useState(true);
+  const [draftPorts, setDraftPorts] = useState<ModulePort[]>([]);
+  const [portsDirty, setPortsDirty] = useState(false);
+
+  // Sync drafts when node first loads or changes externally
+  useEffect(() => {
+    if (!node) return;
+    if (!designerDirty) setDraftWidgets(node.config.panel_widgets ?? []);
+    if (!portsDirty) {
+      setDraftName(node.name);
+      setDraftDesc(node.config.description ?? "");
+      setDraftUiMode(node.config.ui_mode ?? "panel");
+      setDraftEnablePy(node.config.enable_python ?? true);
+      setDraftPorts(node.config.ports ?? []);
+    }
+  }, [node, designerDirty, portsDirty]);
+
+  // Load HTML file content
+  const reloadHtml = useCallback(async () => {
+    if (!node) return;
+    try {
+      const content = await api.readCustomHtml(node.id);
+      setHtmlCode(content);
+      setHtmlDirty(false);
+      setIframeKey((k) => k + 1);
+    } catch (e) {
+      pushToast("error", `加载 HTML 失败: ${String(e)}`);
+    }
+  }, [node, pushToast]);
+
+  useEffect(() => {
+    if (node) {
+      reloadHtml();
+    }
+  }, [node?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Load runtime snapshot + available signals + subscribe to real-time CustomModuleEvent
+  const refreshSnapshot = useCallback(async () => {
+    if (!node) return;
+    try {
+      const [snap, sigs] = await Promise.all([
+        api.getCustomRuntime(node.id),
+        api.listAvailableSignals(),
+      ]);
+      setRuntime(snap);
+      setAvailableSignals(sigs);
+    } catch {
+      // ignore transient errors
+    }
+  }, [node]);
+
+  useEffect(() => {
+    if (!node) return;
+    refreshSnapshot();
+    const timer = setInterval(refreshSnapshot, 350);
+    let unlisten: (() => void) | undefined;
+    listen<CustomModuleEvent>("custom-module-event", (ev) => {
+      const payload = ev.payload;
+      if (payload.node_id !== node.id) return;
+      if (payload.kind === "port_rx" || payload.kind === "port_tx") {
+        const portName = payload.port ?? "";
+        setRuntime((prev) =>
+          prev
+            ? { ...prev, ports: { ...prev.ports, [portName]: payload.value } }
+            : prev
+        );
+        const ts = new Date().toLocaleTimeString();
+        setEventLog((prev) => [
+          ...prev.slice(-49),
+          `[${ts}] ${payload.kind === "port_rx" ? "RX" : "TX"} ${portName} = ${JSON.stringify(payload.value)}`,
+        ]);
+        iframeRef.current?.contentWindow?.postMessage(
+          { __canx_token: bridgeToken, type: "port_event", payload: { port: portName, value: payload.value } },
+          "*"
+        );
+      } else if (payload.kind === "ui_state") {
+        setRuntime((prev) => (prev ? { ...prev, ui_state: payload.value } : prev));
+        iframeRef.current?.contentWindow?.postMessage(
+          { __canx_token: bridgeToken, type: "ui_state", payload: payload.value },
+          "*"
+        );
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      clearInterval(timer);
+      if (unlisten) unlisten();
+    };
+  }, [node, refreshSnapshot, bridgeToken]);
+
+  // Push latest snapshot into HTML sandbox iframe
+  const pushSnapshotToIframe = useCallback(() => {
+    if (!node || !iframeRef.current?.contentWindow) return;
+    const svMap: Record<string, unknown> = {};
+    for (const sv of sysvars) {
+      svMap[sv.name] = sysVarToPrimitive(sv.value);
+    }
+    iframeRef.current.contentWindow.postMessage(
+      {
+        __canx_token: bridgeToken,
+        type: "snapshot",
+        payload: {
+          meta: {
+            id: node.id,
+            name: node.name,
+            ports: node.config.ports,
+            connected_buses: runtime?.connected_buses ?? [],
+          },
+          ports: runtime?.ports ?? {},
+          sysvars: svMap,
+          can_signals: runtime?.can_signals ?? {},
+          ui_state: runtime?.ui_state ?? null,
+        },
+      },
+      "*"
+    );
+  }, [node, runtime, sysvars, bridgeToken]);
+
+  useEffect(() => {
+    pushSnapshotToIframe();
+  }, [pushSnapshotToIframe]);
+
+  // Listen to messages coming OUT of the sandboxed HTML iframe
+  useEffect(() => {
+    if (!node) return;
+    const onMessage = async (ev: MessageEvent) => {
+      const d = ev.data;
+      if (!d || d.__canx_token !== bridgeToken) return;
+      try {
+        if (d.type === "iframe_ready") {
+          pushSnapshotToIframe();
+        } else if (d.type === "emit_port") {
+          await api.emitCustomPort(node.id, d.payload.port, d.payload.value);
+        } else if (d.type === "ui_action") {
+          await api.sendCustomUiAction(node.id, d.payload.action, d.payload.payload);
+        } else if (d.type === "set_sysvar") {
+          await api.setSysvar(d.payload.name, toSysVarValue(d.payload.value));
+        } else if (d.type === "send_can_signal") {
+          await api.sendManualSignal(d.payload.busId, d.payload.message, d.payload.signals);
+        } else if (d.type === "send_can_frame") {
+          await api.sendManualFrame(
+            d.payload.busId,
+            d.payload.id,
+            d.payload.data,
+            d.payload.isExtended,
+            d.payload.isFd
+          );
+        }
+      } catch (e) {
+        pushToast("error", `HTML SDK 调用失败: ${String(e)}`);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [node, bridgeToken, pushSnapshotToIframe, pushToast]);
+
+  const injectedSrcDoc = useMemo(
+    () => buildInjectedHtml(htmlCode, bridgeToken),
+    [htmlCode, bridgeToken]
+  );
+
+  if (!node) {
+    return (
+      <div className="panel-shell" style={{ padding: 24, color: "var(--text-secondary)" }}>
+        未找到对应的自定义模组（请从主拓扑画布双击打开）。
+      </div>
+    );
+  }
+
+  // --- Save helpers ---
+  const commitNodeConfig = async (
+    nextName: string,
+    nextConfig: CustomModuleConfig,
+    toastMsg: string
+  ) => {
+    const updated: TopologyNode = {
+      ...node,
+      name: nextName.trim() || node.name,
+      kind: "custom_module",
+      config: nextConfig,
+    };
+    await upsertNode(updated);
+    pushToast("success", toastMsg);
+  };
+
+  const handleSavePorts = async () => {
+    await commitNodeConfig(
+      draftName,
+      {
+        ...node.config,
+        description: draftDesc,
+        ui_mode: draftUiMode,
+        enable_python: draftEnablePy,
+        ports: draftPorts,
+      },
+      "已保存接口与模组属性（画布接线柱已更新）"
+    );
+    setPortsDirty(false);
+  };
+
+  const handleSaveDesigner = async () => {
+    await commitNodeConfig(
+      node.name,
+      { ...node.config, panel_widgets: draftWidgets },
+      "已保存可视化面板布局"
+    );
+    setDesignerDirty(false);
+  };
+
+  const handleSaveHtml = async () => {
+    try {
+      await api.writeCustomHtml(node.id, htmlCode);
+      setHtmlDirty(false);
+      setIframeKey((k) => k + 1);
+      pushToast("success", "已保存 HTML 并热重载");
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  const handleSwitchUiMode = async (mode: "panel" | "html") => {
+    setDraftUiMode(mode);
+    await commitNodeConfig(
+      node.name,
+      { ...node.config, ui_mode: mode },
+      `运行界面已切换为：${mode === "panel" ? "可视化拖拽面板" : "自定义 HTML"}`
+    );
+  };
+
+  const handleExportPanelToHtml = async () => {
+    const generated = exportPanelToHtml(node.name, draftWidgets);
+    setHtmlCode(generated);
+    await api.writeCustomHtml(node.id, generated);
+    setHtmlDirty(false);
+    setIframeKey((k) => k + 1);
+    await handleSwitchUiMode("html");
+    setTab("html");
+    pushToast("success", "已将拖拽面板导出为 ui/index.html，可自由二次开发");
+  };
+
+  // --- Runtime widget binding read/write ---
+  const readWidgetValue = (w: PanelWidget): unknown => {
+    if (w.binding_kind === "port_in" || w.binding_kind === "port_out") {
+      return runtime?.ports?.[w.binding_target];
+    }
+    if (w.binding_kind === "sys_var") {
+      const sv = sysvars.find((s) => s.name === w.binding_target);
+      return sv ? sysVarToPrimitive(sv.value) : undefined;
+    }
+    if (w.binding_kind === "can_signal") {
+      return runtime?.can_signals?.[w.binding_target];
+    }
+    return undefined;
+  };
+
+  const writeWidgetValue = async (w: PanelWidget, val: unknown) => {
+    try {
+      if (w.binding_kind === "port_out" && w.binding_target) {
+        await api.emitCustomPort(node.id, w.binding_target, val);
+      } else if (w.binding_kind === "sys_var" && w.binding_target) {
+        await api.setSysvar(w.binding_target, toSysVarValue(val));
+      } else {
+        await api.sendCustomUiAction(node.id, w.label || w.id, val);
+      }
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  // --- Panel Designer Interactions (drag move & resize) ---
+  const addWidget = (kind: PanelWidgetKind) => {
+    const tpl = WIDGET_PALETTE.find((p) => p.kind === kind)!;
+    const idx = draftWidgets.length;
+    const defaultTarget =
+      tpl.defaultBinding === "port_out"
+        ? node.config.ports.find((p) => p.kind !== "can_bus" && p.direction !== "input")?.name ?? ""
+        : tpl.defaultBinding === "port_in"
+        ? node.config.ports.find((p) => p.kind !== "can_bus" && p.direction !== "output")?.name ?? ""
+        : "";
+    const w: PanelWidget = {
+      id: `w_${Date.now().toString().slice(-5)}_${idx}`,
+      kind,
+      label: `${tpl.label.split(" ")[0]} ${idx + 1}`,
+      x: snap8(24 + (idx % 4) * 32),
+      y: snap8(24 + Math.floor(idx / 4) * 40),
+      w: tpl.defaultW,
+      h: tpl.defaultH,
+      binding_kind: tpl.defaultBinding,
+      binding_target: defaultTarget,
+      min: 0,
+      max: 100,
+      step: 1,
+      unit: "",
+      on_value: "1",
+      off_value: "0",
+      color: tpl.defaultColor,
+    };
+    setDraftWidgets((prev) => [...prev, w]);
+    setSelectedWidgetId(w.id);
+    setDesignerDirty(true);
+  };
+
+  const updateWidget = (id: string, patch: Partial<PanelWidget>) => {
+    setDraftWidgets((prev) => prev.map((w) => (w.id === id ? { ...w, ...patch } : w)));
+    setDesignerDirty(true);
+  };
+
+  const deleteWidget = (id: string) => {
+    setDraftWidgets((prev) => prev.filter((w) => w.id !== id));
+    if (selectedWidgetId === id) setSelectedWidgetId(null);
+    setDesignerDirty(true);
+  };
+
+  const startDragWidget = (w: PanelWidget, mode: "move" | "resize", e: React.PointerEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setSelectedWidgetId(w.id);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = w.x;
+    const origY = w.y;
+    const origW = w.w;
+    const origH = w.h;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (mode === "move") {
+        updateWidget(w.id, { x: snap8(origX + dx), y: snap8(origY + dy) });
+      } else {
+        updateWidget(w.id, {
+          w: Math.max(72, snap8(origW + dx)),
+          h: Math.max(32, snap8(origH + dy)),
+        });
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // --- Port Editor Helpers ---
+  const addPort = (preset?: { name: string; kind: PortKind; direction: PortDirection; side: PortSide; read_only?: boolean }) => {
+    const idx = draftPorts.length + 1;
+    const p: ModulePort = {
+      id: `p_${Date.now().toString().slice(-4)}_${idx}`,
+      name: preset?.name ?? `port_${idx}`,
+      kind: preset?.kind ?? "signal",
+      direction: preset?.direction ?? "output",
+      side: preset?.side ?? "right",
+      unit: "",
+      read_only: preset?.read_only ?? false,
+    };
+    setDraftPorts((prev) => [...prev, p]);
+    setPortsDirty(true);
+  };
+
+  const updatePort = (id: string, patch: Partial<ModulePort>) => {
+    setDraftPorts((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+    setPortsDirty(true);
+  };
+
+  const removePort = (id: string) => {
+    setDraftPorts((prev) => prev.filter((p) => p.id !== id));
+    setPortsDirty(true);
+  };
+
+  const selectedWidget = draftWidgets.find((w) => w.id === selectedWidgetId) ?? null;
+  const outputPorts = node.config.ports.filter((p) => p.kind !== "can_bus" && p.direction !== "input");
+  const inputPorts = node.config.ports.filter((p) => p.kind !== "can_bus" && p.direction !== "output");
+
+  // Shared widget renderer for both Live Run mode and Designer preview
+  const renderWidgetContent = (w: PanelWidget, interactive: boolean) => {
+    const rawVal = interactive ? readWidgetValue(w) : undefined;
+    const numVal = typeof rawVal === "number" ? rawVal : Number(rawVal ?? 0);
+    const boolVal = Boolean(rawVal && rawVal !== "0" && rawVal !== "false");
+
+    switch (w.kind) {
+      case "button":
+        return (
+          <button
+            className="btn"
+            style={{
+              width: "100%",
+              height: "100%",
+              background: w.color || "#005fb8",
+              borderColor: w.color || "#005fb8",
+              color: "#ffffff",
+              fontWeight: 600,
+              justifyContent: "center",
+              pointerEvents: interactive ? "auto" : "none",
+            }}
+            onClick={() => interactive && writeWidgetValue(w, parseScalarValue(w.on_value))}
+          >
+            {w.label}
+          </button>
+        );
+      case "toggle":
+        return (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", height: "100%", padding: "0 6px" }}>
+            <span style={{ fontWeight: 600, fontSize: 11 }}>{w.label}</span>
+            <button
+              className="btn btn-sm"
+              style={{
+                minWidth: 52,
+                justifyContent: "center",
+                background: boolVal ? w.color || "#0f7b3e" : "#dce2ea",
+                borderColor: boolVal ? w.color || "#0f7b3e" : "#aeb8c6",
+                color: boolVal ? "#ffffff" : "#334155",
+                pointerEvents: interactive ? "auto" : "none",
+              }}
+              onClick={() =>
+                interactive &&
+                writeWidgetValue(w, parseScalarValue(boolVal ? w.off_value : w.on_value))
+              }
+            >
+              {boolVal ? "ON" : "OFF"}
+            </button>
+          </div>
+        );
+      case "slider": {
+        const cur = Number.isFinite(numVal) ? numVal : w.min;
+        return (
+          <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 4, width: "100%", height: "100%", padding: "2px 6px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
+              <span style={{ fontWeight: 600 }}>{w.label}</span>
+              <span style={{ fontFamily: "var(--font-mono)", color: "#005fb8", fontWeight: 700 }}>
+                {cur} {w.unit}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={w.min}
+              max={w.max}
+              step={w.step || 1}
+              value={cur}
+              disabled={!interactive}
+              onChange={(e) => interactive && writeWidgetValue(w, Number(e.target.value))}
+              style={{ width: "100%", accentColor: w.color || "#005fb8" }}
+            />
+          </div>
+        );
+      }
+      case "number_input":
+        return (
+          <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 3, width: "100%", height: "100%", padding: "2px 6px" }}>
+            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
+              {w.label} {w.unit ? `(${w.unit})` : ""}
+            </span>
+            <input
+              className="input"
+              type="number"
+              step={w.step || 1}
+              defaultValue={Number.isFinite(numVal) ? numVal : 0}
+              disabled={!interactive}
+              onKeyDown={(e) => {
+                if (interactive && e.key === "Enter") {
+                  writeWidgetValue(w, Number((e.target as HTMLInputElement).value));
+                }
+              }}
+              onBlur={(e) => interactive && writeWidgetValue(w, Number(e.target.value))}
+              style={{ fontFamily: "var(--font-mono)", height: 24 }}
+            />
+          </div>
+        );
+      case "value_display":
+        return (
+          <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", width: "100%", height: "100%", padding: "2px 8px" }}>
+            <span style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 600 }}>{w.label}</span>
+            <div style={{ fontFamily: "var(--font-mono)", fontSize: 20, fontWeight: 700, color: w.color || "#005fb8", marginTop: 2 }}>
+              {rawVal === undefined ? "--" : typeof rawVal === "number" ? rawVal.toFixed(2).replace(/\.00$/, "") : String(rawVal)}
+              {w.unit && <span style={{ fontSize: 11, fontWeight: 500, color: "var(--text-muted)", marginLeft: 4 }}>{w.unit}</span>}
+            </div>
+          </div>
+        );
+      case "led":
+        return (
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 5, width: "100%", height: "100%" }}>
+            <div
+              style={{
+                width: 22,
+                height: 22,
+                borderRadius: "50%",
+                background: boolVal ? w.color || "#16a34a" : "#cbd5e1",
+                border: "2px solid #475569",
+                boxShadow: boolVal ? `0 0 10px ${w.color || "#16a34a"}` : "inset 0 1px 2px rgba(0,0,0,0.2)",
+              }}
+            />
+            <span style={{ fontSize: 11, fontWeight: 600 }}>{w.label}</span>
+          </div>
+        );
+      case "gauge":
+        return (
+          <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%", padding: 4 }}>
+            <div style={{ fontSize: 11, fontWeight: 600, textAlign: "center", color: "var(--text-secondary)" }}>{w.label}</div>
+            <div style={{ flex: 1, minHeight: 0 }}>
+              <MiniGauge
+                value={Number.isFinite(numVal) ? numVal : w.min}
+                min={w.min}
+                max={w.max}
+                unit={w.unit}
+                color={w.color}
+              />
+            </div>
+          </div>
+        );
+      case "label":
+        return (
+          <div style={{ display: "flex", alignItems: "center", padding: "0 8px", width: "100%", height: "100%", fontWeight: 700, fontSize: 13, color: w.color || "#161c24" }}>
+            {w.label}
+          </div>
+        );
+      case "log_box":
+        return (
+          <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%", padding: 4 }}>
+            <div style={{ fontSize: 10, fontWeight: 600, color: "var(--text-muted)", marginBottom: 3 }}>{w.label}</div>
+            <pre
+              style={{
+                flex: 1,
+                margin: 0,
+                background: "#161c24",
+                color: "#e2e8f0",
+                fontFamily: "var(--font-mono)",
+                fontSize: 10,
+                padding: 5,
+                overflow: "auto",
+                borderRadius: 2,
+              }}
+            >
+              {eventLog.length > 0 ? eventLog.join("\n") : "等待端口/事件数据..."}
+            </pre>
+          </div>
+        );
+    }
+  };
+
+  return (
+    <div className="panel-shell" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+      {/* Industrial Toolbar Header */}
+      <div className="panel-header" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Blocks size={15} color="#005fb8" />
+          <span style={{ fontWeight: 700 }}>{node.name}</span>
+          <span className="pill pill-blue">{node.config.ports.length} Ports</span>
+          <div className="divider-v" />
+          <button className={`btn btn-sm ${tab === "run" ? "btn-primary" : ""}`} onClick={() => setTab("run")}>
+            <Play size={12} /> 运行视图
+          </button>
+          <button className={`btn btn-sm ${tab === "designer" ? "btn-primary" : ""}`} onClick={() => setTab("designer")}>
+            <LayoutGrid size={12} /> 可视化拖拽设计器
+          </button>
+          <button className={`btn btn-sm ${tab === "html" ? "btn-primary" : ""}`} onClick={() => setTab("html")}>
+            <Code2 size={12} /> HTML/JS 源码
+          </button>
+          <button className={`btn btn-sm ${tab === "ports" ? "btn-primary" : ""}`} onClick={() => setTab("ports")}>
+            <Settings2 size={12} /> 接口与属性
+          </button>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>运行UI:</span>
+          <select
+            className="select"
+            value={node.config.ui_mode}
+            onChange={(e) => handleSwitchUiMode(e.target.value as "panel" | "html")}
+            style={{ height: 24 }}
+          >
+            <option value="panel">可视化 Panel</option>
+            <option value="html">自定义 HTML</option>
+          </select>
+          <button
+            className="btn btn-sm"
+            onClick={() => api.openInIde(node.config.script_path).then((m) => pushToast("success", m)).catch((e) => pushToast("error", String(e)))}
+            title={`在外部 IDE 打开 ${node.config.script_path}`}
+          >
+            <ExternalLink size={12} /> 打开 logic.py
+          </button>
+        </div>
+      </div>
+
+      {/* TAB 1: LIVE RUN VIEW (Panel Mode OR Sandboxed HTML Mode) */}
+      {tab === "run" && (
+        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", background: "#f4f6f9" }}>
+          {node.config.ui_mode === "panel" ? (
+            <div style={{ flex: 1, position: "relative", overflow: "auto", padding: 12 }}>
+              {node.config.panel_widgets.length === 0 ? (
+                <div
+                  style={{
+                    height: "100%",
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 10,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <Sliders size={28} color="#94a3b8" />
+                  <div style={{ fontWeight: 600 }}>当前可视化面板为空</div>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    可先在「接口与属性」定义输入/输出端口，再到「可视化拖拽设计器」拖入按钮/滑块/仪表盘，或切到「自定义 HTML」模式编写界面。
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className="btn btn-primary" onClick={() => setTab("ports")}>
+                      1. 编辑自定义接口
+                    </button>
+                    <button className="btn" onClick={() => setTab("designer")}>
+                      2. 打开拖拽设计器
+                    </button>
+                    <button className="btn" onClick={() => handleSwitchUiMode("html")}>
+                      切换为 HTML 模式
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                node.config.panel_widgets.map((w) => (
+                  <div
+                    key={w.id}
+                    style={{
+                      position: "absolute",
+                      left: w.x,
+                      top: w.y,
+                      width: w.w,
+                      height: w.h,
+                      background: w.kind === "label" ? "transparent" : "#ffffff",
+                      border: w.kind === "label" ? "none" : "1px solid #c5cdd8",
+                      borderRadius: 3,
+                      boxShadow: w.kind === "label" ? "none" : "0 1px 2px rgba(15,23,42,0.05)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    {renderWidgetContent(w, true)}
+                  </div>
+                ))
+              )}
+            </div>
+          ) : (
+            <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "4px 10px",
+                  background: "#e6e9ef",
+                  borderBottom: "1px solid var(--border-strong)",
+                  fontSize: 11,
+                }}
+              >
+                <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>
+                  HTML Sandbox: {node.config.html_path}
+                </span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button className="btn btn-sm" onClick={reloadHtml}>
+                    <RefreshCw size={11} /> 热重载 HTML
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => api.openInIde(node.config.html_path).then((m) => pushToast("success", m)).catch((e) => pushToast("error", String(e)))}
+                  >
+                    <ExternalLink size={11} /> 在 IDE 编辑
+                  </button>
+                </div>
+              </div>
+              <iframe
+                key={iframeKey}
+                ref={iframeRef}
+                title={`custom_ui_${node.id}`}
+                sandbox="allow-scripts allow-forms"
+                srcDoc={injectedSrcDoc}
+                style={{ flex: 1, width: "100%", border: "none", background: "#ffffff" }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: VISUAL DRAG-AND-DROP PANEL DESIGNER */}
+      {tab === "designer" && (
+        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              padding: "6px 10px",
+              background: "#edf0f5",
+              borderBottom: "1px solid var(--border-strong)",
+            }}
+          >
+            <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+              点击左侧添加控件 · 拖动移动位置 (8px 网格对齐) · 拖动右下角调整大小 · 右侧绑定端口/SysVar/CAN信号
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button className="btn btn-sm" onClick={handleExportPanelToHtml} title="将当前拖拽布局生成独立的 HTML/JS 源码">
+                <Download size={12} /> 导出为 HTML
+              </button>
+              <button className="btn btn-sm btn-primary" onClick={handleSaveDesigner}>
+                <Save size={12} /> 保存面板 {designerDirty ? "*" : ""}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
+            {/* Left Toolbox */}
+            <div
+              style={{
+                width: 175,
+                background: "#f4f6f9",
+                borderRight: "1px solid var(--border-strong)",
+                padding: 8,
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 5,
+              }}
+            >
+              <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-secondary)", marginBottom: 2 }}>
+                工业控件箱
+              </div>
+              {WIDGET_PALETTE.map((item) => (
+                <button
+                  key={item.kind}
+                  className="btn btn-sm"
+                  style={{ justifyContent: "flex-start", width: "100%", background: "#ffffff" }}
+                  onClick={() => addWidget(item.kind)}
+                >
+                  <Plus size={11} color="#005fb8" /> {item.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Center Grid Design Canvas */}
+            <div
+              style={{
+                flex: 1,
+                position: "relative",
+                overflow: "auto",
+                backgroundColor: "#fafbfd",
+                backgroundImage:
+                  "linear-gradient(to right, #e5e9f0 1px, transparent 1px), linear-gradient(to bottom, #e5e9f0 1px, transparent 1px)",
+                backgroundSize: "16px 16px",
+              }}
+              onClick={() => setSelectedWidgetId(null)}
+            >
+              {draftWidgets.map((w) => {
+                const sel = w.id === selectedWidgetId;
+                return (
+                  <div
+                    key={w.id}
+                    onPointerDown={(e) => startDragWidget(w, "move", e)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedWidgetId(w.id);
+                    }}
+                    style={{
+                      position: "absolute",
+                      left: w.x,
+                      top: w.y,
+                      width: w.w,
+                      height: w.h,
+                      background: w.kind === "label" ? "rgba(255,255,255,0.65)" : "#ffffff",
+                      border: sel ? "2px solid #005fb8" : "1px solid #aeb8c6",
+                      borderRadius: 3,
+                      cursor: "move",
+                      userSelect: "none",
+                      boxShadow: sel ? "0 0 0 2px rgba(0,95,184,0.18)" : "none",
+                    }}
+                  >
+                    {renderWidgetContent(w, false)}
+                    {/* Binding tag overlay */}
+                    {w.binding_kind !== "none" && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          top: -15,
+                          left: 0,
+                          fontSize: 9,
+                          fontFamily: "var(--font-mono)",
+                          background: "#005fb8",
+                          color: "#fff",
+                          padding: "0 4px",
+                          borderRadius: 2,
+                          pointerEvents: "none",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {w.binding_kind}:{w.binding_target || "(未绑定)"}
+                      </div>
+                    )}
+                    {/* Bottom-right resize handle */}
+                    {sel && (
+                      <div
+                        onPointerDown={(e) => startDragWidget(w, "resize", e)}
+                        style={{
+                          position: "absolute",
+                          right: -4,
+                          bottom: -4,
+                          width: 10,
+                          height: 10,
+                          background: "#005fb8",
+                          border: "1px solid #fff",
+                          cursor: "nwse-resize",
+                        }}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Right Property Inspector */}
+            <div
+              style={{
+                width: 268,
+                background: "#f4f6f9",
+                borderLeft: "1px solid var(--border-strong)",
+                padding: 10,
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-secondary)" }}>
+                控件属性与数据绑定
+              </div>
+              {!selectedWidget ? (
+                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 8 }}>
+                  在画布上点击选中一个控件以编辑其标题、尺寸、端口或信号绑定。
+                </div>
+              ) : (
+                <>
+                  <label className="form-field">
+                    <span>标题 Label</span>
+                    <input
+                      className="input"
+                      value={selectedWidget.label}
+                      onChange={(e) => updateWidget(selectedWidget.id, { label: e.target.value })}
+                    />
+                  </label>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                    <label className="form-field">
+                      <span>X</span>
+                      <input
+                        className="input"
+                        type="number"
+                        value={selectedWidget.x}
+                        onChange={(e) => updateWidget(selectedWidget.id, { x: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label className="form-field">
+                      <span>Y</span>
+                      <input
+                        className="input"
+                        type="number"
+                        value={selectedWidget.y}
+                        onChange={(e) => updateWidget(selectedWidget.id, { y: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label className="form-field">
+                      <span>宽 W</span>
+                      <input
+                        className="input"
+                        type="number"
+                        value={selectedWidget.w}
+                        onChange={(e) => updateWidget(selectedWidget.id, { w: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label className="form-field">
+                      <span>高 H</span>
+                      <input
+                        className="input"
+                        type="number"
+                        value={selectedWidget.h}
+                        onChange={(e) => updateWidget(selectedWidget.id, { h: Number(e.target.value) })}
+                      />
+                    </label>
+                  </div>
+
+                  <label className="form-field">
+                    <span>绑定类型</span>
+                    <select
+                      className="select"
+                      value={selectedWidget.binding_kind}
+                      onChange={(e) =>
+                        updateWidget(selectedWidget.id, {
+                          binding_kind: e.target.value as PanelBindingKind,
+                          binding_target: "",
+                        })
+                      }
+                    >
+                      <option value="none">无 / 触发 Python UI Action</option>
+                      <option value="port_out">本模组输出端口 (Port Out)</option>
+                      <option value="port_in">本模组输入端口 (Port In)</option>
+                      <option value="sys_var">全局系统变量 (SysVar)</option>
+                      <option value="can_signal">CAN DBC 信号 (只读监控)</option>
+                    </select>
+                  </label>
+
+                  {selectedWidget.binding_kind !== "none" && (
+                    <label className="form-field">
+                      <span>绑定目标</span>
+                      <select
+                        className="select"
+                        value={selectedWidget.binding_target}
+                        onChange={(e) =>
+                          updateWidget(selectedWidget.id, { binding_target: e.target.value })
+                        }
+                      >
+                        <option value="">-- 请选择目标 --</option>
+                        {selectedWidget.binding_kind === "port_out" &&
+                          outputPorts.map((p) => (
+                            <option key={p.id} value={p.name}>
+                              {p.name} ({p.kind})
+                            </option>
+                          ))}
+                        {selectedWidget.binding_kind === "port_in" &&
+                          inputPorts.map((p) => (
+                            <option key={p.id} value={p.name}>
+                              {p.name} ({p.kind})
+                            </option>
+                          ))}
+                        {selectedWidget.binding_kind === "sys_var" &&
+                          sysvars.map((sv) => (
+                            <option key={sv.name} value={sv.name}>
+                              {sv.name}
+                            </option>
+                          ))}
+                        {selectedWidget.binding_kind === "can_signal" &&
+                          availableSignals
+                            .filter((k) => !k.startsWith("sysvar::"))
+                            .map((k) => (
+                              <option key={k} value={k}>
+                                {k}
+                              </option>
+                            ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {(selectedWidget.kind === "slider" ||
+                    selectedWidget.kind === "gauge" ||
+                    selectedWidget.kind === "number_input") && (
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
+                      <label className="form-field">
+                        <span>Min</span>
+                        <input
+                          className="input"
+                          type="number"
+                          value={selectedWidget.min}
+                          onChange={(e) => updateWidget(selectedWidget.id, { min: Number(e.target.value) })}
+                        />
+                      </label>
+                      <label className="form-field">
+                        <span>Max</span>
+                        <input
+                          className="input"
+                          type="number"
+                          value={selectedWidget.max}
+                          onChange={(e) => updateWidget(selectedWidget.id, { max: Number(e.target.value) })}
+                        />
+                      </label>
+                      <label className="form-field">
+                        <span>Step</span>
+                        <input
+                          className="input"
+                          type="number"
+                          value={selectedWidget.step}
+                          onChange={(e) => updateWidget(selectedWidget.id, { step: Number(e.target.value) })}
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  {(selectedWidget.kind === "button" || selectedWidget.kind === "toggle") && (
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                      <label className="form-field">
+                        <span>按下/ON 值</span>
+                        <input
+                          className="input"
+                          value={selectedWidget.on_value}
+                          onChange={(e) => updateWidget(selectedWidget.id, { on_value: e.target.value })}
+                        />
+                      </label>
+                      {selectedWidget.kind === "toggle" && (
+                        <label className="form-field">
+                          <span>OFF 值</span>
+                          <input
+                            className="input"
+                            value={selectedWidget.off_value}
+                            onChange={(e) => updateWidget(selectedWidget.id, { off_value: e.target.value })}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 80px", gap: 6 }}>
+                    <label className="form-field">
+                      <span>单位 Unit</span>
+                      <input
+                        className="input"
+                        value={selectedWidget.unit}
+                        onChange={(e) => updateWidget(selectedWidget.id, { unit: e.target.value })}
+                        placeholder="rpm / V / °C"
+                      />
+                    </label>
+                    <label className="form-field">
+                      <span>颜色</span>
+                      <input
+                        className="input"
+                        type="color"
+                        value={selectedWidget.color || "#005fb8"}
+                        onChange={(e) => updateWidget(selectedWidget.id, { color: e.target.value })}
+                        style={{ padding: 2, height: 26 }}
+                      />
+                    </label>
+                  </div>
+
+                  <button
+                    className="btn btn-sm btn-stop"
+                    style={{ marginTop: 8, justifyContent: "center" }}
+                    onClick={() => deleteWidget(selectedWidget.id)}
+                  >
+                    <Trash2 size={12} /> 删除此控件
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: HTML / JS SOURCE EDITOR */}
+      {tab === "html" && (
+        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              padding: "6px 10px",
+              background: "#edf0f5",
+              borderBottom: "1px solid var(--border-strong)",
+              gap: 8,
+            }}
+          >
+            <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-secondary)" }}>
+              {node.config.html_path} {htmlDirty ? "(未保存)" : ""}
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button className="btn btn-sm" onClick={() => setShowSdkRef((v) => !v)}>
+                <GaugeIcon size={12} /> {showSdkRef ? "隐藏" : "查看"} window.canx API
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  const prompt = `请帮我修改自定义模组 "${node.name}" 的界面和逻辑：HTML 文件在 ${node.config.html_path}，Python 逻辑在 ${node.config.script_path}，接口清单见 ${node.config.module_dir}/module.yaml。可使用 window.canx.emitPort / onPort / sendAction / setSysVar。`;
+                  navigator.clipboard?.writeText(prompt);
+                  pushToast("success", "已复制 AI 提示词，可直接粘贴到右侧 AI 终端");
+                }}
+              >
+                <Copy size={12} /> 复制 AI 提示词
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => api.openInIde(node.config.html_path).then((m) => pushToast("success", m)).catch((e) => pushToast("error", String(e)))}
+              >
+                <ExternalLink size={12} /> 外部 IDE
+              </button>
+              <button className="btn btn-sm btn-primary" onClick={handleSaveHtml}>
+                <Save size={12} /> 保存并热重载 (Ctrl+S)
+              </button>
+            </div>
+          </div>
+
+          {showSdkRef && (
+            <div
+              style={{
+                padding: "8px 12px",
+                background: "#f8fafc",
+                borderBottom: "1px solid var(--border-strong)",
+                fontFamily: "var(--font-mono)",
+                fontSize: 11,
+                color: "#1e293b",
+                lineHeight: 1.55,
+              }}
+            >
+              <b>window.canx SDK:</b>{" "}
+              <code>emitPort(port, value)</code> · <code>onPort(port|"*", (port, val) =&gt; ...)</code> ·{" "}
+              <code>getPort(port)</code> · <code>sendAction(action, payload)</code> ·{" "}
+              <code>onState(st =&gt; ...)</code> · <code>setSysVar(name, val)</code> ·{" "}
+              <code>getCanSignals()</code> · <code>sendCanSignal(busId, msg, &#123;Sig: val&#125;)</code>
+            </div>
+          )}
+
+          <textarea
+            value={htmlCode}
+            onChange={(e) => {
+              setHtmlCode(e.target.value);
+              setHtmlDirty(true);
+            }}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                e.preventDefault();
+                handleSaveHtml();
+              }
+            }}
+            spellCheck={false}
+            style={{
+              flex: 1,
+              width: "100%",
+              resize: "none",
+              border: "none",
+              outline: "none",
+              padding: 12,
+              fontFamily: "var(--font-mono)",
+              fontSize: 12,
+              lineHeight: 1.5,
+              background: "#ffffff",
+              color: "#161c24",
+            }}
+          />
+        </div>
+      )}
+
+      {/* TAB 4: PORTS & MODULE SETTINGS */}
+      {tab === "ports" && (
+        <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="card" style={{ padding: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <span style={{ fontWeight: 700, fontSize: 12 }}>基本属性与目录结构</span>
+              <button className="btn btn-sm btn-primary" onClick={handleSavePorts}>
+                <Save size={12} /> 保存接口与属性 {portsDirty ? "*" : ""}
+              </button>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+              <label className="form-field">
+                <span>模组名称</span>
+                <input
+                  className="input"
+                  value={draftName}
+                  onChange={(e) => {
+                    setDraftName(e.target.value);
+                    setPortsDirty(true);
+                  }}
+                />
+              </label>
+              <label className="form-field">
+                <span>默认界面形态</span>
+                <select
+                  className="select"
+                  value={draftUiMode}
+                  onChange={(e) => {
+                    setDraftUiMode(e.target.value as "panel" | "html");
+                    setPortsDirty(true);
+                  }}
+                >
+                  <option value="panel">可视化拖拽面板 (Panel Designer)</option>
+                  <option value="html">自定义 HTML / JS 页面</option>
+                </select>
+              </label>
+              <label className="form-field">
+                <span>Python 逻辑脚本</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, height: 28 }}>
+                  <input
+                    type="checkbox"
+                    checked={draftEnablePy}
+                    onChange={(e) => {
+                      setDraftEnablePy(e.target.checked);
+                      setPortsDirty(true);
+                    }}
+                  />
+                  <span style={{ fontSize: 11 }}>测量时运行 {node.config.script_path}</span>
+                </div>
+              </label>
+            </div>
+            <label className="form-field" style={{ marginTop: 8 }}>
+              <span>模组说明（自动同步到 {node.config.module_dir}/module.yaml，方便 AI 理解）</span>
+              <input
+                className="input"
+                value={draftDesc}
+                onChange={(e) => {
+                  setDraftDesc(e.target.value);
+                  setPortsDirty(true);
+                }}
+                placeholder="例如：电机台架目标转速控制器，输出 target_rpm 给下游仪表模组..."
+              />
+            </label>
+          </div>
+
+          <div className="card" style={{ padding: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
+              <div>
+                <span style={{ fontWeight: 700, fontSize: 12 }}>自定义接口（Ports）</span>
+                <span style={{ fontSize: 11, color: "var(--text-muted)", marginLeft: 8 }}>
+                  支持挂接 CAN 总线，以及自定义模组之间直接连线通信
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => addPort({ name: "CAN1", kind: "can_bus", direction: "in_out", side: "bottom" })}
+                >
+                  + CAN 总线口
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => addPort({ name: `in_${draftPorts.length + 1}`, kind: "signal", direction: "input", side: "left" })}
+                >
+                  + 左侧输入口
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => addPort({ name: `out_${draftPorts.length + 1}`, kind: "signal", direction: "output", side: "right" })}
+                >
+                  + 右侧输出口
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => addPort({ name: `ev_${draftPorts.length + 1}`, kind: "event", direction: "in_out", side: "right" })}
+                >
+                  + 事件/JSON口
+                </button>
+              </div>
+            </div>
+
+            {draftPorts.length === 0 ? (
+              <div style={{ padding: 18, textAlign: "center", color: "var(--text-muted)", fontSize: 12 }}>
+                暂无端口。点击上方按钮添加 CAN 总线接口或模块间信号/事件接口，保存后即可在主画布上直接连线。
+              </div>
+            ) : (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>端口名称</th>
+                    <th>类型</th>
+                    <th>方向</th>
+                    <th>画布方位</th>
+                    <th>单位</th>
+                    <th>只读(Replay安全)</th>
+                    <th style={{ width: 52 }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {draftPorts.map((p) => (
+                    <tr key={p.id}>
+                      <td>
+                        <input
+                          className="input"
+                          value={p.name}
+                          onChange={(e) => updatePort(p.id, { name: e.target.value })}
+                          style={{ height: 24, fontFamily: "var(--font-mono)" }}
+                        />
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          value={p.kind}
+                          onChange={(e) => updatePort(p.id, { kind: e.target.value as PortKind })}
+                          style={{ height: 24 }}
+                        >
+                          <option value="signal">Signal (数值信号)</option>
+                          <option value="event">Event (触发事件)</option>
+                          <option value="json">JSON (任意数据)</option>
+                          <option value="can_bus">CAN Bus (总线接口)</option>
+                        </select>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          value={p.direction}
+                          onChange={(e) => updatePort(p.id, { direction: e.target.value as PortDirection })}
+                          style={{ height: 24 }}
+                        >
+                          <option value="input">Input (输入)</option>
+                          <option value="output">Output (输出)</option>
+                          <option value="in_out">InOut (双向)</option>
+                        </select>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          value={p.side}
+                          onChange={(e) => updatePort(p.id, { side: e.target.value as PortSide })}
+                          style={{ height: 24 }}
+                        >
+                          <option value="left">Left (左)</option>
+                          <option value="right">Right (右)</option>
+                          <option value="top">Top (上)</option>
+                          <option value="bottom">Bottom (下)</option>
+                        </select>
+                      </td>
+                      <td>
+                        <input
+                          className="input"
+                          value={p.unit}
+                          onChange={(e) => updatePort(p.id, { unit: e.target.value })}
+                          placeholder="-"
+                          style={{ height: 24, width: 70 }}
+                        />
+                      </td>
+                      <td style={{ textAlign: "center" }}>
+                        <input
+                          type="checkbox"
+                          disabled={p.kind !== "can_bus"}
+                          checked={p.read_only}
+                          onChange={(e) => updatePort(p.id, { read_only: e.target.checked })}
+                          title="勾选后此 CAN 端口可安全接入 Replay 独立回放总线"
+                        />
+                      </td>
+                      <td>
+                        <button className="btn btn-sm btn-stop" onClick={() => removePort(p.id)}>
+                          <Trash2 size={11} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,427 @@
+import { listen } from "@tauri-apps/api/event";
+import { create } from "zustand";
+import { api } from "../api/client";
+import type {
+  CanxProject,
+  ChannelRuntimeStats,
+  DetectedDevice,
+  MeasurementState,
+  NodeLogEvent,
+  ReplayStatusEvent,
+  SysVarDef,
+  TopologyEdge,
+  TopologyNode,
+} from "../types/canx";
+
+export type TerminalDockPosition = "right" | "bottom" | "left" | "hidden";
+
+export interface ToastNotice {
+  id: number;
+  kind: "info" | "success" | "error";
+  text: string;
+}
+
+interface CanxStore {
+  projectRoot: string;
+  project: CanxProject | null;
+  measurementState: MeasurementState;
+  mcpUrl: string;
+  safeModeUnlocked: boolean;
+
+  selectedNodeId: string | null;
+  terminalDock: TerminalDockPosition;
+
+  devices: DetectedDevice[];
+  virtualStats: ChannelRuntimeStats[];
+  sysvars: SysVarDef[];
+  replays: ReplayStatusEvent[];
+  logs: NodeLogEvent[];
+  toasts: ToastNotice[];
+
+  init: () => Promise<() => void>;
+  refreshRuntime: () => Promise<void>;
+  selectNode: (nodeId: string | null) => void;
+  setTerminalDock: (pos: TerminalDockPosition) => void;
+
+  openNodeWindow: (node: TopologyNode) => Promise<void>;
+  openSysVarsWindow: () => Promise<void>;
+  openLogsWindow: () => Promise<void>;
+  openTerminalWindow: () => Promise<void>;
+
+  toggleMeasurement: () => Promise<void>;
+  upsertNode: (node: TopologyNode) => Promise<void>;
+  moveNode: (nodeId: string, x: number, y: number) => Promise<void>;
+  resizeBus: (nodeId: string, x: number, length: number) => Promise<void>;
+  applyAutoLayout: (updated: CanxProject) => Promise<void>;
+  updateEdgeTap: (edgeId: string, busTapRatio: number | null) => Promise<void>;
+  deleteNode: (nodeId: string) => Promise<void>;
+  connectNodes: (edge: TopologyEdge) => Promise<void>;
+  disconnectEdge: (edgeId: string) => Promise<void>;
+  updateIdePreference: (ide: "vscode" | "pycharm") => Promise<void>;
+  toggleSafeMode: () => Promise<void>;
+  runAutomationNode: (nodeId: string) => Promise<void>;
+  pushToast: (kind: ToastNotice["kind"], text: string) => void;
+}
+
+let toastSeq = 1;
+
+export const useCanxStore = create<CanxStore>((set, get) => ({
+  projectRoot: "",
+  project: null,
+  measurementState: "idle",
+  mcpUrl: "",
+  safeModeUnlocked: false,
+
+  selectedNodeId: null,
+  terminalDock: "right", // Default docked on the right as requested
+
+  devices: [],
+  virtualStats: [],
+  sysvars: [],
+  replays: [],
+  logs: [],
+  toasts: [],
+
+  pushToast: (kind, text) => {
+    const id = toastSeq++;
+    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, text }] }));
+    setTimeout(() => {
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+    }, 4000);
+  },
+
+  init: async () => {
+    try {
+      const info = await api.getWorkspaceInfo();
+      const [devices, sysvars, replays] = await Promise.all([
+        api.listHardwareDevices(),
+        api.listSysvars(),
+        api.listReplayStatuses(),
+      ]);
+      set({
+        projectRoot: info.project_root,
+        project: info.project,
+        measurementState: info.state,
+        mcpUrl: info.mcp_url,
+        safeModeUnlocked: info.safe_mode_unlocked,
+        devices,
+        sysvars,
+        replays,
+      });
+    } catch (e) {
+      get().pushToast("error", `Workspace init failed: ${String(e)}`);
+    }
+
+    // Cross-window live synchronization
+    const unlisteners = await Promise.all([
+      listen<CanxProject>("project-updated", (ev) => {
+        set({ project: ev.payload });
+        api.listReplayStatuses().then((replays) => set({ replays })).catch(() => {});
+      }),
+      listen<MeasurementState>("measurement-state", (ev) => {
+        set({ measurementState: ev.payload });
+      }),
+      listen("sysvars-updated", () => {
+        api.listSysvars().then((sysvars) => set({ sysvars })).catch(() => {});
+      }),
+    ]);
+
+    return () => {
+      unlisteners.forEach((u) => u());
+    };
+  },
+
+  refreshRuntime: async () => {
+    try {
+      const [virtualStats, replays, logs, sysvars] = await Promise.all([
+        api.getVirtualChannelStats(),
+        api.listReplayStatuses(),
+        api.getNodeLogs(150),
+        api.listSysvars(),
+      ]);
+      set({ virtualStats, replays, logs, sysvars });
+    } catch {
+      // ignore transient poll errors
+    }
+  },
+
+  selectNode: (selectedNodeId) => set({ selectedNodeId }),
+  setTerminalDock: (terminalDock) => set({ terminalDock }),
+
+  openNodeWindow: async (node) => {
+    set({ selectedNodeId: node.id });
+    try {
+      switch (node.kind) {
+        case "can_channel":
+          await api.openModuleWindow(
+            `win_channel_${node.id}`,
+            `Channel Mapping — ${node.name}`,
+            `window=channel&nodeId=${encodeURIComponent(node.id)}`,
+            820,
+            560
+          );
+          break;
+        case "can_bus":
+          await api.openModuleWindow(
+            `win_bus_${node.id}`,
+            `CAN Bus & DBC — ${node.name}`,
+            `window=bus&nodeId=${encodeURIComponent(node.id)}`,
+            880,
+            640
+          );
+          break;
+        case "trace":
+          await api.openModuleWindow(
+            `win_trace_${node.id}`,
+            `Trace — ${node.name}`,
+            `window=trace&nodeId=${encodeURIComponent(node.id)}`,
+            1060,
+            660
+          );
+          break;
+        case "oscilloscope":
+          await api.openModuleWindow(
+            `win_scope_${node.id}`,
+            `Oscilloscope — ${node.name}`,
+            `window=scope&nodeId=${encodeURIComponent(node.id)}`,
+            1040,
+            640
+          );
+          break;
+        case "log_replay":
+          await api.openModuleWindow(
+            `win_replay_${node.id}`,
+            `Log Replay — ${node.name}`,
+            `window=replay&nodeId=${encodeURIComponent(node.id)}`,
+            760,
+            460
+          );
+          break;
+        case "ecu_node":
+        case "automation_script": {
+          const msg = await api.openInIde(node.config.script_path);
+          get().pushToast("success", msg);
+          break;
+        }
+        case "custom_module":
+          await api.openModuleWindow(
+            `win_custom_${node.id}`,
+            `Custom Module — ${node.name}`,
+            `window=custom&nodeId=${encodeURIComponent(node.id)}`,
+            1080,
+            680
+          );
+          break;
+      }
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  openSysVarsWindow: async () => {
+    try {
+      await api.openModuleWindow(
+        "win_sysvars",
+        "Global System Variables — CanX",
+        "window=sysvar",
+        960,
+        600
+      );
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  openLogsWindow: async () => {
+    try {
+      await api.openModuleWindow(
+        "win_logs",
+        "Console Logs — CanX",
+        "window=logs",
+        860,
+        520
+      );
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  openTerminalWindow: async () => {
+    try {
+      set({ terminalDock: "hidden" });
+      await api.openModuleWindow(
+        "win_terminal",
+        "AI Terminal (CLI + MCP) — CanX",
+        "window=terminal",
+        900,
+        560
+      );
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  toggleMeasurement: async () => {
+    const cur = get().measurementState;
+    try {
+      const next =
+        cur === "running" ? await api.stopMeasurement() : await api.startMeasurement();
+      set({ measurementState: next });
+      get().pushToast(
+        "success",
+        next === "running"
+          ? "测量已启动（虚拟通道与 Python ECU 节点运行中）"
+          : "测量已停止"
+      );
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  upsertNode: async (node) => {
+    try {
+      const project = await api.upsertNode(node);
+      const replays = await api.listReplayStatuses();
+      set({ project, replays });
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  moveNode: async (nodeId, x, y) => {
+    // Optimistically update local store so canvas never snaps back
+    set((s) => {
+      if (!s.project) return s;
+      return {
+        project: {
+          ...s.project,
+          nodes: s.project.nodes.map((n) =>
+            n.id === nodeId ? { ...n, position: { x, y } } : n
+          ),
+        },
+      };
+    });
+    try {
+      await api.moveNode(nodeId, x, y);
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  resizeBus: async (nodeId, x, length) => {
+    const clamped = Math.max(240, Math.min(2400, Math.round(length)));
+    set((s) => {
+      if (!s.project) return s;
+      return {
+        project: {
+          ...s.project,
+          nodes: s.project.nodes.map((n) =>
+            n.id === nodeId && n.kind === "can_bus"
+              ? { ...n, position: { ...n.position, x }, config: { ...n.config, length: clamped } }
+              : n
+          ),
+        },
+      };
+    });
+    try {
+      await api.resizeBus(nodeId, Math.round(x), clamped);
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  applyAutoLayout: async (updated) => {
+    set({ project: updated });
+    try {
+      await api.saveProject(updated);
+      get().pushToast("success", "已完成拓扑自动排布与连线优化");
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  updateEdgeTap: async (edgeId, busTapRatio) => {
+    set((s) => {
+      if (!s.project) return s;
+      return {
+        project: {
+          ...s.project,
+          edges: s.project.edges.map((e) =>
+            e.id === edgeId ? { ...e, bus_tap_ratio: busTapRatio } : e
+          ),
+        },
+      };
+    });
+    try {
+      await api.updateEdgeTap(edgeId, busTapRatio);
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  deleteNode: async (nodeId) => {
+    try {
+      const project = await api.deleteNode(nodeId);
+      set((s) => ({
+        project,
+        selectedNodeId: s.selectedNodeId === nodeId ? null : s.selectedNodeId,
+      }));
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  connectNodes: async (edge) => {
+    try {
+      const project = await api.connectNodes(edge);
+      const replays = await api.listReplayStatuses();
+      set({ project, replays });
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  disconnectEdge: async (edgeId) => {
+    try {
+      const project = await api.disconnectEdge(edgeId);
+      set({ project });
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  updateIdePreference: async (preferred_ide) => {
+    const proj = get().project;
+    if (!proj) return;
+    const updated: CanxProject = {
+      ...proj,
+      ide: { ...proj.ide, preferred_ide },
+    };
+    await api.saveProject(updated);
+    set({ project: updated });
+    get().pushToast("info", `代码编辑器已切换为 ${preferred_ide.toUpperCase()}`);
+  },
+
+  toggleSafeMode: async () => {
+    const next = !get().safeModeUnlocked;
+    await api.setSafeModeUnlocked(next);
+    set({ safeModeUnlocked: next });
+    get().pushToast(
+      next ? "info" : "success",
+      next
+        ? "MCP Safe Mode 已解锁（允许 AI 向真实硬件发帧）"
+        : "MCP Safe Mode 已锁定（真实硬件发帧受保护）"
+    );
+  },
+
+  runAutomationNode: async (nodeId) => {
+    get().pushToast("info", `正在运行自动化脚本 (${nodeId})...`);
+    try {
+      const res = await api.runAutomation(nodeId);
+      get().pushToast(res.passed ? "success" : "error", res.summary);
+      await get().refreshRuntime();
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+}));

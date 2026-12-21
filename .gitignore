@@ -1,0 +1,31 @@
+# Rust / Cargo
+/target
+Cargo.lock
+apps/desktop/src-tauri/target
+apps/desktop/src-tauri/gen/
+
+# Node / Frontend
+node_modules/
+apps/desktop/node_modules/
+apps/desktop/dist/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# CanX generated stubs & runtime logs
+.canx/
+**/.canx/
+.mcp.json
+**/.mcp.json
+*.blf
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/

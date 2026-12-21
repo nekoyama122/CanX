@@ -1,0 +1,10 @@
+[package]
+name = "canx-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+canx-core = { path = "../canx-core" }
+canx-codec = { path = "../canx-codec" }
+serde.workspace = true
+parking_lot.workspace = true

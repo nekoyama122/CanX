@@ -1,0 +1,10 @@
+[package]
+name = "canx-codec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+canx-core = { path = "../canx-core" }
+serde.workspace = true
+thiserror.workspace = true
+chrono.workspace = true

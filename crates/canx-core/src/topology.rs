@@ -1,0 +1,1003 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum TopologyError {
+    #[error("Node not found: {0}")]
+    NodeNotFound(String),
+    #[error("Invalid connection between {from_kind:?} and {to_kind:?}: {reason}")]
+    InvalidConnection {
+        from_kind: NodeTypeTag,
+        to_kind: NodeTypeTag,
+        reason: String,
+    },
+    #[error("Conflict prevented on Replay Bus '{bus_name}': {reason}")]
+    ReplayBusConflict { bus_name: String, reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeTypeTag {
+    /// Hardware-agnostic logical CAN Channel module that maps to any physical or virtual hardware channel
+    CanChannel,
+    CanBus,
+    EcuNode,
+    AutomationScript,
+    Trace,
+    Oscilloscope,
+    LogReplay,
+    CustomModule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusMode {
+    /// Live bus: connects CAN Channel (mapped to Virtual or Real HW), ECU nodes, Automation scripts, Trace, Oscilloscope
+    Live,
+    /// Isolated Replay bus: connects LogReplay, Trace, Oscilloscope (blocks CAN Channel / ECU / Automation to prevent ID conflict)
+    Replay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareKind {
+    VirtualVn1630,
+    VectorVn1630,
+    Pcan,
+    ZlgCan,
+    Kvaser,
+    GenericCan,
+}
+
+/// Hardware-agnostic mapping target for a logical CAN Channel module.
+/// Switching between Virtual VN1630, Real VN1630, PCAN, ZLG, etc. only changes this mapping—no canvas rewiring!
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelMappingTarget {
+    pub driver_kind: HardwareKind,
+    pub device_serial: String,
+    /// 1-based hardware or virtual channel index (e.g., 1..=4 for VN1630)
+    pub hardware_channel: u8,
+    pub is_virtual: bool,
+}
+
+impl Default for ChannelMappingTarget {
+    fn default() -> Self {
+        Self {
+            driver_kind: HardwareKind::VirtualVn1630,
+            device_serial: "VN1630-VIRT-0001".to_string(),
+            hardware_channel: 1,
+            is_virtual: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanChannelNodeConfig {
+    /// Logical channel number shown in Trace / Scripts (e.g. 1, 2, 3...)
+    pub logical_channel: u8,
+    pub enabled: bool,
+    pub silent: bool,
+    /// Bound physical or virtual transceiver channel (editable via Channel Mapping panel)
+    pub mapping: ChannelMappingTarget,
+    /// Optional virtual harness loopback partner hardware channel (active when mapped to virtual)
+    #[serde(default)]
+    pub virtual_loopback_to: Option<u8>,
+    /// Virtual fault injection settings (active when mapped to virtual)
+    #[serde(default)]
+    pub fault_drop_rate_pct: f32,
+    #[serde(default)]
+    pub fault_latency_us: u32,
+    #[serde(default)]
+    pub fault_bus_off: bool,
+}
+
+impl Default for CanChannelNodeConfig {
+    fn default() -> Self {
+        Self {
+            logical_channel: 1,
+            enabled: true,
+            silent: false,
+            mapping: ChannelMappingTarget::default(),
+            virtual_loopback_to: None,
+            fault_drop_rate_pct: 0.0,
+            fault_latency_us: 0,
+            fault_bus_off: false,
+        }
+    }
+}
+
+fn default_bus_length() -> f64 {
+    680.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanBusConfig {
+    pub mode: BusMode,
+    pub is_fd: bool,
+    /// Arbitration phase bitrate in bps (e.g. 500_000)
+    pub bitrate: u32,
+    /// Data phase bitrate in bps for CAN-FD (e.g. 2_000_000)
+    pub data_bitrate: u32,
+    /// Arbitration sample point percentage (e.g. 80.0)
+    pub sample_point: f32,
+    /// Data phase sample point percentage (e.g. 75.0)
+    pub data_sample_point: f32,
+    /// Synchronization Jump Width
+    pub sjw: u8,
+    pub termination_resistor: bool,
+    /// Visual horizontal bus bar length in canvas pixels (adjustable by dragging bus ends)
+    #[serde(default = "default_bus_length")]
+    pub length: f64,
+    /// Attached DBC file paths (relative to project root or absolute)
+    #[serde(default)]
+    pub dbc_files: Vec<String>,
+    /// Reserved for future CDD/UDS diagnostic description files
+    #[serde(default)]
+    pub cdd_files: Vec<String>,
+}
+
+impl Default for CanBusConfig {
+    fn default() -> Self {
+        Self {
+            mode: BusMode::Live,
+            is_fd: true,
+            bitrate: 500_000,
+            data_bitrate: 2_000_000,
+            sample_point: 80.0,
+            data_sample_point: 75.0,
+            sjw: 1,
+            termination_resistor: true,
+            length: default_bus_length(),
+            dbc_files: Vec::new(),
+            cdd_files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptNodeConfig {
+    pub script_path: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub args: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceNodeConfig {
+    pub max_entries: usize,
+    pub display_mode: String, // "chronological" | "fixed"
+    #[serde(default)]
+    pub auto_record_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeNodeConfig {
+    pub time_window_sec: f64,
+    #[serde(default)]
+    pub signals: Vec<ScopeSignalBinding>,
+    /// "separate" (one sub-window per signal) | "overlay" (shared plot area)
+    #[serde(default)]
+    pub layout_mode: Option<String>,
+    /// Show actual received frame arrival point markers on step/linear waveforms
+    #[serde(default)]
+    pub show_points: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeSignalBinding {
+    /// "bus_id::Message.Signal" or "sysvar::Namespace::Name"
+    pub key: String,
+    pub label: String,
+    pub color: String,
+    pub visible: bool,
+    #[serde(default)]
+    pub unit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogReplayConfig {
+    pub log_path: String,
+    pub speed: f64,
+    pub loop_playback: bool,
+    #[serde(default)]
+    pub id_whitelist: Vec<u32>,
+    #[serde(default)]
+    pub id_blacklist: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortDirection {
+    Input,
+    Output,
+    InOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortKind {
+    CanBus,
+    Signal,
+    Event,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModulePort {
+    pub id: String,
+    pub name: String,
+    pub direction: PortDirection,
+    pub kind: PortKind,
+    pub side: PortSide,
+    #[serde(default)]
+    pub unit: String,
+    /// When `kind == CanBus`, setting `read_only = true` allows attaching to an Isolated Replay Bus safely.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomUiMode {
+    Panel,
+    Html,
+}
+
+impl Default for CustomUiMode {
+    fn default() -> Self {
+        CustomUiMode::Panel
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelWidgetKind {
+    Button,
+    Toggle,
+    Slider,
+    NumberInput,
+    ValueDisplay,
+    Led,
+    Gauge,
+    Label,
+    LogBox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelBindingKind {
+    None,
+    PortOut,
+    PortIn,
+    SysVar,
+    CanSignal,
+}
+
+impl Default for PanelBindingKind {
+    fn default() -> Self {
+        PanelBindingKind::None
+    }
+}
+
+fn default_step() -> f64 {
+    1.0
+}
+fn default_max() -> f64 {
+    100.0
+}
+fn default_on_val() -> String {
+    "1".to_string()
+}
+fn default_off_val() -> String {
+    "0".to_string()
+}
+fn default_widget_color() -> String {
+    "#005fb8".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelWidget {
+    pub id: String,
+    pub kind: PanelWidgetKind,
+    pub label: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default)]
+    pub binding_kind: PanelBindingKind,
+    #[serde(default)]
+    pub binding_target: String,
+    #[serde(default)]
+    pub min: f64,
+    #[serde(default = "default_max")]
+    pub max: f64,
+    #[serde(default = "default_step")]
+    pub step: f64,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default = "default_on_val")]
+    pub on_value: String,
+    #[serde(default = "default_off_val")]
+    pub off_value: String,
+    #[serde(default = "default_widget_color")]
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomModuleConfig {
+    pub module_dir: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub ui_mode: CustomUiMode,
+    #[serde(default = "default_true")]
+    pub enable_python: bool,
+    #[serde(default)]
+    pub script_path: String,
+    #[serde(default)]
+    pub html_path: String,
+    #[serde(default)]
+    pub ports: Vec<ModulePort>,
+    #[serde(default)]
+    pub panel_widgets: Vec<PanelWidget>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CustomModuleConfig {
+    fn default() -> Self {
+        Self {
+            module_dir: "modules/custom_module".to_string(),
+            description: String::new(),
+            ui_mode: CustomUiMode::Panel,
+            enable_python: true,
+            script_path: "modules/custom_module/logic.py".to_string(),
+            html_path: "modules/custom_module/ui/index.html".to_string(),
+            ports: Vec::new(),
+            panel_widgets: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "config", rename_all = "snake_case")]
+pub enum NodeKind {
+    CanChannel(CanChannelNodeConfig),
+    CanBus(CanBusConfig),
+    EcuNode(ScriptNodeConfig),
+    AutomationScript(ScriptNodeConfig),
+    Trace(TraceNodeConfig),
+    Oscilloscope(ScopeNodeConfig),
+    LogReplay(LogReplayConfig),
+    CustomModule(CustomModuleConfig),
+}
+
+impl NodeKind {
+    pub fn tag(&self) -> NodeTypeTag {
+        match self {
+            NodeKind::CanChannel(_) => NodeTypeTag::CanChannel,
+            NodeKind::CanBus(_) => NodeTypeTag::CanBus,
+            NodeKind::EcuNode(_) => NodeTypeTag::EcuNode,
+            NodeKind::AutomationScript(_) => NodeTypeTag::AutomationScript,
+            NodeKind::Trace(_) => NodeTypeTag::Trace,
+            NodeKind::Oscilloscope(_) => NodeTypeTag::Oscilloscope,
+            NodeKind::LogReplay(_) => NodeTypeTag::LogReplay,
+            NodeKind::CustomModule(_) => NodeTypeTag::CustomModule,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodePosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyNode {
+    pub id: String,
+    pub name: String,
+    pub position: NodePosition,
+    #[serde(flatten)]
+    pub kind: NodeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyEdge {
+    pub id: String,
+    pub source: String,
+    #[serde(default)]
+    pub source_handle: Option<String>,
+    pub target: String,
+    #[serde(default)]
+    pub target_handle: Option<String>,
+    /// Dynamic movable tap position along a horizontal CAN Bus rail (0.04..=0.96)
+    #[serde(default)]
+    pub bus_tap_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdeSettings {
+    /// "vscode" | "pycharm" | "custom"
+    pub preferred_ide: String,
+    #[serde(default)]
+    pub custom_command: Option<String>,
+    #[serde(default)]
+    pub python_executable: Option<String>,
+}
+
+impl Default for IdeSettings {
+    fn default() -> Self {
+        Self {
+            preferred_ide: "vscode".to_string(),
+            custom_command: None,
+            python_executable: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanxProject {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub ide: IdeSettings,
+    pub nodes: Vec<TopologyNode>,
+    pub edges: Vec<TopologyEdge>,
+}
+
+impl CanxProject {
+    /// Validate whether connecting `source_id` -> `target_id` (without specific port handles) is allowed.
+    pub fn validate_connection(
+        &self,
+        source_id: &str,
+        target_id: &str,
+    ) -> Result<(), TopologyError> {
+        let dummy = TopologyEdge {
+            id: String::new(),
+            source: source_id.to_string(),
+            source_handle: None,
+            target: target_id.to_string(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        };
+        self.validate_edge(&dummy)
+    }
+
+    /// Validate a full `TopologyEdge` including custom module ports and Replay Bus anti-conflict rules!
+    pub fn validate_edge(&self, edge: &TopologyEdge) -> Result<(), TopologyError> {
+        if edge.source == edge.target {
+            return Err(TopologyError::InvalidConnection {
+                from_kind: NodeTypeTag::CustomModule,
+                to_kind: NodeTypeTag::CustomModule,
+                reason: "Cannot connect a module to itself".to_string(),
+            });
+        }
+
+        let src = self
+            .nodes
+            .iter()
+            .find(|n| n.id == edge.source)
+            .ok_or_else(|| TopologyError::NodeNotFound(edge.source.clone()))?;
+        let dst = self
+            .nodes
+            .iter()
+            .find(|n| n.id == edge.target)
+            .ok_or_else(|| TopologyError::NodeNotFound(edge.target.clone()))?;
+
+        // Case 1: CustomModule <-> CustomModule peer-to-peer port interconnection!
+        if let (NodeKind::CustomModule(src_cfg), NodeKind::CustomModule(dst_cfg)) =
+            (&src.kind, &dst.kind)
+        {
+            let src_port = find_port(src_cfg, edge.source_handle.as_deref(), false).ok_or_else(
+                || TopologyError::InvalidConnection {
+                    from_kind: NodeTypeTag::CustomModule,
+                    to_kind: NodeTypeTag::CustomModule,
+                    reason: format!(
+                        "Module '{}' has no matching non-CAN port (add a Signal/Event/JSON port first)",
+                        src.name
+                    ),
+                },
+            )?;
+            let dst_port = find_port(dst_cfg, edge.target_handle.as_deref(), false).ok_or_else(
+                || TopologyError::InvalidConnection {
+                    from_kind: NodeTypeTag::CustomModule,
+                    to_kind: NodeTypeTag::CustomModule,
+                    reason: format!(
+                        "Module '{}' has no matching non-CAN port (add a Signal/Event/JSON port first)",
+                        dst.name
+                    ),
+                },
+            )?;
+
+            if src_port.kind == PortKind::CanBus || dst_port.kind == PortKind::CanBus {
+                return Err(TopologyError::InvalidConnection {
+                    from_kind: NodeTypeTag::CustomModule,
+                    to_kind: NodeTypeTag::CustomModule,
+                    reason: "CAN Bus ports must connect to a CAN Bus rail, not directly to another module".to_string(),
+                });
+            }
+
+            let kind_ok = src_port.kind == dst_port.kind
+                || src_port.kind == PortKind::Json
+                || dst_port.kind == PortKind::Json;
+            if !kind_ok {
+                return Err(TopologyError::InvalidConnection {
+                    from_kind: NodeTypeTag::CustomModule,
+                    to_kind: NodeTypeTag::CustomModule,
+                    reason: format!(
+                        "Incompatible port types: '{}' ({:?}) cannot connect to '{}' ({:?})",
+                        src_port.name, src_port.kind, dst_port.name, dst_port.kind
+                    ),
+                });
+            }
+
+            let dir_ok = !matches!(
+                (src_port.direction, dst_port.direction),
+                (PortDirection::Input, PortDirection::Input)
+                    | (PortDirection::Output, PortDirection::Output)
+            );
+            if !dir_ok {
+                return Err(TopologyError::InvalidConnection {
+                    from_kind: NodeTypeTag::CustomModule,
+                    to_kind: NodeTypeTag::CustomModule,
+                    reason: format!(
+                        "Incompatible port directions: '{}' ({:?}) cannot connect to '{}' ({:?})",
+                        src_port.name, src_port.direction, dst_port.name, dst_port.direction
+                    ),
+                });
+            }
+
+            return Ok(());
+        }
+
+        // Case 2: At least one side must be a CAN Bus rail
+        let (bus_node, other_node, other_handle) = match (&src.kind, &dst.kind) {
+            (NodeKind::CanBus(_), _) => (src, dst, edge.target_handle.as_deref()),
+            (_, NodeKind::CanBus(_)) => (dst, src, edge.source_handle.as_deref()),
+            _ => {
+                return Err(TopologyError::InvalidConnection {
+                    from_kind: src.kind.tag(),
+                    to_kind: dst.kind.tag(),
+                    reason: "Built-in modules must connect through a CAN Bus node (only Custom Modules can connect peer-to-peer)".to_string(),
+                });
+            }
+        };
+
+        let bus_cfg = match &bus_node.kind {
+            NodeKind::CanBus(c) => c,
+            _ => unreachable!(),
+        };
+
+        match (bus_cfg.mode, &other_node.kind) {
+            // Replay bus ONLY accepts LogReplay, Trace, Oscilloscope, or read-only CustomModule CAN port!
+            (BusMode::Replay, NodeKind::LogReplay(_))
+            | (BusMode::Replay, NodeKind::Trace(_))
+            | (BusMode::Replay, NodeKind::Oscilloscope(_)) => Ok(()),
+
+            (BusMode::Replay, NodeKind::CustomModule(cm)) => {
+                let port = find_port(cm, other_handle, true).ok_or_else(|| {
+                    TopologyError::InvalidConnection {
+                        from_kind: NodeTypeTag::CustomModule,
+                        to_kind: NodeTypeTag::CanBus,
+                        reason: format!(
+                            "Custom module '{}' needs a CAN Bus port to connect to '{}'",
+                            other_node.name, bus_node.name
+                        ),
+                    }
+                })?;
+                if port.read_only || port.direction == PortDirection::Input {
+                    Ok(())
+                } else {
+                    Err(TopologyError::ReplayBusConflict {
+                        bus_name: bus_node.name.clone(),
+                        reason: format!(
+                            "Port '{}' on '{}' must be Read-Only or Input to attach to an Isolated Replay Bus",
+                            port.name, other_node.name
+                        ),
+                    })
+                }
+            }
+
+            (BusMode::Replay, NodeKind::CanChannel(_)) => Err(TopologyError::ReplayBusConflict {
+                bus_name: bus_node.name.clone(),
+                reason: "CAN Channel cannot attach to an Isolated Replay Bus (prevents frame conflicts with hardware/virtual channel)".to_string(),
+            }),
+            (BusMode::Replay, NodeKind::EcuNode(_)) => Err(TopologyError::ReplayBusConflict {
+                bus_name: bus_node.name.clone(),
+                reason: "ECU Network Nodes cannot attach to an Isolated Replay Bus (prevents ID collision with recorded logs)".to_string(),
+            }),
+            (BusMode::Replay, NodeKind::AutomationScript(_)) => Err(TopologyError::ReplayBusConflict {
+                bus_name: bus_node.name.clone(),
+                reason: "Automation Scripts cannot attach to an Isolated Replay Bus (use a separate Live Bus)".to_string(),
+            }),
+
+            // Live bus accepts CanChannel, ECU nodes, Automation scripts, Trace, Oscilloscope, CustomModule(with CAN port) — NOT LogReplay!
+            (BusMode::Live, NodeKind::CanChannel(_))
+            | (BusMode::Live, NodeKind::EcuNode(_))
+            | (BusMode::Live, NodeKind::AutomationScript(_))
+            | (BusMode::Live, NodeKind::Trace(_))
+            | (BusMode::Live, NodeKind::Oscilloscope(_)) => Ok(()),
+
+            (BusMode::Live, NodeKind::CustomModule(cm)) => {
+                if find_port(cm, other_handle, true).is_some() {
+                    Ok(())
+                } else {
+                    Err(TopologyError::InvalidConnection {
+                        from_kind: NodeTypeTag::CustomModule,
+                        to_kind: NodeTypeTag::CanBus,
+                        reason: format!(
+                            "Custom module '{}' has no CAN Bus port — open the module and add a CAN Bus port first",
+                            other_node.name
+                        ),
+                    })
+                }
+            }
+
+            (BusMode::Live, NodeKind::LogReplay(_)) => Err(TopologyError::ReplayBusConflict {
+                bus_name: bus_node.name.clone(),
+                reason: "Log Replay cannot connect directly to a Live Bus with ECU/Scripts. Create an Isolated Replay Bus to avoid frame conflicts!".to_string(),
+            }),
+
+            (_, NodeKind::CanBus(_)) => Err(TopologyError::InvalidConnection {
+                from_kind: NodeTypeTag::CanBus,
+                to_kind: NodeTypeTag::CanBus,
+                reason: "Connect two CAN buses via an ECU Gateway Node instead of directly".to_string(),
+            }),
+        }
+    }
+
+    /// Resolve downstream `(target_node_id, target_port_name)` routes for a signal/event/json emitted
+    /// from `(source_node_id, source_port_name_or_id)`.
+    pub fn port_routes_from(&self, source_node_id: &str, source_port: &str) -> Vec<(String, String)> {
+        let src_node = match self.nodes.iter().find(|n| n.id == source_node_id) {
+            Some(n) => n,
+            None => return Vec::new(),
+        };
+        let src_cfg = match &src_node.kind {
+            NodeKind::CustomModule(c) => c,
+            _ => return Vec::new(),
+        };
+        let sp = match src_cfg
+            .ports
+            .iter()
+            .find(|p| p.id == source_port || p.name == source_port)
+        {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        if sp.direction == PortDirection::Input || sp.kind == PortKind::CanBus {
+            return Vec::new();
+        }
+
+        let mut routes = Vec::new();
+        for edge in &self.edges {
+            let (peer_id, peer_handle) = if edge.source == source_node_id
+                && edge.source_handle.as_deref() == Some(sp.id.as_str())
+            {
+                (&edge.target, edge.target_handle.as_deref())
+            } else if edge.target == source_node_id
+                && edge.target_handle.as_deref() == Some(sp.id.as_str())
+            {
+                (&edge.source, edge.source_handle.as_deref())
+            } else {
+                continue;
+            };
+
+            if let Some(peer_node) = self.nodes.iter().find(|n| n.id == *peer_id) {
+                if let NodeKind::CustomModule(peer_cfg) = &peer_node.kind {
+                    if let Some(tp) = find_port(peer_cfg, peer_handle, false) {
+                        if tp.direction != PortDirection::Output {
+                            let pair = (peer_node.id.clone(), tp.name.clone());
+                            if !routes.contains(&pair) {
+                                routes.push(pair);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        routes
+    }
+
+    /// Return all bus IDs connected to a given node ID.
+    pub fn connected_buses(&self, node_id: &str) -> Vec<String> {
+        let mut buses = Vec::new();
+        for edge in &self.edges {
+            let peer_id = if edge.source == node_id {
+                &edge.target
+            } else if edge.target == node_id {
+                &edge.source
+            } else {
+                continue;
+            };
+            if let Some(peer) = self.nodes.iter().find(|n| n.id == *peer_id) {
+                if matches!(peer.kind, NodeKind::CanBus(_)) && !buses.contains(&peer.id) {
+                    buses.push(peer.id.clone());
+                }
+            }
+        }
+        buses
+    }
+
+    /// Check whether a given bus has any CAN Channel mapped to REAL (non-virtual) hardware.
+    pub fn bus_has_real_hardware(&self, bus_id: &str) -> bool {
+        for edge in &self.edges {
+            let peer_id = if edge.source == bus_id {
+                &edge.target
+            } else if edge.target == bus_id {
+                &edge.source
+            } else {
+                continue;
+            };
+            if let Some(peer) = self.nodes.iter().find(|n| n.id == *peer_id) {
+                if let NodeKind::CanChannel(ch) = &peer.kind {
+                    if !ch.mapping.is_virtual {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_isolated_replay_bus_anti_conflict() {
+        let proj = CanxProject {
+            name: "Test".into(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            ide: IdeSettings::default(),
+            nodes: vec![
+                TopologyNode {
+                    id: "ch1".into(),
+                    name: "CAN Channel 1".into(),
+                    position: NodePosition { x: 0.0, y: 0.0 },
+                    kind: NodeKind::CanChannel(CanChannelNodeConfig::default()),
+                },
+                TopologyNode {
+                    id: "bus_live".into(),
+                    name: "Live Bus".into(),
+                    position: NodePosition { x: 100.0, y: 0.0 },
+                    kind: NodeKind::CanBus(CanBusConfig {
+                        mode: BusMode::Live,
+                        ..Default::default()
+                    }),
+                },
+                TopologyNode {
+                    id: "bus_rep".into(),
+                    name: "Replay Bus".into(),
+                    position: NodePosition { x: 100.0, y: 200.0 },
+                    kind: NodeKind::CanBus(CanBusConfig {
+                        mode: BusMode::Replay,
+                        ..Default::default()
+                    }),
+                },
+                TopologyNode {
+                    id: "ecu1".into(),
+                    name: "BMS".into(),
+                    position: NodePosition { x: 200.0, y: 0.0 },
+                    kind: NodeKind::EcuNode(ScriptNodeConfig {
+                        script_path: "bms.py".into(),
+                        enabled: true,
+                        auto_start: true,
+                        args: HashMap::new(),
+                    }),
+                },
+                TopologyNode {
+                    id: "replay1".into(),
+                    name: "Log Replay".into(),
+                    position: NodePosition { x: 0.0, y: 200.0 },
+                    kind: NodeKind::LogReplay(LogReplayConfig {
+                        log_path: "drive.asc".into(),
+                        speed: 1.0,
+                        loop_playback: true,
+                        id_whitelist: vec![],
+                        id_blacklist: vec![],
+                    }),
+                },
+                TopologyNode {
+                    id: "scope1".into(),
+                    name: "Scope".into(),
+                    position: NodePosition { x: 300.0, y: 100.0 },
+                    kind: NodeKind::Oscilloscope(ScopeNodeConfig {
+                        time_window_sec: 10.0,
+                        signals: vec![],
+                        layout_mode: None,
+                        show_points: None,
+                    }),
+                },
+            ],
+            edges: vec![],
+        };
+
+        // Allowed Live & Replay connections
+        assert!(proj.validate_connection("ch1", "bus_live").is_ok());
+        assert!(proj.validate_connection("bus_live", "ecu1").is_ok());
+        assert!(proj.validate_connection("replay1", "bus_rep").is_ok());
+        assert!(proj.validate_connection("bus_live", "scope1").is_ok());
+        assert!(proj.validate_connection("bus_rep", "scope1").is_ok());
+
+        // Prevented conflicts!
+        assert!(proj.validate_connection("replay1", "bus_live").is_err());
+        assert!(proj.validate_connection("ecu1", "bus_rep").is_err());
+        assert!(proj.validate_connection("ch1", "bus_rep").is_err());
+    }
+
+    #[test]
+    fn test_custom_module_ports_and_interconnect() {
+        let proj = CanxProject {
+            name: "CustomTest".into(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            ide: IdeSettings::default(),
+            nodes: vec![
+                TopologyNode {
+                    id: "bus_live".into(),
+                    name: "Live".into(),
+                    position: NodePosition { x: 0.0, y: 0.0 },
+                    kind: NodeKind::CanBus(CanBusConfig {
+                        mode: BusMode::Live,
+                        ..Default::default()
+                    }),
+                },
+                TopologyNode {
+                    id: "bus_rep".into(),
+                    name: "Replay".into(),
+                    position: NodePosition { x: 0.0, y: 200.0 },
+                    kind: NodeKind::CanBus(CanBusConfig {
+                        mode: BusMode::Replay,
+                        ..Default::default()
+                    }),
+                },
+                TopologyNode {
+                    id: "cm_a".into(),
+                    name: "Controller".into(),
+                    position: NodePosition { x: 100.0, y: 0.0 },
+                    kind: NodeKind::CustomModule(CustomModuleConfig {
+                        ports: vec![
+                            ModulePort {
+                                id: "p_can".into(),
+                                name: "CAN_RW".into(),
+                                direction: PortDirection::InOut,
+                                kind: PortKind::CanBus,
+                                side: PortSide::Bottom,
+                                unit: String::new(),
+                                read_only: false,
+                            },
+                            ModulePort {
+                                id: "p_out".into(),
+                                name: "target_rpm".into(),
+                                direction: PortDirection::Output,
+                                kind: PortKind::Signal,
+                                side: PortSide::Right,
+                                unit: "rpm".into(),
+                                read_only: false,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                },
+                TopologyNode {
+                    id: "cm_b".into(),
+                    name: "Dashboard".into(),
+                    position: NodePosition { x: 400.0, y: 0.0 },
+                    kind: NodeKind::CustomModule(CustomModuleConfig {
+                        ports: vec![
+                            ModulePort {
+                                id: "p_can_ro".into(),
+                                name: "CAN_RO".into(),
+                                direction: PortDirection::Input,
+                                kind: PortKind::CanBus,
+                                side: PortSide::Bottom,
+                                unit: String::new(),
+                                read_only: true,
+                            },
+                            ModulePort {
+                                id: "p_in".into(),
+                                name: "display_rpm".into(),
+                                direction: PortDirection::Input,
+                                kind: PortKind::Signal,
+                                side: PortSide::Left,
+                                unit: "rpm".into(),
+                                read_only: false,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                },
+            ],
+            edges: vec![TopologyEdge {
+                id: "e_ab".into(),
+                source: "cm_a".into(),
+                source_handle: Some("p_out".into()),
+                target: "cm_b".into(),
+                target_handle: Some("p_in".into()),
+                bus_tap_ratio: None,
+            }],
+        };
+
+        // Peer-to-peer Signal Output -> Input works!
+        assert!(proj.validate_edge(&proj.edges[0]).is_ok());
+
+        // Route resolution finds target node + target port name
+        assert_eq!(
+            proj.port_routes_from("cm_a", "target_rpm"),
+            vec![("cm_b".to_string(), "display_rpm".to_string())]
+        );
+
+        // Live CAN bus accepts RW custom CAN port; Replay rejects RW but accepts Read-Only
+        assert!(proj
+            .validate_edge(&TopologyEdge {
+                id: "e1".into(),
+                source: "cm_a".into(),
+                source_handle: Some("p_can".into()),
+                target: "bus_live".into(),
+                target_handle: None,
+                bus_tap_ratio: None,
+            })
+            .is_ok());
+        assert!(proj
+            .validate_edge(&TopologyEdge {
+                id: "e2".into(),
+                source: "cm_a".into(),
+                source_handle: Some("p_can".into()),
+                target: "bus_rep".into(),
+                target_handle: None,
+                bus_tap_ratio: None,
+            })
+            .is_err());
+        assert!(proj
+            .validate_edge(&TopologyEdge {
+                id: "e3".into(),
+                source: "cm_b".into(),
+                source_handle: Some("p_can_ro".into()),
+                target: "bus_rep".into(),
+                target_handle: None,
+                bus_tap_ratio: None,
+            })
+            .is_ok());
+    }
+}
+
+fn find_port<'a>(
+    cfg: &'a CustomModuleConfig,
+    handle: Option<&str>,
+    want_can: bool,
+) -> Option<&'a ModulePort> {
+    if let Some(h) = handle {
+        if !h.is_empty() && !h.starts_with("bus-snap-") {
+            if let Some(p) = cfg.ports.iter().find(|p| p.id == h || p.name == h) {
+                if want_can == (p.kind == PortKind::CanBus) {
+                    return Some(p);
+                }
+                return None;
+            }
+        }
+    }
+    cfg.ports
+        .iter()
+        .find(|p| want_can == (p.kind == PortKind::CanBus))
+}

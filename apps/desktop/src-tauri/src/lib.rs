@@ -1,0 +1,583 @@
+mod engine;
+mod ide;
+mod pty;
+
+use canx_core::{
+    CanFrame, CanxProject, MeasurementState, NodeLogEvent, ReplayStatusEvent, SysVarDef,
+    SysVarValue, TopologyEdge, TopologyNode,
+};
+use canx_hal::{ChannelRuntimeStats, DetectedDevice};
+use canx_mcp::start_mcp_server;
+use canx_storage::{FixedTraceRow, ScopeSeriesWindow, TracePage, TraceQuery};
+use engine::{AutomationResult, CanxEngine, EngineMcpAdapter};
+use pty::{PtyManager, PtySessionInfo, SharedPtyManager};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+
+struct AppState {
+    engine: Arc<CanxEngine>,
+    pty: SharedPtyManager,
+}
+
+fn sanitize_window_label(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        s = "module_win".to_string();
+    }
+    s
+}
+
+#[tauri::command]
+async fn open_module_window(
+    app: AppHandle,
+    label: String,
+    title: String,
+    query: String,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<(), String> {
+    let safe_label = sanitize_window_label(&label);
+    if let Some(existing) = app.get_webview_window(&safe_label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let url_str = if query.is_empty() {
+        "index.html".to_string()
+    } else {
+        format!("index.html?{}", query.trim_start_matches('?'))
+    };
+
+    WebviewWindowBuilder::new(&app, &safe_label, WebviewUrl::App(PathBuf::from(url_str)))
+        .title(&title)
+        .inner_size(width.unwrap_or(920.0), height.unwrap_or(620.0))
+        .min_inner_size(520.0, 360.0)
+        .resizable(true)
+        .build()
+        .map_err(|e| format!("Failed to open window '{}': {}", title, e))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn get_workspace_info(state: State<AppState>) -> Value {
+    json!({
+        "project_root": state.engine.project_root.read().to_string_lossy(),
+        "project": state.engine.project.read().clone(),
+        "state": *state.engine.state.read(),
+        "mcp_url": state.engine.mcp_url.read().clone(),
+        "safe_mode_unlocked": state.engine.safe_mode_unlocked.load(Ordering::Relaxed),
+    })
+}
+
+#[tauri::command]
+fn load_project_dir(app: AppHandle, state: State<AppState>, dir: String) -> Result<CanxProject, String> {
+    let proj = state.engine.load_project(PathBuf::from(dir))?;
+    let _ = app.emit("project-updated", &proj);
+    Ok(proj)
+}
+
+#[tauri::command]
+fn save_project(app: AppHandle, state: State<AppState>, project: CanxProject) -> Result<(), String> {
+    state.engine.update_project(project.clone())?;
+    let _ = app.emit("project-updated", &project);
+    Ok(())
+}
+
+#[tauri::command]
+fn upsert_node(app: AppHandle, state: State<AppState>, node: TopologyNode) -> Result<CanxProject, String> {
+    let proj = state.engine.update_node(node)?;
+    let _ = app.emit("project-updated", &proj);
+    Ok(proj)
+}
+
+#[tauri::command]
+fn delete_node(app: AppHandle, state: State<AppState>, node_id: String) -> Result<CanxProject, String> {
+    let proj = state.engine.remove_node(&node_id)?;
+    let _ = app.emit("project-updated", &proj);
+    Ok(proj)
+}
+
+#[tauri::command]
+fn connect_nodes(app: AppHandle, state: State<AppState>, edge: TopologyEdge) -> Result<CanxProject, String> {
+    let proj = state.engine.add_edge(edge)?;
+    let _ = app.emit("project-updated", &proj);
+    Ok(proj)
+}
+
+#[tauri::command]
+fn disconnect_edge(app: AppHandle, state: State<AppState>, edge_id: String) -> Result<CanxProject, String> {
+    let proj = state.engine.remove_edge(&edge_id)?;
+    let _ = app.emit("project-updated", &proj);
+    Ok(proj)
+}
+
+#[tauri::command]
+fn move_node(
+    app: AppHandle,
+    state: State<AppState>,
+    node_id: String,
+    x: f64,
+    y: f64,
+) -> Result<CanxProject, String> {
+    let proj = state.engine.move_node(&node_id, x, y)?;
+    let _ = app.emit("project-updated", &proj);
+    Ok(proj)
+}
+
+#[tauri::command]
+fn resize_bus(
+    app: AppHandle,
+    state: State<AppState>,
+    node_id: String,
+    x: f64,
+    length: f64,
+) -> Result<CanxProject, String> {
+    let proj = state.engine.resize_bus(&node_id, x, length)?;
+    let _ = app.emit("project-updated", &proj);
+    Ok(proj)
+}
+
+#[tauri::command]
+fn update_edge_tap(
+    app: AppHandle,
+    state: State<AppState>,
+    edge_id: String,
+    bus_tap_ratio: Option<f64>,
+) -> Result<CanxProject, String> {
+    let proj = state.engine.update_edge_tap(&edge_id, bus_tap_ratio)?;
+    let _ = app.emit("project-updated", &proj);
+    Ok(proj)
+}
+
+#[tauri::command]
+async fn start_measurement(app: AppHandle, state: State<'_, AppState>) -> Result<MeasurementState, String> {
+    state.engine.start_measurement().await?;
+    let st = *state.engine.state.read();
+    let _ = app.emit("measurement-state", st);
+    Ok(st)
+}
+
+#[tauri::command]
+async fn stop_measurement(app: AppHandle, state: State<'_, AppState>) -> Result<MeasurementState, String> {
+    state.engine.stop_measurement().await?;
+    let st = *state.engine.state.read();
+    let _ = app.emit("measurement-state", st);
+    Ok(st)
+}
+
+#[tauri::command]
+fn list_hardware_devices(state: State<AppState>) -> Vec<DetectedDevice> {
+    state.engine.list_hardware_devices()
+}
+
+#[tauri::command]
+fn get_virtual_channel_stats(state: State<AppState>) -> Vec<ChannelRuntimeStats> {
+    state.engine.virtual_channel_stats()
+}
+
+#[tauri::command]
+fn inject_virtual_error(state: State<AppState>, hw_channel: u8, bus_id: String) -> Result<(), String> {
+    state.engine.inject_virtual_error(hw_channel, &bus_id)
+}
+
+#[tauri::command]
+async fn send_manual_frame(
+    state: State<'_, AppState>,
+    bus_id: String,
+    id: u32,
+    data: Vec<u8>,
+    is_extended: bool,
+    is_fd: bool,
+) -> Result<(), String> {
+    let mut f = CanFrame::new_data(&bus_id, id, data, is_extended, is_fd, "manual_tx");
+    f.timestamp_us = state.engine.now_us();
+    state.engine.route_live_frame(f, None).await
+}
+
+#[tauri::command]
+async fn send_manual_signal(
+    state: State<'_, AppState>,
+    bus_id: String,
+    message: String,
+    signals: HashMap<String, f64>,
+) -> Result<(), String> {
+    let (id, is_ext, is_fd, data) = {
+        let dbcs = state.engine.bus_dbcs.read();
+        let db = dbcs
+            .get(&bus_id)
+            .ok_or_else(|| format!("No DBC loaded on bus '{}'", bus_id))?;
+        db.encode_frame(&message, &signals).map_err(|e| e.to_string())?
+    };
+    let mut f = CanFrame::new_data(&bus_id, id, data, is_ext, is_fd, "manual_tx");
+    f.timestamp_us = state.engine.now_us();
+    state.engine.route_live_frame(f, None).await
+}
+
+#[tauri::command]
+fn query_trace(state: State<AppState>, query: TraceQuery) -> TracePage {
+    state.engine.query_trace(&query)
+}
+
+#[tauri::command]
+fn query_trace_fixed(state: State<AppState>, bus_ids: Vec<String>) -> Vec<FixedTraceRow> {
+    state.engine.query_trace_fixed(&bus_ids)
+}
+
+#[tauri::command]
+fn clear_trace(state: State<AppState>, bus_id: Option<String>) {
+    if let Some(b) = bus_id {
+        state.engine.trace.clear_bus(&b);
+    } else {
+        state.engine.trace.clear();
+    }
+}
+
+#[tauri::command]
+fn export_trace_asc(state: State<AppState>, path: String, bus_id: Option<String>) -> Result<usize, String> {
+    state.engine.export_trace_asc(&path, bus_id.as_deref())
+}
+
+#[tauri::command]
+fn query_scope(
+    state: State<AppState>,
+    keys: Vec<String>,
+    t_start: Option<f64>,
+    t_end: Option<f64>,
+    max_points: Option<usize>,
+) -> Vec<ScopeSeriesWindow> {
+    state
+        .engine
+        .query_scope(&keys, t_start, t_end, max_points.unwrap_or(800))
+}
+
+#[tauri::command]
+fn list_available_signals(state: State<AppState>) -> Vec<String> {
+    state.engine.list_all_signal_keys()
+}
+
+#[tauri::command]
+fn get_dbc_summary(state: State<AppState>, bus_id: Option<String>) -> Value {
+    use canx_mcp::McpBackend;
+    state.engine.get_dbc_summary(bus_id.as_deref())
+}
+
+#[tauri::command]
+fn list_sysvars(state: State<AppState>) -> Vec<SysVarDef> {
+    state.engine.sysvars.list()
+}
+
+#[tauri::command]
+fn define_sysvar(app: AppHandle, state: State<AppState>, def: SysVarDef) -> Result<(), String> {
+    state.engine.sysvars.define(def);
+    state.engine.sync_stubs();
+    state.engine.save_project()?;
+    let _ = app.emit("sysvars-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn update_sysvar_def(
+    app: AppHandle,
+    state: State<AppState>,
+    old_name: String,
+    def: SysVarDef,
+) -> Result<(), String> {
+    state
+        .engine
+        .sysvars
+        .update_def(&old_name, def, state.engine.now_us());
+    state.engine.sync_stubs();
+    state.engine.save_project()?;
+    let _ = app.emit("sysvars-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_sysvars(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    state.engine.sysvars.reset_all();
+    let _ = app.emit("sysvars-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn set_sysvar(app: AppHandle, state: State<AppState>, name: String, value: SysVarValue) -> Result<(), String> {
+    state
+        .engine
+        .sysvars
+        .set(&name, value, state.engine.now_us(), "ui");
+    let _ = app.emit("sysvars-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_sysvar(app: AppHandle, state: State<AppState>, name: String) -> Result<(), String> {
+    state.engine.sysvars.remove(&name);
+    state.engine.sync_stubs();
+    state.engine.save_project()?;
+    let _ = app.emit("sysvars-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn control_replay(
+    state: State<AppState>,
+    node_id: String,
+    action: String,
+    value: Option<f64>,
+) -> Result<ReplayStatusEvent, String> {
+    state.engine.control_replay(&node_id, &action, value)
+}
+
+#[tauri::command]
+fn list_replay_statuses(state: State<AppState>) -> Vec<ReplayStatusEvent> {
+    state.engine.list_replay_statuses()
+}
+
+#[tauri::command]
+async fn run_automation(state: State<'_, AppState>, node_id: String) -> Result<AutomationResult, String> {
+    state.engine.run_automation_script(&node_id).await
+}
+
+#[tauri::command]
+fn get_node_logs(state: State<AppState>, limit: Option<usize>) -> Vec<NodeLogEvent> {
+    state.engine.recent_logs(limit.unwrap_or(200))
+}
+
+#[tauri::command]
+async fn open_in_ide(state: State<'_, AppState>, script_path: String) -> Result<String, String> {
+    let root = state.engine.project_root.read().clone();
+    let ide_cfg = state.engine.project.read().ide.clone();
+    tokio::task::spawn_blocking(move || ide::open_script_in_ide(&root, &script_path, &ide_cfg))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn set_safe_mode_unlocked(state: State<AppState>, unlocked: bool) {
+    state.engine.safe_mode_unlocked.store(unlocked, Ordering::Relaxed);
+}
+
+#[tauri::command]
+async fn emit_custom_port(
+    state: State<'_, AppState>,
+    node_id: String,
+    port: String,
+    value: Value,
+) -> Result<(), String> {
+    state.engine.emit_port_value(&node_id, &port, value).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_custom_ui_action(
+    state: State<'_, AppState>,
+    node_id: String,
+    action: String,
+    payload: Value,
+) -> Result<(), String> {
+    state
+        .engine
+        .dispatch_custom_ui_action(&node_id, &action, payload)
+        .await;
+    Ok(())
+}
+
+#[tauri::command]
+fn read_custom_html(state: State<AppState>, node_id: String) -> Result<String, String> {
+    state.engine.read_custom_html(&node_id)
+}
+
+#[tauri::command]
+fn write_custom_html(
+    state: State<AppState>,
+    node_id: String,
+    content: String,
+) -> Result<(), String> {
+    state.engine.write_custom_html(&node_id, &content)
+}
+
+#[tauri::command]
+fn get_custom_runtime(state: State<AppState>, node_id: String) -> Value {
+    state.engine.get_custom_runtime_snapshot(&node_id)
+}
+
+#[tauri::command]
+async fn pty_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<PtySessionInfo, String> {
+    let cwd = state.engine.project_root.read().clone();
+    let mcp_url = state.engine.mcp_url.read().clone();
+    let pty = state.pty.clone();
+    tokio::task::spawn_blocking(move || pty.create(app, &cwd, &mcp_url, title, cols, rows))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pty_list(state: State<AppState>) -> Vec<PtySessionInfo> {
+    state.pty.list()
+}
+
+#[tauri::command]
+fn pty_history(state: State<AppState>, session_id: String) -> String {
+    state.pty.history(&session_id)
+}
+
+#[tauri::command]
+async fn pty_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    let pty = state.pty.clone();
+    tokio::task::spawn_blocking(move || pty.write(&session_id, &data))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pty_resize(
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let pty = state.pty.clone();
+    tokio::task::spawn_blocking(move || pty.resize(&session_id, cols, rows))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pty_close(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    let pty = state.pty.clone();
+    tokio::task::spawn_blocking(move || pty.close(&session_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+fn locate_repo_paths() -> (PathBuf, PathBuf) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut cur = Some(cwd.as_path());
+    while let Some(dir) = cur {
+        let sdk = dir.join("python");
+        let demo = dir.join("examples").join("demo_vehicle");
+        if sdk.join("canx_sdk").exists() && demo.exists() {
+            return (demo, sdk);
+        }
+        cur = dir.parent();
+    }
+    (cwd.clone(), cwd.join("python"))
+}
+
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let (demo_dir, sdk_dir) = locate_repo_paths();
+            let engine = tauri::async_runtime::block_on(async {
+                let eng = CanxEngine::new(demo_dir, sdk_dir);
+                let adapter = Arc::new(EngineMcpAdapter(eng.clone()));
+                if let Ok(url) = start_mcp_server(adapter, 18765).await {
+                    eng.write_mcp_config(&url);
+                }
+                eng
+            });
+
+            let state = AppState {
+                engine: engine.clone(),
+                pty: Arc::new(PtyManager::new()),
+            };
+            app.manage(state);
+
+            // Forward CustomModule port/UI events to all native windows
+            let app_handle = app.handle().clone();
+            let mut rx = engine.custom_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    let _ = app_handle.emit("custom-module-event", &ev);
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            open_module_window,
+            get_workspace_info,
+            load_project_dir,
+            save_project,
+            upsert_node,
+            delete_node,
+            connect_nodes,
+            disconnect_edge,
+            move_node,
+            resize_bus,
+            update_edge_tap,
+            start_measurement,
+            stop_measurement,
+            list_hardware_devices,
+            get_virtual_channel_stats,
+            inject_virtual_error,
+            send_manual_frame,
+            send_manual_signal,
+            query_trace,
+            query_trace_fixed,
+            clear_trace,
+            export_trace_asc,
+            query_scope,
+            list_available_signals,
+            get_dbc_summary,
+            list_sysvars,
+            define_sysvar,
+            update_sysvar_def,
+            reset_sysvars,
+            set_sysvar,
+            remove_sysvar,
+            control_replay,
+            list_replay_statuses,
+            run_automation,
+            get_node_logs,
+            open_in_ide,
+            set_safe_mode_unlocked,
+            emit_custom_port,
+            send_custom_ui_action,
+            read_custom_html,
+            write_custom_html,
+            get_custom_runtime,
+            pty_create,
+            pty_list,
+            pty_history,
+            pty_write,
+            pty_resize,
+            pty_close,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running CanX application");
+}
