@@ -140,10 +140,29 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
             </select>
           </div>
         </div>
-        <div style={{ marginTop: 10, fontSize: 12, color: "var(--text-secondary)" }}>
-          说明：切换虚拟 VN1630 与真实 VN1630（或未来 PCAN / ZLG 硬件）只需修改此处映射，画布连线与脚本无需改动。
+        <div style={{ marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={cfg.silent}
+              onChange={(e) => updateCfg({ silent: e.target.checked })}
+            />
+            <span><b>只听模式 (Silent Mode)</b> — 仅监听总线报文，禁止向物理总线发包（实车联调推荐先开启）</span>
+          </label>
+          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            切换虚拟/真实硬件仅改此处映射，画布连线与脚本无需改动
+          </span>
         </div>
       </div>
+
+      {!cfg.mapping.is_virtual && (
+        <div className="card" style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+          <b style={{ color: "#167936" }}>真实 Vector XL 硬件通道（{cfg.mapping.device_serial} · CH{cfg.mapping.hardware_channel}）</b>
+          <div style={{ marginTop: 4 }}>
+            点击顶栏 <b>「开始测量」</b> 后将通过 <code>vxlapi64.dll</code> 按所连 CAN 总线的波特率/采样点（支持 Classic CAN 与 CAN-FD）打开通道并实时收发；停止测量时自动释放硬件端口。
+          </div>
+        </div>
+      )}
 
       {cfg.mapping.is_virtual && (
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

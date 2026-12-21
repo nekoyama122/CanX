@@ -6,7 +6,7 @@ use canx_core::{
 };
 use canx_hal::{
     enumerate_all_devices, CanDriver, ChannelBitTiming, ChannelRuntimeStats, DetectedDevice,
-    VirtualVn1630Driver,
+    VectorXlChannelSession, VirtualVn1630Driver,
 };
 use canx_mcp::{BoxFuture, McpBackend};
 use canx_pybridge::{
@@ -71,6 +71,8 @@ pub struct CanxEngine {
     pub port_values: RwLock<HashMap<(String, String), Value>>,
     pub module_ui_states: RwLock<HashMap<String, Value>>,
     pub latest_signals: RwLock<HashMap<String, f64>>,
+    real_xl_sessions: RwLock<HashMap<String, Vec<Arc<VectorXlChannelSession>>>>,
+    real_rx_stop: Arc<AtomicBool>,
     replays: RwLock<HashMap<String, ReplaySession>>,
     py_bridge: AsyncMutex<Option<PythonBridge>>,
     auto_waiters: RwLock<HashMap<String, oneshot::Sender<AutomationResult>>>,
@@ -101,6 +103,8 @@ impl CanxEngine {
             port_values: RwLock::new(HashMap::new()),
             module_ui_states: RwLock::new(HashMap::new()),
             latest_signals: RwLock::new(HashMap::new()),
+            real_xl_sessions: RwLock::new(HashMap::new()),
+            real_rx_stop: Arc::new(AtomicBool::new(true)),
             replays: RwLock::new(HashMap::new()),
             py_bridge: AsyncMutex::new(None),
             auto_waiters: RwLock::new(HashMap::new()),
@@ -555,8 +559,13 @@ impl CanxEngine {
         *self.state.write() = MeasurementState::Running;
         self.apply_virtual_channel_settings();
 
-        // Configure & start all mapped CAN channels
+        // Configure & start all mapped CAN channels (both Virtual VN1630 and Real Vector XL hardware)
+        self.close_all_real_xl_sessions();
+        self.real_rx_stop.store(false, Ordering::SeqCst);
+
         let proj = self.project.read().clone();
+        let mut opened_real_count: usize = 0;
+
         for node in &proj.nodes {
             if let NodeKind::CanChannel(ch_cfg) = &node.kind {
                 if !ch_cfg.enabled {
@@ -593,8 +602,100 @@ impl CanxEngine {
                     let _ = self
                         .virtual_vn1630
                         .start_channel(ch_cfg.mapping.hardware_channel);
+                } else {
+                    let Some(bus_id) = buses.first().cloned() else {
+                        self.push_log(
+                            &node.id,
+                            "warn",
+                            format!(
+                                "真实硬件通道 '{}' 未连接到任何 Live CAN 总线，已跳过打开",
+                                node.name
+                            ),
+                        );
+                        continue;
+                    };
+
+                    match VectorXlChannelSession::open_and_start(
+                        bus_id.clone(),
+                        ch_cfg.logical_channel,
+                        &ch_cfg.mapping.device_serial,
+                        ch_cfg.mapping.hardware_channel,
+                        timing.clone(),
+                        ch_cfg.silent,
+                    ) {
+                        Ok(sess) => {
+                            self.push_log(
+                                &node.id,
+                                "info",
+                                format!(
+                                    "已激活真实 Vector 硬件: {} CH{} -> {} ({} {}/{} bps{})",
+                                    sess.device_serial,
+                                    sess.hw_channel,
+                                    bus_id,
+                                    if sess.is_fd_mode { "CAN-FD" } else { "CAN 2.0" },
+                                    timing.bitrate,
+                                    timing.data_bitrate,
+                                    if sess.silent { ", 只听模式" } else { "" }
+                                ),
+                            );
+                            self.real_xl_sessions
+                                .write()
+                                .entry(bus_id)
+                                .or_default()
+                                .push(sess);
+                            opened_real_count += 1;
+                        }
+                        Err(e) => {
+                            // Clean rollback so no partial hardware handles leak
+                            self.close_all_real_xl_sessions();
+                            *self.state.write() = MeasurementState::Idle;
+                            *self.start_instant.write() = None;
+                            let err_msg = format!(
+                                "打开真实硬件通道 '{}' ({} CH{}) 失败: {}",
+                                node.name,
+                                ch_cfg.mapping.device_serial,
+                                ch_cfg.mapping.hardware_channel,
+                                e
+                            );
+                            self.push_log(&node.id, "error", &err_msg);
+                            return Err(err_msg);
+                        }
+                    }
                 }
             }
+        }
+
+        // Spawn dedicated high-frequency RX polling loop for all active real Vector XL channels
+        if opened_real_count > 0 {
+            let eng_rx = self.clone();
+            let stop_flag = self.real_rx_stop.clone();
+            tokio::spawn(async move {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let sessions: Vec<Arc<VectorXlChannelSession>> = eng_rx
+                        .real_xl_sessions
+                        .read()
+                        .values()
+                        .flat_map(|v| v.iter().cloned())
+                        .collect();
+                    if sessions.is_empty() {
+                        break;
+                    }
+                    let mut received_any = false;
+                    let fallback_ts = eng_rx.now_us();
+                    for sess in sessions {
+                        let frames = sess.poll_rx(fallback_ts);
+                        if !frames.is_empty() {
+                            received_any = true;
+                            for f in frames {
+                                eng_rx.ingest_hardware_rx_frame(f).await;
+                            }
+                        }
+                    }
+                    if !received_any {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+            });
         }
 
         // Launch Python Worker for ECU nodes and Automation Scripts
@@ -657,6 +758,7 @@ impl CanxEngine {
     pub async fn stop_measurement(&self) -> Result<(), String> {
         *self.state.write() = MeasurementState::Idle;
         *self.start_instant.write() = None;
+        self.close_all_real_xl_sessions();
         if let Some(mut bridge) = self.py_bridge.lock().await.take() {
             bridge.shutdown().await;
         }
@@ -665,6 +767,28 @@ impl CanxEngine {
         }
         self.push_log("system", "info", "Measurement stopped");
         Ok(())
+    }
+
+    fn close_all_real_xl_sessions(&self) {
+        self.real_rx_stop.store(true, Ordering::SeqCst);
+        let mut map = self.real_xl_sessions.write();
+        for sessions in map.values() {
+            for s in sessions {
+                s.close();
+            }
+        }
+        map.clear();
+    }
+
+    async fn ingest_hardware_rx_frame(&self, frame: CanFrame) {
+        let (msg_name, sig_map) = self.record_decoded_frame(frame.clone());
+        if let Some(ref bridge) = *self.py_bridge.lock().await {
+            bridge.send(CoreToPyMessage::FrameRx {
+                frame,
+                message_name: msg_name,
+                signals: sig_map,
+            });
+        }
     }
 
     async fn handle_py_message(&self, msg: PyToCoreMessage) {
@@ -979,6 +1103,28 @@ impl CanxEngine {
                     self.push_log(&frame.bus_id, "error", format!("Virtual VN1630 TX error: {}", e));
                     return Err(e.to_string());
                 }
+            }
+        }
+
+        // Transmit onto any active real Vector XL hardware channels bound to this bus
+        let real_sessions: Vec<Arc<VectorXlChannelSession>> = self
+            .real_xl_sessions
+            .read()
+            .get(&frame.bus_id)
+            .cloned()
+            .unwrap_or_default();
+        for sess in real_sessions {
+            frame.channel = sess.logical_channel;
+            if sess.silent {
+                continue;
+            }
+            if let Err(e) = sess.transmit(&frame) {
+                self.push_log(
+                    &frame.bus_id,
+                    "error",
+                    format!("Vector XL TX error ({} CH{}): {}", sess.device_serial, sess.hw_channel, e),
+                );
+                return Err(e.to_string());
             }
         }
 
@@ -1304,6 +1450,14 @@ impl McpBackend for CanxEngine {
         }
         let mut frame = CanFrame::new_data(bus_id, id, data, id > 0x7FF, is_fd, "mcp");
         frame.timestamp_us = self.now_us();
+        if let Some(sessions) = self.real_xl_sessions.read().get(bus_id) {
+            for sess in sessions {
+                frame.channel = sess.logical_channel;
+                if !sess.silent {
+                    sess.transmit(&frame).map_err(|e| e.to_string())?;
+                }
+            }
+        }
         self.record_decoded_frame(frame.clone());
         Ok(json!({ "sent": true, "bus_id": bus_id, "id_hex": format!("0x{:X}", id), "dlc": frame.dlc }))
     }
@@ -1333,6 +1487,14 @@ impl McpBackend for CanxEngine {
         };
         let mut frame = CanFrame::new_data(bus_id, id, data, is_ext, is_fd, "mcp");
         frame.timestamp_us = self.now_us();
+        if let Some(sessions) = self.real_xl_sessions.read().get(bus_id) {
+            for sess in sessions {
+                frame.channel = sess.logical_channel;
+                if !sess.silent {
+                    sess.transmit(&frame).map_err(|e| e.to_string())?;
+                }
+            }
+        }
         self.record_decoded_frame(frame);
         Ok(json!({ "sent": true, "bus_id": bus_id, "message": message, "id_hex": format!("0x{:X}", id) }))
     }
