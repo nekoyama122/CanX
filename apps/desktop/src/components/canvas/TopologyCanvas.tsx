@@ -960,7 +960,8 @@ interface ContextMenuState {
  * Automatic Schematic Topology Optimizer:
  * Arranges horizontal Live & Replay buses in clean swimlanes, sizes bus lengths to fit all attached
  * modules, aligns channels/replays on the left, ECUs/Tests neatly above, Trace/Scope cleanly below,
- * and clears manual tap offsets so every wire is 100% straight and perpendicular!
+ * places unconnected modules neatly in the upper-left area, and clears manual tap offsets so every
+ * wire is 100% straight and perpendicular!
  */
 function computeAutoLayout(project: CanxProject): CanxProject {
   const nodes = project.nodes.map((n) => ({
@@ -975,10 +976,6 @@ function computeAutoLayout(project: CanxProject): CanxProject {
   const replayBuses = buses.filter((b) => b.kind === "can_bus" && b.config.mode === "replay");
   const orderedBuses = [...liveBuses, ...replayBuses];
 
-  const placed = new Set<string>();
-  const BUS_START_X = 290;
-  let currentY = 175;
-
   const connectedPeers = (busId: string) => {
     const peerIds = new Set<string>();
     for (const e of edges) {
@@ -987,6 +984,46 @@ function computeAutoLayout(project: CanxProject): CanxProject {
     }
     return nodes.filter((n) => peerIds.has(n.id));
   };
+
+  // Pre-compute which nodes belong to connected bus swimlanes so unconnected modules can be
+  // positioned cleanly in the upper-left staging zone without overlapping any bus or left peer.
+  const busAssignedIds = new Set<string>();
+  let hasAnyLeftPeer = false;
+  for (const bus of orderedBuses) {
+    busAssignedIds.add(bus.id);
+    for (const p of connectedPeers(bus.id)) {
+      if (!busAssignedIds.has(p.id)) {
+        if (p.kind === "can_channel" || p.kind === "log_replay") {
+          hasAnyLeftPeer = true;
+        }
+        busAssignedIds.add(p.id);
+      }
+    }
+  }
+
+  const orphans = nodes.filter((n) => !busAssignedIds.has(n.id));
+  const placed = new Set<string>();
+
+  // Place unconnected modules neatly in the upper-left area (left side, top half)
+  const ORPHAN_START_X = 30;
+  const ORPHAN_START_Y = 30;
+  const ORPHAN_COL_GAP = 230;
+  const ORPHAN_ROW_GAP = 116;
+  const orphanCols = orphans.length === 0 ? 0 : orphans.length <= 2 ? 1 : 2;
+
+  orphans.forEach((n, idx) => {
+    const col = idx % orphanCols;
+    const row = Math.floor(idx / orphanCols);
+    n.position = {
+      x: ORPHAN_START_X + col * ORPHAN_COL_GAP,
+      y: ORPHAN_START_Y + row * ORPHAN_ROW_GAP,
+    };
+    placed.add(n.id);
+  });
+
+  const MAIN_LEFT_X = orphanCols > 0 ? ORPHAN_START_X + orphanCols * ORPHAN_COL_GAP + 50 : 40;
+  const BUS_START_X = MAIN_LEFT_X + (hasAnyLeftPeer ? 250 : 0);
+  let currentY = 175;
 
   for (let bi = 0; bi < orderedBuses.length; bi++) {
     const bus = orderedBuses[bi];
@@ -1012,7 +1049,7 @@ function computeAutoLayout(project: CanxProject): CanxProject {
 
     // Inline left (CAN Channel / Log Replay)
     leftPeers.forEach((p, idx) => {
-      p.position = { x: 40, y: currentY - 12 + idx * 96 };
+      p.position = { x: MAIN_LEFT_X, y: currentY - 12 + idx * 96 };
       placed.add(p.id);
     });
 
@@ -1031,15 +1068,6 @@ function computeAutoLayout(project: CanxProject): CanxProject {
     });
 
     currentY += 320;
-  }
-
-  // Place any unconnected floating modules neatly at the bottom
-  let orphanX = 40;
-  for (const n of nodes) {
-    if (!placed.has(n.id)) {
-      n.position = { x: orphanX, y: currentY };
-      orphanX += 220;
-    }
   }
 
   return { ...project, nodes, edges };
@@ -1062,6 +1090,8 @@ const TopologyCanvasInner: React.FC = () => {
 
   const { screenToFlowPosition, fitView } = useReactFlow();
   const [rfNodes, setRfNodes] = useState<Node[]>([]);
+  const rfNodesRef = useRef<Node[]>([]);
+  rfNodesRef.current = rfNodes;
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const draggingNodeIdsRef = useRef<Set<string>>(new Set());
@@ -1080,19 +1110,34 @@ const TopologyCanvasInner: React.FC = () => {
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
-          target.closest(".xterm"))
+          target.isContentEditable ||
+          target.closest(".xterm") ||
+          target.closest(".modal-backdrop"))
       ) {
         return;
       }
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedEdgeId) {
+      if (e.key !== "Delete" && e.key !== "Backspace") {
+        return;
+      }
+      if (selectedEdgeId) {
         e.preventDefault();
         disconnectEdge(selectedEdgeId);
         setSelectedEdgeId(null);
+        setCtxMenu(null);
+        return;
+      }
+      const selectedIds = rfNodesRef.current.filter((n) => n.selected).map((n) => n.id);
+      const toDelete = selectedIds.length > 0 ? selectedIds : selectedNodeId ? [selectedNodeId] : [];
+      if (toDelete.length > 0) {
+        e.preventDefault();
+        toDelete.forEach((id) => deleteNode(id));
+        selectNode(null);
+        setCtxMenu(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedEdgeId, disconnectEdge]);
+  }, [selectedEdgeId, selectedNodeId, disconnectEdge, deleteNode, selectNode]);
 
   const handleBusResizePreview = useCallback((busId: string, x: number, length: number) => {
     setRfNodes((prev) =>
@@ -1377,6 +1422,10 @@ const TopologyCanvasInner: React.FC = () => {
         onNodeDragStop={onNodeDragStop}
         onConnect={onConnect}
         onConnectEnd={onConnectEnd}
+        onNodeClick={(_, node) => {
+          selectNode(node.id);
+          setSelectedEdgeId(null);
+        }}
         onEdgeClick={(_, edge) => {
           setSelectedEdgeId(edge.id);
           selectNode(null);
@@ -1411,11 +1460,7 @@ const TopologyCanvasInner: React.FC = () => {
             node: topo,
           });
         }}
-        onEdgesDelete={(deleted) => {
-          deleted.forEach((e) => disconnectEdge(e.id));
-          setSelectedEdgeId(null);
-        }}
-        deleteKeyCode={["Delete", "Backspace"]}
+        deleteKeyCode={null}
         fitView
         fitViewOptions={{ padding: 0.14 }}
         proOptions={{ hideAttribution: true }}
@@ -1468,7 +1513,7 @@ const TopologyCanvasInner: React.FC = () => {
           pointerEvents: "none",
         }}
       >
-        拖线至总线任意位置自动吸附 · 拖动总线两端调整长度 · 双击打开独立窗口 · 选中连线按 <b>Del</b> 或右键删除
+        拖线至总线任意位置自动吸附 · 拖动总线两端调整长度 · 双击打开独立窗口 · 选中模块或连线按 <b>Del</b> 或右键删除
       </div>
 
       {/* Right-Click Context Menu */}
@@ -1518,7 +1563,7 @@ const TopologyCanvasInner: React.FC = () => {
                   setCtxMenu(null);
                 }}
               >
-                <Trash2 size={13} /> 删除模块
+                <Trash2 size={13} /> 删除模块 (Delete)
               </button>
             </>
           )}
