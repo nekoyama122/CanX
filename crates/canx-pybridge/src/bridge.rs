@@ -8,6 +8,134 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
+/// Verdict of an individual testcase inside an Automation Test Module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestCaseVerdict {
+    NotRun,
+    Running,
+    Passed,
+    Failed,
+    Skipped,
+    Aborted,
+}
+
+impl Default for TestCaseVerdict {
+    fn default() -> Self {
+        Self::NotRun
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestNodeKind {
+    Group,
+    Case,
+}
+
+/// Tree node returned by Python TestSuite discovery (groups and leaf testcases).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestTreeNode {
+    pub id: String,
+    pub name: String,
+    pub kind: TestNodeKind,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub timeout_sec: Option<f64>,
+    #[serde(default)]
+    pub children: Vec<TestTreeNode>,
+}
+
+/// Discovery result for an Automation Test Module's master Python file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestSuiteDiscovery {
+    pub node_id: String,
+    pub script_path: String,
+    pub suite_name: String,
+    #[serde(default)]
+    pub is_legacy_single: bool,
+    #[serde(default)]
+    pub tree: Vec<TestTreeNode>,
+    #[serde(default)]
+    pub total_cases: usize,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Structured step or log entry emitted by a running testcase for Test Observer & reports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestStepEvent {
+    pub timestamp_ms: u64,
+    pub elapsed_ms: u64,
+    pub case_id: String,
+    pub case_name: String,
+    /// "step" | "pass" | "fail" | "warn" | "info" | "error"
+    pub level: String,
+    pub message: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Live or final execution status of a single testcase.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestCaseRuntime {
+    pub case_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub group_path: Vec<String>,
+    pub verdict: TestCaseVerdict,
+    pub runtime_ms: u64,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestRunStatus {
+    Idle,
+    Running,
+    Paused,
+    Completed,
+    Stopped,
+    Error,
+}
+
+impl Default for TestRunStatus {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+/// Full live/latest execution snapshot of a Test Module for UI synchronization and reporting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestRunSnapshot {
+    pub node_id: String,
+    pub run_id: Option<String>,
+    pub suite_name: String,
+    pub script_path: String,
+    pub status: TestRunStatus,
+    pub stop_on_fail: bool,
+    pub total_selected: usize,
+    pub executed_count: usize,
+    pub passed_count: usize,
+    pub failed_count: usize,
+    pub aborted_count: usize,
+    pub skipped_count: usize,
+    pub current_case_id: Option<String>,
+    pub started_at_ms: Option<u64>,
+    pub elapsed_ms: u64,
+    pub summary: String,
+    pub cases: HashMap<String, TestCaseRuntime>,
+    pub steps: Vec<TestStepEvent>,
+}
+
 /// Messages sent from Rust Core -> Python Worker
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -32,6 +160,19 @@ pub enum CoreToPyMessage {
         node_id: String,
         script_path: String,
         buses: Vec<String>,
+        #[serde(default)]
+        case_ids: Option<Vec<String>>,
+        #[serde(default)]
+        stop_on_fail: bool,
+    },
+    PauseAutomation {
+        run_id: String,
+    },
+    ResumeAutomation {
+        run_id: String,
+    },
+    StopAutomation {
+        run_id: String,
     },
     PortRx {
         node_id: String,
@@ -83,11 +224,65 @@ pub enum PyToCoreMessage {
         level: String,
         message: String,
     },
+    TestSuiteStarted {
+        run_id: String,
+        node_id: String,
+        suite_name: String,
+        total_cases: usize,
+        #[serde(default)]
+        case_order: Vec<String>,
+    },
+    TestCaseStarted {
+        run_id: String,
+        node_id: String,
+        case_id: String,
+        name: String,
+        #[serde(default)]
+        group_path: Vec<String>,
+        timestamp_ms: u64,
+    },
+    TestStep {
+        run_id: String,
+        node_id: String,
+        step: TestStepEvent,
+    },
+    TestCaseFinished {
+        run_id: String,
+        node_id: String,
+        case_id: String,
+        name: String,
+        #[serde(default)]
+        group_path: Vec<String>,
+        verdict: TestCaseVerdict,
+        runtime_ms: u64,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        error: Option<String>,
+        timestamp_ms: u64,
+    },
+    TestRunPaused {
+        run_id: String,
+        node_id: String,
+        paused: bool,
+    },
     AutomationFinished {
         run_id: String,
         node_id: String,
         passed: bool,
         summary: String,
+        #[serde(default)]
+        stopped: bool,
+        #[serde(default)]
+        total_cases: usize,
+        #[serde(default)]
+        passed_count: usize,
+        #[serde(default)]
+        failed_count: usize,
+        #[serde(default)]
+        aborted_count: usize,
+        #[serde(default)]
+        runtime_ms: u64,
     },
     EmitPort {
         node_id: String,
@@ -201,6 +396,82 @@ impl PythonBridge {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill().await;
         }
+    }
+}
+
+/// Discover the TestSuite tree from a master Python test script in a short-lived isolated process.
+/// Works even when Measurement is Idle and always reflects latest edits on disk.
+pub async fn discover_test_suite(
+    python_exe: &str,
+    sdk_root: &Path,
+    project_root: &Path,
+    node_id: &str,
+    script_path: &str,
+) -> TestSuiteDiscovery {
+    let existing_pypath = std::env::var("PYTHONPATH").unwrap_or_default();
+    let new_pypath = if existing_pypath.is_empty() {
+        sdk_root.to_string_lossy().to_string()
+    } else {
+        format!("{};{}", sdk_root.to_string_lossy(), existing_pypath)
+    };
+
+    let mut cmd = Command::new(python_exe);
+    cmd.arg("-u")
+        .arg("-m")
+        .arg("canx_worker")
+        .arg("--discover")
+        .arg(script_path)
+        .arg("--project")
+        .arg(project_root)
+        .arg("--node-id")
+        .arg(node_id)
+        .env("PYTHONPATH", new_pypath)
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        // Hide transient console window on Windows GUI builds
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    match cmd.output().await {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // Parse the last non-empty JSON line (in case user script printed something at import time)
+            for line in stdout.lines().rev() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('{') {
+                    if let Ok(parsed) = serde_json::from_str::<TestSuiteDiscovery>(trimmed) {
+                        return parsed;
+                    }
+                }
+            }
+            TestSuiteDiscovery {
+                node_id: node_id.to_string(),
+                script_path: script_path.to_string(),
+                suite_name: node_id.to_string(),
+                is_legacy_single: false,
+                tree: vec![],
+                total_cases: 0,
+                error: Some(format!(
+                    "Failed to parse discovery output.\nstdout: {}\nstderr: {}",
+                    stdout.trim(),
+                    stderr.trim()
+                )),
+            }
+        }
+        Err(e) => TestSuiteDiscovery {
+            node_id: node_id.to_string(),
+            script_path: script_path.to_string(),
+            suite_name: node_id.to_string(),
+            is_legacy_single: false,
+            tree: vec![],
+            total_cases: 0,
+            error: Some(format!("Failed to launch Python ({}): {}", python_exe, e)),
+        },
     }
 }
 

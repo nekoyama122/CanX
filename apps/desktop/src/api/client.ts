@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AutomationResult,
+  BusDbcFileInfo,
   CanxProject,
   ChannelRuntimeStats,
   CustomRuntimeSnapshot,
+  DbcDetailResponse,
   DbcMessageSummary,
   DetectedDevice,
   FixedTraceRow,
@@ -15,9 +17,12 @@ import type {
   ScopeSeriesWindow,
   SysVarDef,
   SysVarValue,
+  TestRunSnapshot,
+  TestSuiteDiscovery,
   TopologyEdge,
   TopologyNode,
   TracePage,
+  TraceStatRow,
   WorkspaceInfo,
 } from "../types/canx";
 
@@ -91,6 +96,10 @@ export const api = {
     offset?: number;
   }) => invoke<TracePage>("query_trace", { query }),
   queryTraceFixed: (busIds: string[]) => invoke<FixedTraceRow[]>("query_trace_fixed", { busIds }),
+  queryTraceStatistics: (busIds: string[]) =>
+    invoke<TraceStatRow[]>("query_trace_statistics", { busIds }),
+  resetTraceStatistics: (busId?: string) =>
+    invoke<void>("reset_trace_statistics", { busId: busId ?? null }),
   clearTrace: (busId?: string) => invoke<void>("clear_trace", { busId: busId ?? null }),
   exportTraceAsc: (path: string, busId?: string) =>
     invoke<number>("export_trace_asc", { path, busId: busId ?? null }),
@@ -105,6 +114,13 @@ export const api = {
   listAvailableSignals: () => invoke<string[]>("list_available_signals"),
   getDbcSummary: (busId?: string) =>
     invoke<Record<string, DbcMessageSummary[]>>("get_dbc_summary", { busId: busId ?? null }),
+  listBusDbcFiles: (busId: string) =>
+    invoke<BusDbcFileInfo[]>("list_bus_dbc_files", { busId }),
+  inspectDbcDetail: (busId?: string, dbcPath?: string) =>
+    invoke<DbcDetailResponse>("inspect_dbc_detail", {
+      busId: busId ?? null,
+      dbcPath: dbcPath ?? null,
+    }),
 
   listSysvars: () => invoke<SysVarDef[]>("list_sysvars"),
   defineSysvar: (def: SysVarDef) => invoke<void>("define_sysvar", { def }),
@@ -118,7 +134,40 @@ export const api = {
     invoke<ReplayStatusEvent>("control_replay", { nodeId, action, value: value ?? null }),
   listReplayStatuses: () => invoke<ReplayStatusEvent[]>("list_replay_statuses"),
 
-  runAutomation: (nodeId: string) => invoke<AutomationResult>("run_automation", { nodeId }),
+  runAutomation: (
+    nodeId: string,
+    caseIds?: string[] | null,
+    stopOnFail?: boolean | null
+  ) =>
+    invoke<AutomationResult>("run_automation", {
+      nodeId,
+      caseIds: caseIds ?? null,
+      stopOnFail: stopOnFail ?? null,
+    }),
+  discoverTestSuite: (nodeId: string) =>
+    invoke<TestSuiteDiscovery>("discover_test_suite", { nodeId }),
+  getTestRunSnapshot: (nodeId: string) =>
+    invoke<TestRunSnapshot | null>("get_test_run_snapshot", { nodeId }),
+  resetTestRun: (nodeId: string) =>
+    invoke<TestRunSnapshot>("reset_test_run", { nodeId }),
+  startAutomationSuite: (
+    nodeId: string,
+    caseIds?: string[] | null,
+    stopOnFail?: boolean | null
+  ) =>
+    invoke<string>("start_automation_suite", {
+      nodeId,
+      caseIds: caseIds ?? null,
+      stopOnFail: stopOnFail ?? null,
+    }),
+  pauseAutomation: (nodeId: string) =>
+    invoke<void>("pause_automation", { nodeId }),
+  resumeAutomation: (nodeId: string) =>
+    invoke<void>("resume_automation", { nodeId }),
+  stopAutomation: (nodeId: string) =>
+    invoke<void>("stop_automation", { nodeId }),
+  exportTestReport: (nodeId: string, format: "html" | "json", outputPath: string) =>
+    invoke<string>("export_test_report", { nodeId, format, outputPath }),
   getNodeLogs: (limit = 200) => invoke<NodeLogEvent[]>("get_node_logs", { limit }),
   openInIde: (scriptPath: string) => invoke<string>("open_in_ide", { scriptPath }),
   setSafeModeUnlocked: (unlocked: boolean) =>

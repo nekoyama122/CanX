@@ -57,6 +57,7 @@ interface CanxStore {
   setTerminalDock: (pos: TerminalDockPosition) => void;
 
   openNodeWindow: (node: TopologyNode) => Promise<void>;
+  openDbcViewerWindow: (busId: string, busName: string, dbcPath?: string) => Promise<void>;
   openSysVarsWindow: () => Promise<void>;
   openLogsWindow: () => Promise<void>;
   openTerminalWindow: () => Promise<void>;
@@ -292,8 +293,8 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
             `win_trace_${node.id}`,
             `Trace — ${node.name}`,
             `window=trace&nodeId=${encodeURIComponent(node.id)}`,
-            1060,
-            660
+            1240,
+            680
           );
           break;
         case "oscilloscope":
@@ -314,10 +315,19 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
             460
           );
           break;
-        case "ecu_node":
-        case "automation_script": {
+        case "ecu_node": {
           const msg = await api.openInIde(node.config.script_path);
           get().pushToast("success", msg);
+          break;
+        }
+        case "automation_script": {
+          await api.openModuleWindow(
+            `win_test_${node.id}`,
+            `Test Module — ${node.name}`,
+            `window=test_module&nodeId=${encodeURIComponent(node.id)}`,
+            980,
+            680
+          );
           break;
         }
         case "custom_module":
@@ -330,6 +340,34 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
           );
           break;
       }
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  openDbcViewerWindow: async (busId, busName, dbcPath) => {
+    try {
+      const cleanPath = dbcPath?.trim() || "";
+      let suffix = "all";
+      if (cleanPath) {
+        let hash = 2166136261;
+        for (let i = 0; i < cleanPath.length; i++) {
+          hash ^= cleanPath.charCodeAt(i);
+          hash = Math.imul(hash, 16777619);
+        }
+        const baseName = cleanPath.split(/[\\/]/).pop()?.replace(/[^a-zA-Z0-9_-]/g, "_") ?? "file";
+        suffix = `${baseName.slice(0, 20)}_${(hash >>> 0).toString(16)}`;
+      }
+      const displayTarget = cleanPath || busName;
+      const params = new URLSearchParams({ window: "dbc", busId });
+      if (cleanPath) params.set("dbcPath", cleanPath);
+      await api.openModuleWindow(
+        `win_dbc_${busId}_${suffix}`,
+        `CanX DBC Viewer - ${displayTarget} - [Overall View]`,
+        params.toString(),
+        1200,
+        740
+      );
     } catch (e) {
       get().pushToast("error", String(e));
     }

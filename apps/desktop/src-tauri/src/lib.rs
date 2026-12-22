@@ -8,7 +8,7 @@ use canx_core::{
 };
 use canx_hal::{ChannelRuntimeStats, DetectedDevice, HardwareScanResult};
 use canx_mcp::start_mcp_server;
-use canx_storage::{FixedTraceRow, ScopeSeriesWindow, TracePage, TraceQuery};
+use canx_storage::{FixedTraceRow, ScopeSeriesWindow, TracePage, TraceQuery, TraceStatRow};
 use engine::{
     load_recent_projects_file, AutomationResult, CanxEngine, EngineMcpAdapter, RecentProjectEntry,
 };
@@ -317,6 +317,16 @@ fn query_trace_fixed(state: State<AppState>, bus_ids: Vec<String>) -> Vec<FixedT
 }
 
 #[tauri::command]
+fn query_trace_statistics(state: State<AppState>, bus_ids: Vec<String>) -> Vec<TraceStatRow> {
+    state.engine.query_trace_statistics(&bus_ids)
+}
+
+#[tauri::command]
+fn reset_trace_statistics(state: State<AppState>, bus_id: Option<String>) {
+    state.engine.reset_trace_statistics(bus_id.as_deref());
+}
+
+#[tauri::command]
 fn clear_trace(state: State<AppState>, bus_id: Option<String>) {
     if let Some(b) = bus_id {
         state.engine.trace.clear_bus(&b);
@@ -352,6 +362,22 @@ fn list_available_signals(state: State<AppState>) -> Vec<String> {
 fn get_dbc_summary(state: State<AppState>, bus_id: Option<String>) -> Value {
     use canx_mcp::McpBackend;
     state.engine.get_dbc_summary(bus_id.as_deref())
+}
+
+#[tauri::command]
+fn list_bus_dbc_files(state: State<AppState>, bus_id: String) -> Vec<Value> {
+    state.engine.list_bus_dbc_files(&bus_id)
+}
+
+#[tauri::command]
+fn inspect_dbc_detail(
+    state: State<AppState>,
+    bus_id: Option<String>,
+    dbc_path: Option<String>,
+) -> Result<Value, String> {
+    state
+        .engine
+        .inspect_dbc_detail(bus_id.as_deref(), dbc_path.as_deref())
 }
 
 #[tauri::command]
@@ -428,8 +454,80 @@ fn list_replay_statuses(state: State<AppState>) -> Vec<ReplayStatusEvent> {
 }
 
 #[tauri::command]
-async fn run_automation(state: State<'_, AppState>, node_id: String) -> Result<AutomationResult, String> {
-    state.engine.run_automation_script(&node_id).await
+async fn run_automation(
+    state: State<'_, AppState>,
+    node_id: String,
+    case_ids: Option<Vec<String>>,
+    stop_on_fail: Option<bool>,
+) -> Result<AutomationResult, String> {
+    state
+        .engine
+        .run_automation_script_with_options(&node_id, case_ids, stop_on_fail)
+        .await
+}
+
+#[tauri::command]
+async fn discover_test_suite(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<canx_pybridge::TestSuiteDiscovery, String> {
+    state.engine.discover_test_suite(&node_id).await
+}
+
+#[tauri::command]
+fn get_test_run_snapshot(
+    state: State<AppState>,
+    node_id: String,
+) -> Option<canx_pybridge::TestRunSnapshot> {
+    state.engine.get_test_run_snapshot(&node_id)
+}
+
+#[tauri::command]
+fn reset_test_run(
+    state: State<AppState>,
+    node_id: String,
+) -> Result<canx_pybridge::TestRunSnapshot, String> {
+    state.engine.reset_test_run(&node_id)
+}
+
+#[tauri::command]
+async fn start_automation_suite(
+    state: State<'_, AppState>,
+    node_id: String,
+    case_ids: Option<Vec<String>>,
+    stop_on_fail: Option<bool>,
+) -> Result<String, String> {
+    state
+        .engine
+        .start_automation_suite(&node_id, case_ids, stop_on_fail)
+        .await
+}
+
+#[tauri::command]
+async fn pause_automation(state: State<'_, AppState>, node_id: String) -> Result<(), String> {
+    state.engine.pause_automation(&node_id).await
+}
+
+#[tauri::command]
+async fn resume_automation(state: State<'_, AppState>, node_id: String) -> Result<(), String> {
+    state.engine.resume_automation(&node_id).await
+}
+
+#[tauri::command]
+async fn stop_automation(state: State<'_, AppState>, node_id: String) -> Result<(), String> {
+    state.engine.stop_automation(&node_id).await
+}
+
+#[tauri::command]
+fn export_test_report(
+    state: State<AppState>,
+    node_id: String,
+    format: String,
+    output_path: String,
+) -> Result<String, String> {
+    state
+        .engine
+        .export_test_report(&node_id, &format, &output_path)
 }
 
 #[tauri::command]
@@ -657,6 +755,14 @@ pub fn run() {
                     let _ = app_handle_ws.emit("workspace-changed", ());
                 }
             });
+
+            let app_handle_test = app.handle().clone();
+            let mut rx_test = engine.test_run_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(snap) = rx_test.recv().await {
+                    let _ = app_handle_test.emit("test-run-updated", &snap);
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -687,11 +793,15 @@ pub fn run() {
             send_manual_signal,
             query_trace,
             query_trace_fixed,
+            query_trace_statistics,
+            reset_trace_statistics,
             clear_trace,
             export_trace_asc,
             query_scope,
             list_available_signals,
             get_dbc_summary,
+            list_bus_dbc_files,
+            inspect_dbc_detail,
             list_sysvars,
             define_sysvar,
             update_sysvar_def,
@@ -701,6 +811,14 @@ pub fn run() {
             control_replay,
             list_replay_statuses,
             run_automation,
+            discover_test_suite,
+            get_test_run_snapshot,
+            reset_test_run,
+            start_automation_suite,
+            pause_automation,
+            resume_automation,
+            stop_automation,
+            export_test_report,
             get_node_logs,
             open_in_ide,
             set_safe_mode_unlocked,

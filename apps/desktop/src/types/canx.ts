@@ -45,6 +45,8 @@ export interface ScriptNodeConfig {
   enabled: boolean;
   auto_start: boolean;
   args?: Record<string, string>;
+  disabled_case_ids?: string[];
+  stop_on_fail?: boolean;
 }
 
 export interface TraceNodeConfig {
@@ -86,6 +88,75 @@ export interface DbcMessageSummary {
   is_fd: boolean;
   cycle_time_ms?: number | null;
   signals: DbcSignalSummary[];
+}
+
+export interface BusDbcFileInfo {
+  path: string;
+  file_name: string;
+  resolved_path: string;
+  loaded: boolean;
+  error?: string | null;
+  node_count: number;
+  message_count: number;
+  signal_count: number;
+  bus_type?: string | null;
+  version: string;
+}
+
+export type DbcByteOrder = "intel" | "motorola";
+export type DbcValueType = "unsigned" | "signed" | "ieee_float" | "ieee_double";
+
+export interface DbcDetailSignal {
+  name: string;
+  start_bit: number;
+  length: number;
+  byte_order: DbcByteOrder;
+  is_signed: boolean;
+  value_type: DbcValueType;
+  factor: number;
+  offset: number;
+  min: number;
+  max: number;
+  initial_raw_value?: number | null;
+  initial_value: number;
+  unit: string;
+  multiplexer: "plain" | "multiplexor" | { multiplexed: number };
+  multiplexer_label: string;
+  signal_group?: string | null;
+  receivers: string[];
+  value_table: Record<string, string>;
+  comment: string;
+}
+
+export interface DbcDetailMessage {
+  id: number;
+  id_hex: string;
+  is_extended: boolean;
+  name: string;
+  dlc: number;
+  transmitter: string;
+  transmitters: string[];
+  is_fd: boolean;
+  cycle_time_ms?: number | null;
+  send_type?: string | null;
+  comment: string;
+  signals: DbcDetailSignal[];
+}
+
+export interface DbcDetailResponse {
+  bus_id?: string | null;
+  bus_name: string;
+  dbc_path?: string | null;
+  resolved_path: string;
+  file_name: string;
+  mounted_files: string[];
+  version: string;
+  bus_type?: string | null;
+  baudrate?: number | null;
+  comment: string;
+  nodes: string[];
+  node_comments: Record<string, string>;
+  messages: DbcDetailMessage[];
 }
 
 export interface LogReplayConfig {
@@ -260,6 +331,34 @@ export interface FixedTraceRow {
   changed_byte_indices: number[];
 }
 
+export interface SignalStatRow {
+  name: string;
+  unit: string;
+  count: number;
+  min: number;
+  max: number;
+  avg: number;
+  last: number;
+}
+
+export interface TraceStatRow {
+  bus_id: string;
+  channel: number;
+  id: number;
+  is_extended: boolean;
+  is_fd: boolean;
+  message_name?: string | null;
+  count: number;
+  delta_count: number;
+  min_delta_us?: number | null;
+  max_delta_us?: number | null;
+  avg_delta_us?: number | null;
+  last_delta_us?: number | null;
+  first_timestamp_us: number;
+  last_timestamp_us: number;
+  signals: SignalStatRow[];
+}
+
 export interface TracePage {
   total: number;
   entries: TraceEntry[];
@@ -372,9 +471,96 @@ export interface NodeLogEvent {
   message: string;
 }
 
+export type TestCaseVerdict =
+  | "not_run"
+  | "running"
+  | "passed"
+  | "failed"
+  | "skipped"
+  | "aborted";
+
+export type TestNodeKind = "group" | "case";
+
+export interface TestTreeNode {
+  id: string;
+  name: string;
+  kind: TestNodeKind;
+  description?: string;
+  timeout_sec?: number | null;
+  children: TestTreeNode[];
+}
+
+export interface TestSuiteDiscovery {
+  node_id: string;
+  script_path: string;
+  suite_name: string;
+  is_legacy_single: boolean;
+  tree: TestTreeNode[];
+  total_cases: number;
+  error?: string | null;
+}
+
+export interface TestStepEvent {
+  timestamp_ms: number;
+  elapsed_ms: number;
+  case_id: string;
+  case_name: string;
+  level: string;
+  message: string;
+  detail?: string | null;
+}
+
+export interface TestCaseRuntime {
+  case_id: string;
+  name: string;
+  group_path: string[];
+  verdict: TestCaseVerdict;
+  runtime_ms: number;
+  summary: string;
+  error?: string | null;
+  started_at_ms?: number | null;
+  finished_at_ms?: number | null;
+}
+
+export type TestRunStatus =
+  | "idle"
+  | "running"
+  | "paused"
+  | "completed"
+  | "stopped"
+  | "error";
+
+export interface TestRunSnapshot {
+  node_id: string;
+  run_id?: string | null;
+  suite_name: string;
+  script_path: string;
+  status: TestRunStatus;
+  stop_on_fail: boolean;
+  total_selected: number;
+  executed_count: number;
+  passed_count: number;
+  failed_count: number;
+  aborted_count: number;
+  skipped_count: number;
+  current_case_id?: string | null;
+  started_at_ms?: number | null;
+  elapsed_ms: number;
+  summary: string;
+  cases: Record<string, TestCaseRuntime>;
+  steps: TestStepEvent[];
+}
+
 export interface AutomationResult {
   run_id: string;
   node_id: string;
   passed: boolean;
   summary: string;
+  stopped?: boolean;
+  total_cases?: number;
+  passed_count?: number;
+  failed_count?: number;
+  aborted_count?: number;
+  runtime_ms?: number;
+  cases?: TestCaseRuntime[];
 }

@@ -163,6 +163,12 @@ pub struct ScriptNodeConfig {
     pub auto_start: bool,
     #[serde(default)]
     pub args: HashMap<String, String>,
+    /// Unselected testcase IDs persisted per Test Module (new cases default to checked)
+    #[serde(default)]
+    pub disabled_case_ids: Vec<String>,
+    /// Stop executing remaining testcases on first failure
+    #[serde(default)]
+    pub stop_on_fail: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -804,6 +810,8 @@ mod tests {
                         enabled: true,
                         auto_start: true,
                         args: HashMap::new(),
+                        disabled_case_ids: vec![],
+                        stop_on_fail: false,
                     }),
                 },
                 TopologyNode {

@@ -29,12 +29,14 @@ import { TopologyCanvas } from "./components/canvas/TopologyCanvas";
 import { CanBusPanel } from "./components/panels/CanBusPanel";
 import { ChannelMappingPanel } from "./components/panels/ChannelMappingPanel";
 import { CustomModulePanel } from "./components/panels/CustomModulePanel";
+import { DbcViewerPanel } from "./components/panels/DbcViewerPanel";
 import { LogReplayPanel } from "./components/panels/LogReplayPanel";
 import { LogsPanel } from "./components/panels/LogsPanel";
 import { NewProjectDialog, SaveAsDialog } from "./components/panels/ProjectDialogs";
 import { ScopePanel } from "./components/panels/ScopePanel";
 import { SysVarPanel } from "./components/panels/SysVarPanel";
 import { TerminalPanel } from "./components/panels/TerminalPanel";
+import { TestModulePanel } from "./components/panels/TestModulePanel";
 import { TracePanel } from "./components/panels/TracePanel";
 import { useCanxStore } from "./store/useCanxStore";
 import type { TopologyNode } from "./types/canx";
@@ -43,6 +45,8 @@ export const App: React.FC = () => {
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
   const windowMode = params.get("window"); // null => main canvas workbench
   const windowNodeId = params.get("nodeId") ?? undefined;
+  const windowBusId = params.get("busId") ?? undefined;
+  const windowDbcPath = params.get("dbcPath") ?? undefined;
 
   const init = useCanxStore((s) => s.init);
   const refreshRuntime = useCanxStore((s) => s.refreshRuntime);
@@ -109,13 +113,15 @@ export const App: React.FC = () => {
   // --- Independent Module Window Mode ---
   if (windowMode) {
     return (
-      <div className="standalone-window">
+      <div className={`standalone-window${windowMode === "dbc" ? " standalone-window-flush" : ""}`}>
         {windowMode === "trace" && <TracePanel nodeId={windowNodeId} />}
         {windowMode === "scope" && <ScopePanel nodeId={windowNodeId} />}
         {windowMode === "channel" && <ChannelMappingPanel nodeId={windowNodeId} />}
         {windowMode === "bus" && <CanBusPanel nodeId={windowNodeId} />}
+        {windowMode === "dbc" && <DbcViewerPanel busId={windowBusId} dbcPath={windowDbcPath} />}
         {windowMode === "replay" && <LogReplayPanel nodeId={windowNodeId} />}
         {windowMode === "custom" && <CustomModulePanel nodeId={windowNodeId} />}
+        {windowMode === "test_module" && <TestModulePanel nodeId={windowNodeId} />}
         {windowMode === "sysvar" && <SysVarPanel />}
         {windowMode === "logs" && <LogsPanel />}
         {windowMode === "terminal" && <TerminalPanel standalone />}
@@ -194,10 +200,16 @@ export const App: React.FC = () => {
       case "automation_script":
         node = {
           id,
-          name: "New_Test",
+          name: "New_Test_Module",
           position: pos,
           kind: "automation_script",
-          config: { script_path: `tests/${id}.py`, enabled: true, auto_start: false },
+          config: {
+            script_path: `tests/${id}.py`,
+            enabled: true,
+            auto_start: false,
+            disabled_case_ids: [],
+            stop_on_fail: false,
+          },
         };
         break;
       case "trace":

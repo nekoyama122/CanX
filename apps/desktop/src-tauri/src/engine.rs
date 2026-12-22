@@ -11,10 +11,14 @@ use canx_hal::{
 };
 use canx_mcp::{BoxFuture, McpBackend};
 use canx_pybridge::{
-    generate_python_stubs, resolve_python_executable, CoreToPyMessage, PyNodeDescriptor,
-    PyToCoreMessage, PythonBridge,
+    discover_test_suite as py_discover_test_suite, generate_python_stubs,
+    resolve_python_executable, CoreToPyMessage, PyNodeDescriptor, PyToCoreMessage, PythonBridge,
+    TestCaseRuntime, TestCaseVerdict, TestRunSnapshot, TestRunStatus, TestStepEvent,
+    TestSuiteDiscovery, TestTreeNode,
 };
-use canx_storage::{FixedTraceRow, ScopeBuffer, ScopeSeriesWindow, TraceBuffer, TracePage, TraceQuery};
+use canx_storage::{
+    FixedTraceRow, ScopeBuffer, ScopeSeriesWindow, TraceBuffer, TracePage, TraceQuery, TraceStatRow,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,6 +63,20 @@ pub struct AutomationResult {
     pub node_id: String,
     pub passed: bool,
     pub summary: String,
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub total_cases: usize,
+    #[serde(default)]
+    pub passed_count: usize,
+    #[serde(default)]
+    pub failed_count: usize,
+    #[serde(default)]
+    pub aborted_count: usize,
+    #[serde(default)]
+    pub runtime_ms: u64,
+    #[serde(default)]
+    pub cases: Vec<TestCaseRuntime>,
 }
 
 pub struct CanxEngine {
@@ -81,6 +99,8 @@ pub struct CanxEngine {
     pub project_events: broadcast::Sender<CanxProject>,
     pub sysvar_events: broadcast::Sender<()>,
     pub workspace_events: broadcast::Sender<()>,
+    pub test_run_events: broadcast::Sender<TestRunSnapshot>,
+    pub test_runs: RwLock<HashMap<String, TestRunSnapshot>>,
     pub port_values: RwLock<HashMap<(String, String), Value>>,
     pub module_ui_states: RwLock<HashMap<String, Value>>,
     pub latest_signals: RwLock<HashMap<String, f64>>,
@@ -89,6 +109,8 @@ pub struct CanxEngine {
     replays: RwLock<HashMap<String, ReplaySession>>,
     py_bridge: AsyncMutex<Option<PythonBridge>>,
     auto_waiters: RwLock<HashMap<String, oneshot::Sender<AutomationResult>>>,
+    active_run_by_node: RwLock<HashMap<String, String>>,
+    run_case_orders: RwLock<HashMap<String, Vec<String>>>,
 }
 
 impl CanxEngine {
@@ -105,6 +127,7 @@ impl CanxEngine {
         let (project_events, _) = broadcast::channel(128);
         let (sysvar_events, _) = broadcast::channel(128);
         let (workspace_events, _) = broadcast::channel(128);
+        let (test_run_events, _) = broadcast::channel(512);
 
         let engine = Arc::new(Self {
             project_root: RwLock::new(project_root.clone()),
@@ -126,6 +149,8 @@ impl CanxEngine {
             project_events,
             sysvar_events,
             workspace_events,
+            test_run_events,
+            test_runs: RwLock::new(HashMap::new()),
             port_values: RwLock::new(HashMap::new()),
             module_ui_states: RwLock::new(HashMap::new()),
             latest_signals: RwLock::new(HashMap::new()),
@@ -134,6 +159,8 @@ impl CanxEngine {
             replays: RwLock::new(HashMap::new()),
             py_bridge: AsyncMutex::new(None),
             auto_waiters: RwLock::new(HashMap::new()),
+            active_run_by_node: RwLock::new(HashMap::new()),
+            run_case_orders: RwLock::new(HashMap::new()),
         });
 
         engine.reload_all_dbcs();
@@ -311,6 +338,9 @@ impl CanxEngine {
         self.module_ui_states.write().clear();
         self.latest_signals.write().clear();
         self.replays.write().clear();
+        self.test_runs.write().clear();
+        self.active_run_by_node.write().clear();
+        self.run_case_orders.write().clear();
 
         *self.project_root.write() = dir.clone();
         *self.project.write() = proj.clone();
@@ -740,6 +770,205 @@ impl CanxEngine {
         *self.bus_dbcs.write() = map;
     }
 
+    pub fn list_bus_dbc_files(&self, bus_id: &str) -> Vec<Value> {
+        let root = self.project_root.read().clone();
+        let proj = self.project.read().clone();
+        let Some(node) = proj.nodes.iter().find(|n| n.id == bus_id) else {
+            return Vec::new();
+        };
+        let NodeKind::CanBus(cfg) = &node.kind else {
+            return Vec::new();
+        };
+
+        cfg.dbc_files
+            .iter()
+            .map(|rel| {
+                let p = resolve_path(&root, rel);
+                let file_name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rel.clone());
+                match DbcDatabase::from_file(&p) {
+                    Ok(db) => {
+                        let msg_count = db.messages_by_id.len();
+                        let sig_count: usize =
+                            db.messages_by_id.values().map(|m| m.signals.len()).sum();
+                        let node_count = db.nodes.len();
+                        json!({
+                            "path": rel,
+                            "file_name": file_name,
+                            "resolved_path": p.to_string_lossy(),
+                            "loaded": true,
+                            "error": Value::Null,
+                            "node_count": node_count,
+                            "message_count": msg_count,
+                            "signal_count": sig_count,
+                            "bus_type": db.bus_type,
+                            "version": db.version,
+                        })
+                    }
+                    Err(e) => json!({
+                        "path": rel,
+                        "file_name": file_name,
+                        "resolved_path": p.to_string_lossy(),
+                        "loaded": false,
+                        "error": e.to_string(),
+                        "node_count": 0,
+                        "message_count": 0,
+                        "signal_count": 0,
+                        "bus_type": Value::Null,
+                        "version": "",
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    pub fn inspect_dbc_detail(
+        &self,
+        bus_id: Option<&str>,
+        dbc_path: Option<&str>,
+    ) -> Result<Value, String> {
+        let root = self.project_root.read().clone();
+        let proj = self.project.read().clone();
+
+        let (bus_name, mounted_files) = if let Some(bid) = bus_id {
+            if let Some(node) = proj.nodes.iter().find(|n| n.id == bid) {
+                if let NodeKind::CanBus(cfg) = &node.kind {
+                    (node.name.clone(), cfg.dbc_files.clone())
+                } else {
+                    (node.name.clone(), Vec::new())
+                }
+            } else {
+                (bid.to_string(), Vec::new())
+            }
+        } else {
+            (String::new(), Vec::new())
+        };
+
+        let (db, active_dbc_path, resolved_path, file_name) =
+            if let Some(rel) = dbc_path.filter(|s| !s.trim().is_empty()) {
+                let p = resolve_path(&root, rel);
+                let db = DbcDatabase::from_file(&p)
+                    .map_err(|e| format!("Failed to parse DBC '{}': {}", p.display(), e))?;
+                let fname = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rel.to_string());
+                (db, Some(rel.to_string()), p.to_string_lossy().to_string(), fname)
+            } else if let Some(bid) = bus_id {
+                let mut merged = DbcDatabase::default();
+                let mut first_resolved = String::new();
+                for rel in &mounted_files {
+                    let p = resolve_path(&root, rel);
+                    if first_resolved.is_empty() {
+                        first_resolved = p.to_string_lossy().to_string();
+                    }
+                    if let Ok(part) = DbcDatabase::from_file(&p) {
+                        merged.merge_from(part);
+                    }
+                }
+                if mounted_files.is_empty() {
+                    if let Some(cached) = self.bus_dbcs.read().get(bid).cloned() {
+                        merged = cached;
+                    }
+                }
+                let fname = if mounted_files.len() == 1 {
+                    std::path::Path::new(&mounted_files[0])
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| bus_name.clone())
+                } else {
+                    format!("{} (All {} DBCs)", bus_name, mounted_files.len())
+                };
+                let resolved = if mounted_files.len() == 1 {
+                    first_resolved
+                } else {
+                    mounted_files.join("; ")
+                };
+                (merged, None, resolved, fname)
+            } else {
+                return Err("Either bus_id or dbc_path must be specified".to_string());
+            };
+
+        let messages: Vec<Value> = db
+            .messages_sorted()
+            .into_iter()
+            .map(|m| {
+                let id_hex = if m.is_extended {
+                    format!("0x{:08X}", m.id)
+                } else {
+                    format!("0x{:X}", m.id)
+                };
+                let signals: Vec<Value> = m
+                    .signals
+                    .iter()
+                    .map(|s| {
+                        let mux_label = match &s.multiplexer {
+                            canx_codec::MultiplexerMode::Multiplexor => "M".to_string(),
+                            canx_codec::MultiplexerMode::Multiplexed(v) => format!("m{}", v),
+                            canx_codec::MultiplexerMode::Plain => {
+                                s.signal_group.clone().unwrap_or_else(|| "-".to_string())
+                            }
+                        };
+                        json!({
+                            "name": s.name,
+                            "start_bit": s.start_bit,
+                            "length": s.length,
+                            "byte_order": s.byte_order,
+                            "is_signed": s.is_signed,
+                            "value_type": s.value_type,
+                            "factor": s.factor,
+                            "offset": s.offset,
+                            "min": s.min,
+                            "max": s.max,
+                            "initial_raw_value": s.initial_raw_value,
+                            "initial_value": s.initial_value,
+                            "unit": s.unit,
+                            "multiplexer": s.multiplexer,
+                            "multiplexer_label": mux_label,
+                            "signal_group": s.signal_group,
+                            "receivers": s.receivers,
+                            "value_table": s.value_table,
+                            "comment": s.comment,
+                        })
+                    })
+                    .collect();
+
+                json!({
+                    "id": m.id,
+                    "id_hex": id_hex,
+                    "is_extended": m.is_extended,
+                    "name": m.name,
+                    "dlc": m.dlc,
+                    "transmitter": m.transmitter,
+                    "transmitters": m.transmitters,
+                    "is_fd": m.is_fd,
+                    "cycle_time_ms": m.cycle_time_ms,
+                    "send_type": m.send_type,
+                    "comment": m.comment,
+                    "signals": signals,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "bus_id": bus_id,
+            "bus_name": bus_name,
+            "dbc_path": active_dbc_path,
+            "resolved_path": resolved_path,
+            "file_name": file_name,
+            "mounted_files": mounted_files,
+            "version": db.version,
+            "bus_type": db.bus_type,
+            "baudrate": db.baudrate,
+            "comment": db.comment,
+            "nodes": db.nodes,
+            "node_comments": db.node_comments,
+            "messages": messages,
+        }))
+    }
+
     pub fn reload_all_replays(&self) {
         let root = self.project_root.read().clone();
         let proj = self.project.read().clone();
@@ -1071,6 +1300,50 @@ impl CanxEngine {
         if let Some(mut bridge) = self.py_bridge.lock().await.take() {
             bridge.shutdown().await;
         }
+        // Finalize any active automation runs interrupted by stopping measurement
+        let interrupted_runs: Vec<(String, String)> = self
+            .active_run_by_node
+            .write()
+            .drain()
+            .collect();
+        for (node_id, run_id) in interrupted_runs {
+            self.run_case_orders.write().remove(&run_id);
+            let mut snap_opt = None;
+            if let Some(snap) = self.test_runs.write().get_mut(&node_id) {
+                if matches!(snap.status, TestRunStatus::Running | TestRunStatus::Paused) {
+                    snap.status = TestRunStatus::Stopped;
+                    if let Some(cid) = snap.current_case_id.take() {
+                        if let Some(c) = snap.cases.get_mut(&cid) {
+                            if c.verdict == TestCaseVerdict::Running {
+                                c.verdict = TestCaseVerdict::Aborted;
+                                c.summary = "ABORTED: Measurement stopped".to_string();
+                                snap.aborted_count += 1;
+                            }
+                        }
+                    }
+                    snap.summary = "STOPPED: Measurement stopped".to_string();
+                    snap_opt = Some(snap.clone());
+                }
+            }
+            if let Some(snap) = snap_opt {
+                let _ = self.test_run_events.send(snap.clone());
+                if let Some(tx) = self.auto_waiters.write().remove(&run_id) {
+                    let _ = tx.send(AutomationResult {
+                        run_id,
+                        node_id,
+                        passed: false,
+                        summary: snap.summary,
+                        stopped: true,
+                        total_cases: snap.total_selected,
+                        passed_count: snap.passed_count,
+                        failed_count: snap.failed_count,
+                        aborted_count: snap.aborted_count,
+                        runtime_ms: snap.elapsed_ms,
+                        cases: snap.cases.into_values().collect(),
+                    });
+                }
+            }
+        }
         for ch in 1..=4 {
             let _ = self.virtual_vn1630.stop_channel(ch);
         }
@@ -1154,20 +1427,268 @@ impl CanxEngine {
             } => {
                 self.push_log(&node_id, &level, message);
             }
+            PyToCoreMessage::TestSuiteStarted {
+                run_id,
+                node_id,
+                suite_name,
+                total_cases,
+                case_order,
+            } => {
+                self.run_case_orders
+                    .write()
+                    .insert(run_id.clone(), case_order.clone());
+                let snap_opt = {
+                    let mut map = self.test_runs.write();
+                    if let Some(snap) = map.get_mut(&node_id) {
+                        snap.run_id = Some(run_id);
+                        snap.suite_name = suite_name;
+                        snap.status = TestRunStatus::Running;
+                        snap.total_selected = total_cases;
+                        snap.executed_count = 0;
+                        snap.passed_count = 0;
+                        snap.failed_count = 0;
+                        snap.aborted_count = 0;
+                        snap.skipped_count = 0;
+                        snap.current_case_id = None;
+                        snap.started_at_ms = Some(now_epoch_ms());
+                        snap.elapsed_ms = 0;
+                        snap.summary = format!("Running 0/{} test cases...", total_cases);
+                        // Reset only the selected cases while preserving verdicts of unselected cases
+                        for cid in &case_order {
+                            if let Some(entry) = snap.cases.get_mut(cid) {
+                                entry.verdict = TestCaseVerdict::NotRun;
+                                entry.runtime_ms = 0;
+                                entry.summary.clear();
+                                entry.error = None;
+                                entry.started_at_ms = None;
+                                entry.finished_at_ms = None;
+                            }
+                        }
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap_opt {
+                    let _ = self.test_run_events.send(snap);
+                }
+            }
+            PyToCoreMessage::TestCaseStarted {
+                run_id: _,
+                node_id,
+                case_id,
+                name,
+                group_path,
+                timestamp_ms,
+            } => {
+                let snap_opt = {
+                    let mut map = self.test_runs.write();
+                    if let Some(snap) = map.get_mut(&node_id) {
+                        snap.status = TestRunStatus::Running;
+                        snap.current_case_id = Some(case_id.clone());
+                        if let Some(st) = snap.started_at_ms {
+                            snap.elapsed_ms = timestamp_ms.saturating_sub(st);
+                        }
+                        snap.cases.insert(
+                            case_id.clone(),
+                            TestCaseRuntime {
+                                case_id,
+                                name: name.clone(),
+                                group_path,
+                                verdict: TestCaseVerdict::Running,
+                                runtime_ms: 0,
+                                summary: "Running...".to_string(),
+                                error: None,
+                                started_at_ms: Some(timestamp_ms),
+                                finished_at_ms: None,
+                            },
+                        );
+                        snap.summary = format!(
+                            "Running ({}/{}) {}",
+                            snap.executed_count + 1,
+                            snap.total_selected,
+                            name
+                        );
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap_opt {
+                    let _ = self.test_run_events.send(snap);
+                }
+            }
+            PyToCoreMessage::TestStep {
+                run_id: _,
+                node_id,
+                step,
+            } => {
+                let snap_opt = {
+                    let mut map = self.test_runs.write();
+                    if let Some(snap) = map.get_mut(&node_id) {
+                        snap.elapsed_ms = step.elapsed_ms;
+                        snap.steps.push(step);
+                        if snap.steps.len() > 5000 {
+                            let overflow = snap.steps.len() - 5000;
+                            snap.steps.drain(0..overflow);
+                        }
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap_opt {
+                    let _ = self.test_run_events.send(snap);
+                }
+            }
+            PyToCoreMessage::TestCaseFinished {
+                run_id: _,
+                node_id,
+                case_id,
+                name,
+                group_path,
+                verdict,
+                runtime_ms,
+                summary,
+                error,
+                timestamp_ms,
+            } => {
+                let snap_opt = {
+                    let mut map = self.test_runs.write();
+                    if let Some(snap) = map.get_mut(&node_id) {
+                        if snap.current_case_id.as_deref() == Some(case_id.as_str()) {
+                            snap.current_case_id = None;
+                        }
+                        snap.executed_count += 1;
+                        match verdict {
+                            TestCaseVerdict::Passed => snap.passed_count += 1,
+                            TestCaseVerdict::Failed => snap.failed_count += 1,
+                            TestCaseVerdict::Aborted => snap.aborted_count += 1,
+                            TestCaseVerdict::Skipped => snap.skipped_count += 1,
+                            _ => {}
+                        }
+                        if let Some(st) = snap.started_at_ms {
+                            snap.elapsed_ms = timestamp_ms.saturating_sub(st);
+                        }
+                        let started = snap
+                            .cases
+                            .get(&case_id)
+                            .and_then(|c| c.started_at_ms);
+                        snap.cases.insert(
+                            case_id.clone(),
+                            TestCaseRuntime {
+                                case_id,
+                                name,
+                                group_path,
+                                verdict,
+                                runtime_ms,
+                                summary,
+                                error,
+                                started_at_ms: started,
+                                finished_at_ms: Some(timestamp_ms),
+                            },
+                        );
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap_opt {
+                    let _ = self.test_run_events.send(snap);
+                }
+            }
+            PyToCoreMessage::TestRunPaused {
+                run_id: _,
+                node_id,
+                paused,
+            } => {
+                let snap_opt = {
+                    let mut map = self.test_runs.write();
+                    if let Some(snap) = map.get_mut(&node_id) {
+                        snap.status = if paused {
+                            TestRunStatus::Paused
+                        } else {
+                            TestRunStatus::Running
+                        };
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap_opt {
+                    let _ = self.test_run_events.send(snap);
+                }
+            }
             PyToCoreMessage::AutomationFinished {
                 run_id,
                 node_id,
                 passed,
                 summary,
+                stopped,
+                total_cases,
+                passed_count,
+                failed_count,
+                aborted_count,
+                runtime_ms,
             } => {
-                let level = if passed { "info" } else { "error" };
+                let level = if passed { "info" } else if stopped { "warn" } else { "error" };
                 self.push_log(&node_id, level, &summary);
+
+                {
+                    let mut active = self.active_run_by_node.write();
+                    if active.get(&node_id).map(|s| s.as_str()) == Some(run_id.as_str()) {
+                        active.remove(&node_id);
+                    }
+                }
+                let case_order = self
+                    .run_case_orders
+                    .write()
+                    .remove(&run_id)
+                    .unwrap_or_default();
+
+                let (snap_opt, ordered_cases) = {
+                    let mut map = self.test_runs.write();
+                    if let Some(snap) = map.get_mut(&node_id) {
+                        snap.status = if stopped {
+                            TestRunStatus::Stopped
+                        } else if !passed && total_cases == 0 {
+                            TestRunStatus::Error
+                        } else {
+                            TestRunStatus::Completed
+                        };
+                        snap.current_case_id = None;
+                        snap.elapsed_ms = runtime_ms;
+                        snap.summary = summary.clone();
+                        let mut ordered = Vec::new();
+                        for cid in &case_order {
+                            if let Some(c) = snap.cases.get(cid) {
+                                ordered.push(c.clone());
+                            }
+                        }
+                        if ordered.is_empty() {
+                            ordered = snap.cases.values().cloned().collect();
+                        }
+                        (Some(snap.clone()), ordered)
+                    } else {
+                        (None, Vec::new())
+                    }
+                };
+                if let Some(snap) = snap_opt {
+                    let _ = self.test_run_events.send(snap);
+                }
                 if let Some(tx) = self.auto_waiters.write().remove(&run_id) {
                     let _ = tx.send(AutomationResult {
                         run_id,
                         node_id,
                         passed,
                         summary,
+                        stopped,
+                        total_cases,
+                        passed_count,
+                        failed_count,
+                        aborted_count,
+                        runtime_ms,
+                        cases: ordered_cases,
                     });
                 }
             }
@@ -1570,17 +2091,9 @@ impl CanxEngine {
         self.replays.read().values().map(session_to_status).collect()
     }
 
-    pub async fn run_automation_script(
-        self: &Arc<Self>,
-        node_id: &str,
-    ) -> Result<AutomationResult, String> {
-        // Ensure Python worker is running (auto-start measurement if idle)
-        if *self.state.read() != MeasurementState::Running {
-            self.start_measurement().await?;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-
-        let (script_path, buses) = {
+    /// Discover TestGroups & TestCases defined in an Automation Test Module's master Python script.
+    pub async fn discover_test_suite(&self, node_id: &str) -> Result<TestSuiteDiscovery, String> {
+        let (script_path, configured_py) = {
             let proj = self.project.read();
             let node = proj
                 .nodes
@@ -1588,14 +2101,166 @@ impl CanxEngine {
                 .find(|n| n.id == node_id)
                 .ok_or_else(|| format!("Automation node '{}' not found", node_id))?;
             match &node.kind {
-                NodeKind::AutomationScript(sc) => (sc.script_path.clone(), proj.connected_buses(node_id)),
+                NodeKind::AutomationScript(sc) => {
+                    (sc.script_path.clone(), proj.ide.python_executable.clone())
+                }
                 _ => return Err(format!("Node '{}' is not an Automation Script", node_id)),
             }
+        };
+        let root = self.project_root.read().clone();
+        let py_exe = resolve_python_executable(&root, configured_py.as_deref());
+        let disc = py_discover_test_suite(&py_exe, &self.sdk_root, &root, node_id, &script_path).await;
+        Ok(disc)
+    }
+
+    pub fn get_test_run_snapshot(&self, node_id: &str) -> Option<TestRunSnapshot> {
+        self.test_runs.read().get(node_id).cloned()
+    }
+
+    pub fn reset_test_run(&self, node_id: &str) -> Result<TestRunSnapshot, String> {
+        if self.active_run_by_node.read().contains_key(node_id) {
+            return Err("测试模块正在运行中，请先停止后再清空结果".to_string());
+        }
+        let (node_name, script_path, stop_on_fail) = {
+            let proj = self.project.read();
+            let node = proj
+                .nodes
+                .iter()
+                .find(|n| n.id == node_id)
+                .ok_or_else(|| format!("Automation node '{}' not found", node_id))?;
+            match &node.kind {
+                NodeKind::AutomationScript(sc) => {
+                    (node.name.clone(), sc.script_path.clone(), sc.stop_on_fail)
+                }
+                _ => return Err(format!("Node '{}' is not an Automation Script", node_id)),
+            }
+        };
+        let fresh = TestRunSnapshot {
+            node_id: node_id.to_string(),
+            run_id: None,
+            suite_name: node_name,
+            script_path,
+            status: TestRunStatus::Idle,
+            stop_on_fail,
+            total_selected: 0,
+            executed_count: 0,
+            passed_count: 0,
+            failed_count: 0,
+            aborted_count: 0,
+            skipped_count: 0,
+            current_case_id: None,
+            started_at_ms: None,
+            elapsed_ms: 0,
+            summary: "Ready".to_string(),
+            cases: HashMap::new(),
+            steps: Vec::new(),
+        };
+        self.test_runs
+            .write()
+            .insert(node_id.to_string(), fresh.clone());
+        let _ = self.test_run_events.send(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Start an Automation Test Suite non-blockingly and stream live `TestRunSnapshot` updates.
+    /// Returns `(run_id, oneshot_receiver)` so callers can either fire-and-forget (UI) or await (MCP/tests).
+    async fn launch_automation_suite_internal(
+        self: &Arc<Self>,
+        node_id: &str,
+        case_ids: Option<Vec<String>>,
+        stop_on_fail_override: Option<bool>,
+    ) -> Result<(String, oneshot::Receiver<AutomationResult>), String> {
+        if self.active_run_by_node.read().contains_key(node_id) {
+            return Err(format!("Test module '{}' is already running", node_id));
+        }
+
+        // Ensure Python worker is running (auto-start measurement if idle)
+        if *self.state.read() != MeasurementState::Running {
+            self.start_measurement().await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let (node_name, script_path, buses, disabled_ids, cfg_stop_on_fail) = {
+            let proj = self.project.read();
+            let node = proj
+                .nodes
+                .iter()
+                .find(|n| n.id == node_id)
+                .ok_or_else(|| format!("Automation node '{}' not found", node_id))?;
+            match &node.kind {
+                NodeKind::AutomationScript(sc) => (
+                    node.name.clone(),
+                    sc.script_path.clone(),
+                    proj.connected_buses(node_id),
+                    sc.disabled_case_ids.clone(),
+                    sc.stop_on_fail,
+                ),
+                _ => return Err(format!("Node '{}' is not an Automation Script", node_id)),
+            }
+        };
+
+        let effective_stop_on_fail = stop_on_fail_override.unwrap_or(cfg_stop_on_fail);
+
+        // If caller didn't specify case_ids explicitly and the user unchecked some cases in UI,
+        // discover the suite and filter out disabled_case_ids so canvas/MCP runs honor saved checkboxes.
+        let effective_case_ids = if let Some(ids) = case_ids {
+            Some(ids)
+        } else if !disabled_ids.is_empty() {
+            let disc = self.discover_test_suite(node_id).await?;
+            if disc.error.is_none() {
+                let mut all_ids = Vec::new();
+                collect_tree_case_ids(&disc.tree, &mut all_ids);
+                let filtered: Vec<String> = all_ids
+                    .into_iter()
+                    .filter(|id| !disabled_ids.contains(id))
+                    .collect();
+                Some(filtered)
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         let run_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.auto_waiters.write().insert(run_id.clone(), tx);
+        self.active_run_by_node
+            .write()
+            .insert(node_id.to_string(), run_id.clone());
+
+        // Prepare snapshot (preserve unselected cases' previous verdicts if same script)
+        let init_snap = {
+            let mut map = self.test_runs.write();
+            let prev_cases = map
+                .get(node_id)
+                .filter(|prev| prev.script_path == script_path)
+                .map(|prev| prev.cases.clone())
+                .unwrap_or_default();
+            let snap = TestRunSnapshot {
+                node_id: node_id.to_string(),
+                run_id: Some(run_id.clone()),
+                suite_name: node_name,
+                script_path: script_path.clone(),
+                status: TestRunStatus::Running,
+                stop_on_fail: effective_stop_on_fail,
+                total_selected: effective_case_ids.as_ref().map(|v| v.len()).unwrap_or(0),
+                executed_count: 0,
+                passed_count: 0,
+                failed_count: 0,
+                aborted_count: 0,
+                skipped_count: 0,
+                current_case_id: None,
+                started_at_ms: Some(now_epoch_ms()),
+                elapsed_ms: 0,
+                summary: "Starting test suite...".to_string(),
+                cases: prev_cases,
+                steps: Vec::new(),
+            };
+            map.insert(node_id.to_string(), snap.clone());
+            snap
+        };
+        let _ = self.test_run_events.send(init_snap);
 
         if let Some(ref bridge) = *self.py_bridge.lock().await {
             bridge.send(CoreToPyMessage::RunAutomation {
@@ -1603,15 +2268,133 @@ impl CanxEngine {
                 node_id: node_id.to_string(),
                 script_path,
                 buses,
+                case_ids: effective_case_ids,
+                stop_on_fail: effective_stop_on_fail,
             });
+            Ok((run_id, rx))
         } else {
-            return Err("Python worker is not connected".to_string());
+            self.auto_waiters.write().remove(&run_id);
+            self.active_run_by_node.write().remove(node_id);
+            if let Some(snap) = self.test_runs.write().get_mut(node_id) {
+                snap.status = TestRunStatus::Error;
+                snap.summary = "Python worker is not connected".to_string();
+                let _ = self.test_run_events.send(snap.clone());
+            }
+            Err("Python worker is not connected".to_string())
         }
+    }
 
-        tokio::time::timeout(Duration::from_secs(30), rx)
-            .await
-            .map_err(|_| "Automation script timed out after 30s".to_string())?
+    pub async fn start_automation_suite(
+        self: &Arc<Self>,
+        node_id: &str,
+        case_ids: Option<Vec<String>>,
+        stop_on_fail: Option<bool>,
+    ) -> Result<String, String> {
+        let (run_id, _rx) = self
+            .launch_automation_suite_internal(node_id, case_ids, stop_on_fail)
+            .await?;
+        Ok(run_id)
+    }
+
+    pub async fn run_automation_script_with_options(
+        self: &Arc<Self>,
+        node_id: &str,
+        case_ids: Option<Vec<String>>,
+        stop_on_fail: Option<bool>,
+    ) -> Result<AutomationResult, String> {
+        let (_run_id, rx) = self
+            .launch_automation_suite_internal(node_id, case_ids, stop_on_fail)
+            .await?;
+        // No hardcoded 30s timeout: individual testcases enforce their own optional `timeout_sec`,
+        // and users can stop any long-running suite at any time.
+        rx.await
             .map_err(|_| "Automation script channel closed".to_string())
+    }
+
+    #[allow(dead_code)]
+    pub async fn run_automation_script(
+        self: &Arc<Self>,
+        node_id: &str,
+    ) -> Result<AutomationResult, String> {
+        self.run_automation_script_with_options(node_id, None, None)
+            .await
+    }
+
+    pub async fn pause_automation(&self, node_id: &str) -> Result<(), String> {
+        let run_id = self
+            .active_run_by_node
+            .read()
+            .get(node_id)
+            .cloned()
+            .ok_or_else(|| "当前没有运行中的测试任务".to_string())?;
+        if let Some(ref bridge) = *self.py_bridge.lock().await {
+            bridge.send(CoreToPyMessage::PauseAutomation { run_id });
+            Ok(())
+        } else {
+            Err("Python worker is not connected".to_string())
+        }
+    }
+
+    pub async fn resume_automation(&self, node_id: &str) -> Result<(), String> {
+        let run_id = self
+            .active_run_by_node
+            .read()
+            .get(node_id)
+            .cloned()
+            .ok_or_else(|| "当前没有暂停中的测试任务".to_string())?;
+        if let Some(ref bridge) = *self.py_bridge.lock().await {
+            bridge.send(CoreToPyMessage::ResumeAutomation { run_id });
+            Ok(())
+        } else {
+            Err("Python worker is not connected".to_string())
+        }
+    }
+
+    pub async fn stop_automation(&self, node_id: &str) -> Result<(), String> {
+        let run_id = self
+            .active_run_by_node
+            .read()
+            .get(node_id)
+            .cloned()
+            .ok_or_else(|| "当前没有运行中的测试任务".to_string())?;
+        if let Some(ref bridge) = *self.py_bridge.lock().await {
+            bridge.send(CoreToPyMessage::StopAutomation { run_id });
+            Ok(())
+        } else {
+            Err("Python worker is not connected".to_string())
+        }
+    }
+
+    /// Export the latest test run snapshot of a Test Module to a standalone CANoe-style HTML or JSON report.
+    pub fn export_test_report(
+        &self,
+        node_id: &str,
+        format: &str,
+        output_path: &str,
+    ) -> Result<String, String> {
+        let snap = self
+            .test_runs
+            .read()
+            .get(node_id)
+            .cloned()
+            .ok_or_else(|| "暂无测试执行结果可导出，请先运行至少一条用例".to_string())?;
+        let out_path = PathBuf::from(output_path);
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match format.to_lowercase().as_str() {
+            "json" => {
+                let text = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
+                std::fs::write(&out_path, text).map_err(|e| e.to_string())?;
+            }
+            "html" => {
+                let project_name = self.project.read().name.clone();
+                let html = render_html_test_report(&project_name, &snap);
+                std::fs::write(&out_path, html).map_err(|e| e.to_string())?;
+            }
+            other => return Err(format!("Unsupported report format: {}", other)),
+        }
+        Ok(out_path.to_string_lossy().to_string())
     }
 
     pub fn list_hardware_devices(&self) -> Vec<DetectedDevice> {
@@ -1692,6 +2475,14 @@ impl CanxEngine {
 
     pub fn query_trace_fixed(&self, bus_ids: &[String]) -> Vec<FixedTraceRow> {
         self.trace.query_fixed(bus_ids)
+    }
+
+    pub fn query_trace_statistics(&self, bus_ids: &[String]) -> Vec<TraceStatRow> {
+        self.trace.query_statistics(bus_ids)
+    }
+
+    pub fn reset_trace_statistics(&self, bus_id: Option<&str>) {
+        self.trace.reset_statistics(bus_id);
     }
 
     pub fn query_scope(
@@ -2327,7 +3118,16 @@ impl McpBackend for CanxEngine {
         Ok(serde_json::to_value(st).unwrap_or(Value::Null))
     }
 
-    fn run_automation(&self, _node_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+    fn list_automation_cases(&self, _node_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("Use Arc<CanxEngine> McpBackend wrapper".to_string()) })
+    }
+
+    fn run_automation(
+        &self,
+        _node_id: &str,
+        _case_ids: Option<Vec<String>>,
+        _stop_on_fail: Option<bool>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async { Err("Use Arc<CanxEngine> McpBackend wrapper".to_string()) })
     }
 
@@ -2385,11 +3185,26 @@ impl McpBackend for EngineMcpAdapter {
     fn control_replay(&self, node_id: &str, action: &str, value: Option<f64>) -> Result<Value, String> {
         <CanxEngine as McpBackend>::control_replay(&self.0, node_id, action, value)
     }
-    fn run_automation(&self, node_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+    fn list_automation_cases(&self, node_id: &str) -> BoxFuture<'_, Result<Value, String>> {
         let eng = self.0.clone();
         let nid = node_id.to_string();
         Box::pin(async move {
-            let res = eng.run_automation_script(&nid).await?;
+            let disc = eng.discover_test_suite(&nid).await?;
+            Ok(serde_json::to_value(disc).unwrap_or(Value::Null))
+        })
+    }
+    fn run_automation(
+        &self,
+        node_id: &str,
+        case_ids: Option<Vec<String>>,
+        stop_on_fail: Option<bool>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let eng = self.0.clone();
+        let nid = node_id.to_string();
+        Box::pin(async move {
+            let res = eng
+                .run_automation_script_with_options(&nid, case_ids, stop_on_fail)
+                .await?;
             Ok(serde_json::to_value(res).unwrap_or(Value::Null))
         })
     }
@@ -2795,18 +3610,224 @@ class {cls}(EcuNode):
 fn default_testcase_python(name: &str) -> String {
     format!(
         r#""""
-CanX Automation Testcase: {name}
+CanX Automation Test Module: {name}
+Define TestGroups and TestCases in this master script (you can also import helper modules).
 """
-from canx_sdk import Context
+from canx_sdk import TestContext, TestSuite
+
+suite = TestSuite("{name}")
 
 
-async def run(ctx: Context) -> str:
-    ctx.log.info("Running testcase '{name}'")
-    # Example: modify a global SysVar (or struct field) and wait for expected CAN response
-    # await ctx.sysvar.set("Vehicle::ThrottlePct", 60.0)
-    # await ctx.sleep_ms(300)
-    return "PASS: {name} completed"
+@suite.before_all
+async def setup_bench(ctx: TestContext) -> None:
+    ctx.step("Initialize test bench before suite execution")
+
+
+with suite.group("Smoke Cases"):
+    @suite.testcase("TC_001 - Basic Connectivity Check", id="tc_001")
+    async def tc_001_basic(ctx: TestContext) -> None:
+        ctx.step("Verify test context and SysVar access")
+        await ctx.sleep_ms(100)
+        ctx.pass_step("{name} basic check passed")
 "#
+    )
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn collect_tree_case_ids(nodes: &[TestTreeNode], out: &mut Vec<String>) {
+    for n in nodes {
+        match n.kind {
+            canx_pybridge::TestNodeKind::Case => out.push(n.id.clone()),
+            canx_pybridge::TestNodeKind::Group => collect_tree_case_ids(&n.children, out),
+        }
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn render_html_test_report(project_name: &str, snap: &TestRunSnapshot) -> String {
+    let mut case_list: Vec<&TestCaseRuntime> = snap.cases.values().collect();
+    case_list.sort_by_key(|c| (c.started_at_ms.unwrap_or(u64::MAX), c.case_id.clone()));
+
+    let overall_badge = if snap.failed_count > 0 {
+        format!("<span class='badge fail'>FAILED ({})</span>", snap.failed_count)
+    } else if snap.aborted_count > 0 || snap.status == TestRunStatus::Stopped {
+        "<span class='badge warn'>STOPPED / ABORTED</span>".to_string()
+    } else if snap.passed_count > 0 {
+        format!("<span class='badge pass'>PASSED ({})</span>", snap.passed_count)
+    } else {
+        "<span class='badge neutral'>NOT RUN</span>".to_string()
+    };
+
+    let mut rows_html = String::new();
+    for c in &case_list {
+        let (v_cls, v_label) = match c.verdict {
+            TestCaseVerdict::Passed => ("pass", "✓ PASS"),
+            TestCaseVerdict::Failed => ("fail", "✗ FAIL"),
+            TestCaseVerdict::Aborted => ("warn", "⊘ ABORTED"),
+            TestCaseVerdict::Skipped => ("neutral", "– SKIPPED"),
+            TestCaseVerdict::Running => ("neutral", "● RUNNING"),
+            TestCaseVerdict::NotRun => ("neutral", "? NOT RUN"),
+        };
+        let group_str = if c.group_path.is_empty() {
+            "—".to_string()
+        } else {
+            escape_html(&c.group_path.join(" / "))
+        };
+        let case_steps: Vec<&TestStepEvent> = snap
+            .steps
+            .iter()
+            .filter(|s| s.case_id == c.case_id)
+            .collect();
+        let mut steps_html = String::new();
+        for st in case_steps {
+            let lvl_cls = match st.level.as_str() {
+                "pass" => "pass",
+                "fail" | "error" => "fail",
+                "warn" => "warn",
+                _ => "neutral",
+            };
+            let detail_block = match &st.detail {
+                Some(d) if !d.trim().is_empty() => {
+                    format!("<pre class='detail'>{}</pre>", escape_html(d))
+                }
+                _ => String::new(),
+            };
+            steps_html.push_str(&format!(
+                "<tr><td class='mono'>{:.3}s</td><td><span class='badge {}'>{}</span></td><td>{}{}</td></tr>",
+                st.elapsed_ms as f64 / 1000.0,
+                lvl_cls,
+                escape_html(&st.level.to_uppercase()),
+                escape_html(&st.message),
+                detail_block
+            ));
+        }
+        let err_block = match &c.error {
+            Some(e) if !e.trim().is_empty() => {
+                format!("<div class='err-box'><pre>{}</pre></div>", escape_html(e))
+            }
+            _ => String::new(),
+        };
+        rows_html.push_str(&format!(
+            "<details class='case-card {}' {}>
+              <summary>
+                <span class='case-name'>{}</span>
+                <span class='case-group'>{}</span>
+                <span class='badge {}'>{}</span>
+                <span class='mono runtime'>{:.3} s</span>
+              </summary>
+              <div class='case-body'>
+                <div class='case-summary'>{}</div>
+                {}
+                <table class='step-table'>
+                  <thead><tr><th style='width:80px'>Elapsed</th><th style='width:80px'>Level</th><th>Message / Details</th></tr></thead>
+                  <tbody>{}</tbody>
+                </table>
+              </div>
+            </details>",
+            v_cls,
+            if c.verdict == TestCaseVerdict::Failed { "open" } else { "" },
+            escape_html(&c.name),
+            group_str,
+            v_cls,
+            v_label,
+            c.runtime_ms as f64 / 1000.0,
+            escape_html(&c.summary),
+            err_block,
+            if steps_html.is_empty() {
+                "<tr><td colspan='3' style='color:#64748b'>No steps recorded.</td></tr>".to_string()
+            } else {
+                steps_html
+            }
+        ));
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>CanX Test Report — {suite}</title>
+<style>
+  body {{ font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; background: #eef1f5; color: #1a1f26; margin: 0; padding: 20px; font-size: 13px; }}
+  .wrap {{ max-width: 1120px; margin: 0 auto; background: #fff; border: 1px solid #c5ccd6; border-radius: 4px; box-shadow: 0 2px 8px rgba(15,23,42,.08); overflow: hidden; }}
+  .hdr {{ background: linear-gradient(180deg, #f6f8fa 0%, #e7ebf0 100%); border-bottom: 1px solid #9aa4b2; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; }}
+  .hdr h1 {{ margin: 0 0 4px; font-size: 18px; }}
+  .meta {{ color: #4a5565; font-size: 12px; font-family: Consolas, monospace; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; padding: 14px 20px; background: #f8fafc; border-bottom: 1px solid #dadfe6; }}
+  .kpi {{ background: #fff; border: 1px solid #dadfe6; border-radius: 3px; padding: 10px 12px; }}
+  .kpi .lbl {{ font-size: 11px; color: #64748b; text-transform: uppercase; }}
+  .kpi .val {{ font-size: 20px; font-weight: 700; font-family: Consolas, monospace; margin-top: 2px; }}
+  .content {{ padding: 16px 20px; }}
+  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 11px; font-weight: 700; font-family: Consolas, monospace; }}
+  .badge.pass {{ background: #dcfce7; color: #166534; border: 1px solid #86efac; }}
+  .badge.fail {{ background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }}
+  .badge.warn {{ background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }}
+  .badge.neutral {{ background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }}
+  .mono {{ font-family: Consolas, monospace; }}
+  details.case-card {{ border: 1px solid #cbd5e1; border-radius: 3px; margin-bottom: 8px; background: #fff; }}
+  details.case-card.fail {{ border-left: 4px solid #dc2626; }}
+  details.case-card.pass {{ border-left: 4px solid #16a34a; }}
+  details.case-card.warn {{ border-left: 4px solid #d97706; }}
+  details.case-card summary {{ cursor: pointer; padding: 8px 12px; display: grid; grid-template-columns: 1fr 240px 110px 90px; gap: 8px; align-items: center; background: #f8fafc; }}
+  details.case-card summary:hover {{ background: #eef4fc; }}
+  .case-name {{ font-weight: 600; }}
+  .case-group {{ color: #64748b; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .runtime {{ text-align: right; color: #334155; }}
+  .case-body {{ padding: 10px 14px; border-top: 1px solid #e2e8f0; }}
+  .case-summary {{ font-weight: 500; margin-bottom: 8px; color: #334155; }}
+  .err-box {{ background: #fef2f2; border: 1px solid #fecaca; padding: 8px; border-radius: 3px; margin-bottom: 8px; overflow-x: auto; }}
+  .err-box pre, pre.detail {{ margin: 4px 0 0; font-family: Consolas, monospace; font-size: 11.5px; white-space: pre-wrap; color: #7f1d1d; }}
+  pre.detail {{ color: #334155; background: #f8fafc; padding: 4px 6px; border: 1px solid #e2e8f0; border-radius: 2px; }}
+  table.step-table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
+  table.step-table th, table.step-table td {{ border: 1px solid #e2e8f0; padding: 5px 8px; text-align: left; vertical-align: top; }}
+  table.step-table th {{ background: #f1f5f9; font-weight: 600; }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hdr">
+      <div>
+        <h1>CanX Test Report — {suite}</h1>
+        <div class="meta">Project: {project} | Script: {script} | Total Time: {elapsed:.3} s</div>
+      </div>
+      <div>{overall_badge}</div>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><div class="lbl">Selected</div><div class="val">{total}</div></div>
+      <div class="kpi"><div class="lbl">Executed</div><div class="val">{executed}</div></div>
+      <div class="kpi"><div class="lbl">Passed</div><div class="val" style="color:#167936">{passed}</div></div>
+      <div class="kpi"><div class="lbl">Failed</div><div class="val" style="color:#c62828">{failed}</div></div>
+      <div class="kpi"><div class="lbl">Runtime</div><div class="val">{elapsed:.3}s</div></div>
+    </div>
+    <div class="content">
+      {rows}
+    </div>
+  </div>
+</body>
+</html>"#,
+        suite = escape_html(&snap.suite_name),
+        project = escape_html(project_name),
+        script = escape_html(&snap.script_path),
+        elapsed = snap.elapsed_ms as f64 / 1000.0,
+        overall_badge = overall_badge,
+        total = snap.total_selected,
+        executed = snap.executed_count,
+        passed = snap.passed_count,
+        failed = snap.failed_count,
+        rows = rows_html,
     )
 }
 
@@ -3415,5 +4436,124 @@ async def run(ctx: Context) -> str:
         assert!(!engine.is_dirty());
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn test_multi_testcase_suite_discovery_subset_stop_on_fail_and_report() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let demo_dir = repo_root.join("examples").join("demo_vehicle");
+        let sdk_dir = repo_root.join("python");
+
+        // 1. Discover multi-group Demo TestSuite without starting measurement
+        let demo_eng = CanxEngine::new(demo_dir, sdk_dir.clone());
+        let disc = demo_eng
+            .discover_test_suite("auto_smoke")
+            .await
+            .expect("discover demo suite");
+        assert!(disc.error.is_none(), "Discovery error: {:?}", disc.error);
+        assert!(!disc.is_legacy_single);
+        assert_eq!(disc.total_cases, 6, "Expected 6 cases in Powertrain HIL suite");
+
+        // 2. Run a specific subset of 2 cases via options and verify per-case verdicts
+        let sub_res = demo_eng
+            .run_automation_script_with_options(
+                "auto_smoke",
+                Some(vec!["tc_begin".to_string(), "tc_002".to_string()]),
+                Some(false),
+            )
+            .await
+            .expect("subset run");
+        assert!(sub_res.passed, "Subset failed: {}", sub_res.summary);
+        assert_eq!(sub_res.total_cases, 2);
+        assert_eq!(sub_res.passed_count, 2);
+        assert_eq!(sub_res.cases.len(), 2);
+        assert_eq!(sub_res.cases[0].case_id, "tc_begin");
+        assert_eq!(sub_res.cases[1].case_id, "tc_002");
+
+        // 3. Export standalone HTML & JSON reports
+        let rep_tmp = std::env::temp_dir().join(format!("canx_rep_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&rep_tmp).unwrap();
+        let html_path = rep_tmp.join("report.html");
+        let json_path = rep_tmp.join("report.json");
+        demo_eng
+            .export_test_report("auto_smoke", "html", &html_path.to_string_lossy())
+            .expect("export html");
+        demo_eng
+            .export_test_report("auto_smoke", "json", &json_path.to_string_lossy())
+            .expect("export json");
+        let html_body = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html_body.contains("Powertrain_ECU_Tester"));
+        assert!(html_body.contains("PT_BMS_ECUTEST_002"));
+        assert!(std::fs::read_to_string(&json_path).unwrap().contains("tc_begin"));
+        demo_eng.stop_measurement().await.expect("stop demo");
+
+        // 4. Verify continue-on-fail vs stop-on-fail + lifecycle hooks in an isolated temp project
+        let tmp_proj = rep_tmp.join("suite_proj");
+        std::fs::create_dir_all(&tmp_proj).unwrap();
+        let eng = CanxEngine::new(tmp_proj.clone(), sdk_dir);
+        eng.define_sysvar(json!({
+            "name": "Suite::Ran",
+            "group": "Suite",
+            "type": "int",
+            "value": 0
+        }))
+        .expect("define Suite::Ran");
+        eng.add_topology_node(json!({
+            "id": "tm_fail",
+            "kind": "automation_script",
+            "name": "FailMode_Suite",
+            "script_code": r#"from canx_sdk import TestContext, TestSuite
+
+suite = TestSuite("FailMode_Suite")
+
+@suite.before_all
+async def init_counter(ctx: TestContext) -> None:
+    await ctx.sysvar.set("Suite::Ran", 0)
+
+@suite.after_each
+async def inc_after(ctx: TestContext) -> None:
+    cur = int(ctx.sysvar.get("Suite::Ran", 0))
+    await ctx.sysvar.set("Suite::Ran", cur + 1)
+
+with suite.group("Sequence"):
+    @suite.testcase("Case 1 Pass", id="c1")
+    async def c1(ctx: TestContext) -> None:
+        ctx.expect_eq(1 + 1, 2, "Math works")
+
+    @suite.testcase("Case 2 Fail", id="c2")
+    async def c2(ctx: TestContext) -> None:
+        ctx.expect_eq(1, 2, "Intentional failure")
+
+    @suite.testcase("Case 3 Pass", id="c3")
+    async def c3(ctx: TestContext) -> None:
+        ctx.pass_step("Reached case 3")
+"#
+        }))
+        .expect("add suite node");
+
+        // 4a. Default continue-on-fail runs all 3 cases (2 passed, 1 failed)
+        let cont_res = eng
+            .run_automation_script_with_options("tm_fail", None, Some(false))
+            .await
+            .expect("continue run");
+        assert!(!cont_res.passed);
+        assert_eq!(cont_res.passed_count, 2);
+        assert_eq!(cont_res.failed_count, 1);
+        assert_eq!(cont_res.cases.len(), 3);
+        assert_eq!(eng.sysvars.get("Suite::Ran"), Some(SysVarValue::Int(3)));
+
+        // 4b. stop_on_fail = true halts right after Case 2 (Case 3 not executed)
+        let sof_res = eng
+            .run_automation_script_with_options("tm_fail", None, Some(true))
+            .await
+            .expect("stop_on_fail run");
+        assert!(!sof_res.passed);
+        assert_eq!(sof_res.passed_count, 1);
+        assert_eq!(sof_res.failed_count, 1);
+        assert_eq!(eng.sysvars.get("Suite::Ran"), Some(SysVarValue::Int(2)));
+
+        eng.stop_measurement().await.expect("stop eng");
+        let _ = std::fs::remove_dir_all(&rep_tmp);
     }
 }

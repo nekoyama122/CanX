@@ -1,9 +1,19 @@
 import React, { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Database, FolderOpen, Plus, Radio, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  ExternalLink,
+  FolderOpen,
+  Layers,
+  Plus,
+  Radio,
+  Trash2,
+} from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
-import type { BusMode, TopologyNode } from "../../types/canx";
+import type { BusDbcFileInfo, BusMode, TopologyNode } from "../../types/canx";
 
 interface CanBusPanelProps {
   nodeId?: string;
@@ -13,19 +23,29 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
   const projectRoot = useCanxStore((s) => s.projectRoot);
   const upsertNode = useCanxStore((s) => s.upsertNode);
+  const openDbcViewerWindow = useCanxStore((s) => s.openDbcViewerWindow);
   const pushToast = useCanxStore((s) => s.pushToast);
 
   const busNodes = (project?.nodes ?? []).filter((n) => n.kind === "can_bus");
   const activeBus = (nodeId ? busNodes.find((n) => n.id === nodeId) : busNodes[0]) ?? null;
 
   const [newDbcPath, setNewDbcPath] = useState("databases/demo_pt.dbc");
-  const [dbcMessages, setDbcMessages] = useState<any[]>([]);
+  const [dbcFilesInfo, setDbcFilesInfo] = useState<BusDbcFileInfo[]>([]);
 
   useEffect(() => {
     if (!activeBus) return;
-    api.getDbcSummary(activeBus.id).then((summary) => {
-      setDbcMessages(summary[activeBus.id] ?? []);
-    });
+    let cancelled = false;
+    api
+      .listBusDbcFiles(activeBus.id)
+      .then((list) => {
+        if (!cancelled) setDbcFilesInfo(list);
+      })
+      .catch(() => {
+        if (!cancelled) setDbcFilesInfo([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activeBus?.id, project]);
 
   if (!activeBus || activeBus.kind !== "can_bus") {
@@ -42,8 +62,10 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
     upsertNode(next);
   };
 
+  const infoByPath = new Map(dbcFilesInfo.map((d) => [d.path, d]));
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14, height: "100%", overflow: "auto" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 12, height: "100%", overflow: "auto" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
         <Radio size={17} color={cfg.mode === "live" ? "#1a73e8" : "#d97706"} />
         <h3 style={{ fontSize: 15, fontWeight: 600 }}>
@@ -154,13 +176,35 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
         </div>
       </div>
 
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 200 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <Database size={15} color="#1a73e8" />
-          <b>已挂载 DBC 数据库（{cfg.dbc_files.length}）</b>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 220 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+            <Database size={15} color="#005fb8" />
+            <b>已挂载 DBC 数据库（{cfg.dbc_files.length}）</b>
+          </div>
+
+          {cfg.dbc_files.length > 0 && (
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() =>
+                openDbcViewerWindow(
+                  activeBus.id,
+                  activeBus.name,
+                  cfg.dbc_files.length === 1 ? cfg.dbc_files[0] : undefined
+                )
+              }
+              title="在独立窗口中以 Vector CANdb++ 风格查看解析后的节点、报文与信号"
+            >
+              {cfg.dbc_files.length > 1 ? <Layers size={12} /> : <ExternalLink size={12} />}
+              {cfg.dbc_files.length > 1 ? "打开总线合并 DBC 视图" : "打开 DBC 解析窗口"}
+            </button>
+          )}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <input
             className="input"
-            style={{ flex: 1, marginLeft: 10, fontFamily: "var(--font-mono)" }}
+            style={{ flex: 1, fontFamily: "var(--font-mono)" }}
             value={newDbcPath}
             onChange={(e) => setNewDbcPath(e.target.value)}
             placeholder="输入相对工程目录或绝对路径 .dbc 文件"
@@ -194,61 +238,102 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
           <button
             className="btn btn-primary btn-sm"
             onClick={() => {
-              if (!newDbcPath.trim() || cfg.dbc_files.includes(newDbcPath.trim())) return;
-              updateCfg({ dbc_files: [...cfg.dbc_files, newDbcPath.trim()] });
+              const trimmed = newDbcPath.trim();
+              if (!trimmed || cfg.dbc_files.includes(trimmed)) return;
+              updateCfg({ dbc_files: [...cfg.dbc_files, trimmed] });
             }}
           >
             <Plus size={12} /> 挂载 DBC
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {cfg.dbc_files.map((file) => (
-            <span
-              key={file}
-              className="pill pill-blue"
-              style={{ gap: 6, padding: "4px 10px", fontFamily: "var(--font-mono)" }}
-            >
-              {file}
-              <Trash2
-                size={11}
-                style={{ cursor: "pointer" }}
-                onClick={() =>
-                  updateCfg({ dbc_files: cfg.dbc_files.filter((f) => f !== file) })
-                }
-              />
-            </span>
-          ))}
-        </div>
+        {cfg.dbc_files.length === 0 ? (
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 6,
+              color: "var(--text-muted)",
+              border: "1px dashed var(--border)",
+              borderRadius: "var(--radius-sm)",
+              padding: 20,
+            }}
+          >
+            <Database size={22} opacity={0.45} />
+            <span>当前总线尚未挂载任何 DBC 文件，点击上方「浏览 DBC...」即可导入。</span>
+          </div>
+        ) : (
+          <div className="dbc-mounted-list">
+            {cfg.dbc_files.map((file) => {
+              const info = infoByPath.get(file);
+              const fileName = info?.file_name || file.split(/[\\/]/).pop() || file;
+              const loaded = info ? info.loaded : true;
+              return (
+                <div
+                  key={file}
+                  className="dbc-mounted-item"
+                  onDoubleClick={() => openDbcViewerWindow(activeBus.id, activeBus.name, file)}
+                  title="双击打开独立 DBC 解析窗口 (CANdb++ Overall View)"
+                >
+                  <div className="dbc-mounted-meta">
+                    <div className="dbc-mounted-title">
+                      {loaded ? (
+                        <CheckCircle2 size={14} color="#167936" />
+                      ) : (
+                        <AlertTriangle size={14} color="#c62828" />
+                      )}
+                      <span>{fileName}</span>
+                      {info?.bus_type && <span className="pill pill-purple">{info.bus_type}</span>}
+                      {loaded && info && (
+                        <>
+                          <span className="pill pill-slate">{info.node_count} Nodes</span>
+                          <span className="pill pill-blue">{info.message_count} Messages</span>
+                          <span className="pill pill-green">{info.signal_count} Signals</span>
+                        </>
+                      )}
+                    </div>
+                    <div className="dbc-mounted-path" title={info?.resolved_path || file}>
+                      {file}
+                    </div>
+                    {!loaded && info?.error && (
+                      <div style={{ fontSize: 11, color: "#c62828" }}>{info.error}</div>
+                    )}
+                  </div>
 
-        {dbcMessages.length > 0 && (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Message</th>
-                  <th>DLC</th>
-                  <th>Cycle (ms)</th>
-                  <th>Signals</th>
-                </tr>
-              </thead>
-              <tbody>
-                {dbcMessages.map((m) => (
-                  <tr key={m.id}>
-                    <td style={{ fontWeight: 600 }}>{m.id_hex}</td>
-                    <td style={{ color: "#188038", fontWeight: 600 }}>{m.name}</td>
-                    <td>{m.dlc}</td>
-                    <td>{m.cycle_time_ms ?? "—"}</td>
-                    <td style={{ color: "var(--text-secondary)" }}>
-                      {(m.signals ?? []).map((s: any) => `${s.name}(${s.unit || "raw"})`).join(", ")}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    <button
+                      className="btn btn-sm"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openDbcViewerWindow(activeBus.id, activeBus.name, file);
+                      }}
+                      title="打开独立 DBC 解析窗口（CANdb++ 风格）"
+                    >
+                      <ExternalLink size={12} color="#005fb8" /> 解析视图
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updateCfg({ dbc_files: cfg.dbc_files.filter((f) => f !== file) });
+                      }}
+                      title="从当前总线移除此 DBC"
+                    >
+                      <Trash2 size={12} color="#c62828" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
+
+        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+          提示：双击已挂载的 DBC 条目或点击「解析视图」，将在独立窗口中打开 Vector CANdb++ 风格的整体视图（左侧节点/报文树 + 右侧信号属性表 + 位布局）。
+        </div>
       </div>
     </div>
   );

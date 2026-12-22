@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BarChart3,
   CheckCircle2,
   Clock,
   Download,
@@ -12,6 +13,7 @@ import {
   Pause,
   Play,
   PlusSquare,
+  RotateCcw,
   Send,
   SlidersHorizontal,
   Trash2,
@@ -21,7 +23,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
-import type { FixedTraceRow, TraceEntry } from "../../types/canx";
+import type { FixedTraceRow, TraceEntry, TraceStatRow } from "../../types/canx";
 
 interface TracePanelProps {
   nodeId?: string;
@@ -41,6 +43,7 @@ interface FilterMsgItem {
 }
 
 type FilterListKind = "pass" | "stop";
+type DropZoneKind = FilterListKind | "stats";
 type DragOrigin = "trace" | FilterListKind;
 
 interface ActiveDragState {
@@ -48,12 +51,25 @@ interface ActiveDragState {
   origin: DragOrigin;
   x: number;
   y: number;
-  overZone: FilterListKind | null;
+  overZone: DropZoneKind | null;
 }
 
 function formatCanIdHex(id: number, isExtended?: boolean): string {
   const pad = isExtended || id > 0x7ff ? 8 : 3;
   return `0x${id.toString(16).toUpperCase().padStart(pad, "0")}`;
+}
+
+function formatStatCycle(us: number | null | undefined, unit: "ms" | "s"): string {
+  if (us === null || us === undefined) return "—";
+  return unit === "ms" ? (us / 1000).toFixed(2) : (us / 1_000_000).toFixed(4);
+}
+
+function formatStatSignalVal(val: number): string {
+  if (!Number.isFinite(val)) return "—";
+  const abs = Math.abs(val);
+  if (abs >= 1000) return val.toFixed(1);
+  if (abs >= 10) return val.toFixed(2);
+  return val.toFixed(3);
 }
 
 function filterItemKey(list: FilterListKind, id: number): string {
@@ -100,6 +116,15 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const [autoPaused, setAutoPaused] = useState(false);
   const [relativeTime, setRelativeTime] = useState(false);
   const [showFilterPane, setShowFilterPane] = useState(true);
+  const [showStatsPane, setShowStatsPane] = useState(true);
+  const [filterWidth, setFilterWidth] = useState(214);
+  const [statsWidth, setStatsWidth] = useState(356);
+  const [statsMode, setStatsMode] = useState<"all" | "custom">("all");
+  const [statsUnit, setStatsUnit] = useState<"ms" | "s">("ms");
+  const [statRows, setStatRows] = useState<TraceStatRow[]>([]);
+  const [pinnedStatItems, setPinnedStatItems] = useState<FilterMsgItem[]>([]);
+  const [selectedStatIds, setSelectedStatIds] = useState<Set<number>>(() => new Set());
+  const [expandedStats, setExpandedStats] = useState<Record<string, boolean>>({});
   const [showTxBar, setShowTxBar] = useState(false);
 
   // CANoe-style Drag-to-Filter Analysis Filter State
@@ -115,9 +140,13 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const [dragState, setDragState] = useState<ActiveDragState | null>(null);
   const passSectionRef = useRef<HTMLDivElement | null>(null);
   const stopSectionRef = useRef<HTMLDivElement | null>(null);
+  const statsPaneRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const showFilterPaneRef = useRef(showFilterPane);
   showFilterPaneRef.current = showFilterPane;
+  const showStatsPaneRef = useRef(showStatsPane);
+  showStatsPaneRef.current = showStatsPane;
 
   // Search, sheet tab & selection
   const [activeBusTab, setActiveBusTab] = useState<string>(""); // "" => All connected
@@ -256,6 +285,41 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     });
   }, []);
 
+  const addPinnedStatItem = useCallback((item: FilterMsgItem) => {
+    setPinnedStatItems((prev) => {
+      const idx = prev.findIndex((x) => x.id === item.id);
+      if (idx >= 0) {
+        if (!prev[idx].name && item.name) {
+          const next = [...prev];
+          next[idx] = { ...next[idx], name: item.name };
+          return next;
+        }
+        return prev;
+      }
+      return [...prev, item];
+    });
+    setShowStatsPane(true);
+    setStatsMode("custom");
+  }, []);
+
+  const removePinnedStatItem = useCallback((id: number) => {
+    setPinnedStatItems((prev) => prev.filter((x) => x.id !== id));
+    setSelectedStatIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const removeSelectedStatItems = useCallback(() => {
+    setSelectedStatIds((sel) => {
+      if (sel.size === 0) return sel;
+      setPinnedStatItems((prev) => prev.filter((x) => !sel.has(x.id)));
+      return new Set();
+    });
+  }, []);
+
   // Close context menu on window click
   useEffect(() => {
     const close = () => setRowMenu(null);
@@ -263,15 +327,17 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     return () => window.removeEventListener("click", close);
   }, []);
 
-  // Clean up any active pointer drag listeners on unmount
+  // Clean up any active pointer drag or resize listeners on unmount
   useEffect(() => {
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
     };
   }, []);
 
-  // Keyboard shortcuts: Delete selected filter items, Escape to clear selection, Space to toggle pause
+  // Keyboard shortcuts: Delete selected filter/stat items, Escape to clear selection, Space to toggle pause
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (isEditableElement(ev.target)) return;
@@ -280,10 +346,16 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         if (selectedFilterKeys.size > 0) {
           ev.preventDefault();
           removeSelectedFilterItems();
+        } else if (statsMode === "custom" && selectedStatIds.size > 0) {
+          ev.preventDefault();
+          removeSelectedStatItems();
         }
       } else if (ev.key === "Escape") {
         if (selectedFilterKeys.size > 0) {
           setSelectedFilterKeys(new Set());
+        }
+        if (selectedStatIds.size > 0) {
+          setSelectedStatIds(new Set());
         }
         setRowMenu(null);
       } else if (ev.key === " " && !ev.repeat) {
@@ -294,7 +366,14 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedFilterKeys, removeSelectedFilterItems, toggleManualPause]);
+  }, [
+    selectedFilterKeys,
+    selectedStatIds,
+    statsMode,
+    removeSelectedFilterItems,
+    removeSelectedStatItems,
+    toggleManualPause,
+  ]);
 
   // Load DBC message catalog for resolving display names
   useEffect(() => {
@@ -336,11 +415,12 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     }
   }, [connectedLiveBuses, txBus]);
 
-  // Poll Trace backend (when paused, freeze table unless user explicitly changes mode/tab/search)
+  // Poll Trace backend (when paused, freeze table unless user explicitly changes mode/tab/search/stats toggle)
   useEffect(() => {
     if (connectedBusIds.length === 0) {
       setEntries([]);
       setFixedRows([]);
+      setStatRows([]);
       setTotal(0);
       lastQueryKeyRef.current = "";
       return;
@@ -348,27 +428,39 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
 
     let active = true;
     const targetBuses = activeBusTab ? [activeBusTab] : connectedBusIds;
-    const queryKey = `${mode}|${targetBuses.join(",")}|${searchText}`;
+    const queryKey = `${mode}|${targetBuses.join(",")}|${searchText}|${showStatsPane ? 1 : 0}`;
     const queryChanged = queryKey !== lastQueryKeyRef.current;
     lastQueryKeyRef.current = queryKey;
 
     const poll = async () => {
       try {
+        const statsPromise = showStatsPane
+          ? api.queryTraceStatistics(targetBuses)
+          : Promise.resolve<TraceStatRow[] | null>(null);
+
         if (mode === "chronological") {
-          const page = await api.queryTrace({
-            bus_ids: targetBuses,
-            text: searchText || undefined,
-            limit: 300,
-          });
+          const [page, stats] = await Promise.all([
+            api.queryTrace({
+              bus_ids: targetBuses,
+              text: searchText || undefined,
+              limit: 300,
+            }),
+            statsPromise,
+          ]);
           if (active) {
             setEntries(page.entries);
             setTotal(page.total);
+            if (stats !== null) setStatRows(stats);
           }
         } else {
-          const rows = await api.queryTraceFixed(targetBuses);
+          const [rows, stats] = await Promise.all([
+            api.queryTraceFixed(targetBuses),
+            statsPromise,
+          ]);
           if (active) {
             setFixedRows(rows);
             setTotal(rows.length);
+            if (stats !== null) setStatRows(stats);
           }
         }
       } catch {
@@ -391,7 +483,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       active = false;
       clearInterval(timer);
     };
-  }, [mode, activeBusTab, searchText, connectedBusIds, paused]);
+  }, [mode, activeBusTab, searchText, connectedBusIds, paused, showStatsPane]);
 
   // Apply CANoe-style Analysis Filters (Stop Filter, Pass Filter, Changed Events Only)
   const filteredChrono = useMemo(() => {
@@ -446,6 +538,72 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     return list;
   }, [fixedRows, searchText, filterActive, stopFilterEnabled, passFilterEnabled, stopItems, passItems]);
 
+  const displayedStatRows = useMemo<TraceStatRow[]>(() => {
+    if (statsMode === "custom") {
+      const rows: TraceStatRow[] = [];
+      for (const pinned of pinnedStatItems) {
+        const matches = statRows.filter((r) => r.id === pinned.id);
+        if (matches.length > 0) {
+          rows.push(...matches);
+        } else {
+          rows.push({
+            bus_id: activeBusTab || connectedBusIds[0] || "",
+            channel: 1,
+            id: pinned.id,
+            is_extended: !!pinned.isExtended,
+            is_fd: false,
+            message_name: pinned.name ?? dbcNameById.get(pinned.id) ?? null,
+            count: 0,
+            delta_count: 0,
+            min_delta_us: null,
+            max_delta_us: null,
+            avg_delta_us: null,
+            last_delta_us: null,
+            first_timestamp_us: 0,
+            last_timestamp_us: 0,
+            signals: [],
+          });
+        }
+      }
+      return rows;
+    }
+
+    let list = statRows;
+    const q = searchText.trim().toLowerCase();
+    if (q) {
+      list = list.filter(
+        (r) =>
+          (r.message_name ?? "").toLowerCase().includes(q) ||
+          r.id.toString(16).includes(q) ||
+          r.signals.some((s) => s.name.toLowerCase().includes(q))
+      );
+    }
+    if (filterActive) {
+      if (stopFilterEnabled && stopItems.length > 0) {
+        const stopSet = new Set(stopItems.map((x) => x.id));
+        list = list.filter((r) => !stopSet.has(r.id));
+      }
+      if (passFilterEnabled && passItems.length > 0) {
+        const passSet = new Set(passItems.map((x) => x.id));
+        list = list.filter((r) => passSet.has(r.id));
+      }
+    }
+    return [...list].sort((a, b) => a.id - b.id || a.bus_id.localeCompare(b.bus_id));
+  }, [
+    statsMode,
+    pinnedStatItems,
+    statRows,
+    activeBusTab,
+    connectedBusIds,
+    dbcNameById,
+    searchText,
+    filterActive,
+    stopFilterEnabled,
+    passFilterEnabled,
+    stopItems,
+    passItems,
+  ]);
+
   const latestTimeSec = useMemo(() => {
     if (mode === "chronological" && entries.length > 0) {
       return entries[entries.length - 1].frame.timestamp_us / 1_000_000;
@@ -457,7 +615,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   }, [mode, entries, fixedRows]);
 
   // Pointer-based drag starter for Trace rows and Filter list items
-  const hitTestFilterZone = useCallback((x: number, y: number): FilterListKind | null => {
+  const hitTestDropZone = useCallback((x: number, y: number): DropZoneKind | null => {
     const inRect = (el: HTMLDivElement | null) => {
       if (!el) return false;
       const r = el.getBoundingClientRect();
@@ -465,6 +623,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     };
     if (inRect(passSectionRef.current)) return "pass";
     if (inRect(stopSectionRef.current)) return "stop";
+    if (inRect(statsPaneRef.current)) return "stats";
     return null;
   }, []);
 
@@ -472,7 +631,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     (ev: React.MouseEvent, item: FilterMsgItem, origin: DragOrigin) => {
       if (ev.button !== 0) return;
       if ((ev.target as HTMLElement | null)?.closest("[data-no-drag='true']")) return;
-      if (origin === "trace" && !showFilterPaneRef.current) return;
+      if (origin === "trace" && !showFilterPaneRef.current && !showStatsPaneRef.current) return;
 
       const startX = ev.clientX;
       const startY = ev.clientY;
@@ -497,7 +656,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
           document.body.style.cursor = "grabbing";
           document.body.style.userSelect = "none";
         }
-        const overZone = hitTestFilterZone(moveEv.clientX, moveEv.clientY);
+        const overZone = hitTestDropZone(moveEv.clientX, moveEv.clientY);
         setDragState({
           item,
           origin,
@@ -517,7 +676,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       const onUp = (upEv: MouseEvent) => {
         cleanup();
         if (!dragging) return;
-        const targetZone = hitTestFilterZone(upEv.clientX, upEv.clientY);
+        const targetZone = hitTestDropZone(upEv.clientX, upEv.clientY);
         setDragState(null);
 
         if (targetZone === "pass") {
@@ -530,6 +689,8 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
           if (origin === "pass") {
             removeFilterItem("pass", item.id);
           }
+        } else if (targetZone === "stats") {
+          addPinnedStatItem(item);
         }
       };
 
@@ -539,13 +700,51 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       window.addEventListener("mouseup", onUp);
       window.addEventListener("keydown", onEsc);
     },
-    [hitTestFilterZone, upsertFilterItem, removeFilterItem]
+    [hitTestDropZone, upsertFilterItem, removeFilterItem, addPinnedStatItem]
+  );
+
+  const startPaneResize = useCallback(
+    (ev: React.MouseEvent, which: "filter" | "stats") => {
+      ev.preventDefault();
+      const startX = ev.clientX;
+      const startW = which === "filter" ? filterWidth : statsWidth;
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = "ew-resize";
+      document.body.style.userSelect = "none";
+
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        resizeCleanupRef.current = null;
+      };
+
+      const onMove = (moveEv: MouseEvent) => {
+        const delta = moveEv.clientX - startX;
+        if (which === "filter") {
+          setFilterWidth(Math.max(170, Math.min(360, startW + delta)));
+        } else {
+          setStatsWidth(Math.max(240, Math.min(660, startW + delta)));
+        }
+      };
+
+      const onUp = () => cleanup();
+
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = cleanup;
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [filterWidth, statsWidth]
   );
 
   const handleSelectFilterItem = (ev: React.MouseEvent, list: FilterListKind, id: number) => {
     ev.stopPropagation();
     const key = filterItemKey(list, id);
     setSelectedRowKey(null);
+    setSelectedStatIds(new Set());
     setSelectedFilterKeys((prev) => {
       if (ev.ctrlKey || ev.metaKey) {
         const next = new Set(prev);
@@ -557,11 +756,41 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     });
   };
 
+  const handleSelectStatRow = (ev: React.MouseEvent, id: number) => {
+    ev.stopPropagation();
+    setSelectedRowKey(null);
+    setSelectedFilterKeys(new Set());
+    setSelectedStatIds((prev) => {
+      if (ev.ctrlKey || ev.metaKey) {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      }
+      return new Set([id]);
+    });
+  };
+
+  const handleResetStats = async () => {
+    if (connectedBusIds.length === 0) return;
+    try {
+      if (activeBusTab) {
+        await api.resetTraceStatistics(activeBusTab);
+      } else {
+        await Promise.all(connectedBusIds.map((b) => api.resetTraceStatistics(b)));
+      }
+      setStatRows([]);
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
   const handleClearTrace = () => {
     if (activeBusTab) api.clearTrace(activeBusTab);
     else connectedBusIds.forEach((b) => api.clearTrace(b));
     setEntries([]);
     setFixedRows([]);
+    setStatRows([]);
     setTotal(0);
     setExpanded({});
     setSelectedRowKey(null);
@@ -814,6 +1043,14 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         </button>
 
         <button
+          className={`btn btn-sm ${showStatsPane ? "btn-active" : "btn-ghost"}`}
+          title="显示 / 隐藏左侧 Statistics 统计窗口 (Minimum / Maximum / Average / Count)"
+          onClick={() => setShowStatsPane((v) => !v)}
+        >
+          <BarChart3 size={12} /> Statistics
+        </button>
+
+        <button
           className={`btn btn-sm ${filterActive ? "btn-primary" : "btn-ghost"}`}
           title="启用 / 停用左侧过滤规则"
           onClick={() => setFilterActive((v) => !v)}
@@ -854,21 +1091,24 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         </div>
       </div>
 
-      {/* Main Split: Left CANoe Analysis Filter Pane | Right Trace Tree Grid */}
+      {/* Main Split: Left Analysis Filter Pane | Statistics Pane | Right Trace Tree Grid */}
       <div style={{ flex: 1, display: "flex", minHeight: 0, overflow: "hidden" }}>
         {showFilterPane && (
-          <aside
-            style={{
-              width: 242,
-              background: "#f4f6f9",
-              borderRight: "1px solid var(--border-strong)",
-              display: "flex",
-              flexDirection: "column",
-              fontSize: 11.5,
-              flexShrink: 0,
-            }}
-            onClick={() => setSelectedFilterKeys(new Set())}
-          >
+          <>
+            <aside
+              style={{
+                width: filterWidth,
+                background: "#f4f6f9",
+                display: "flex",
+                flexDirection: "column",
+                fontSize: 11.5,
+                flexShrink: 0,
+              }}
+              onClick={() => {
+                setSelectedFilterKeys(new Set());
+                setSelectedStatIds(new Set());
+              }}
+            >
             {/* CANoe Filter Active/Deactivated Banner */}
             <div
               style={{
@@ -948,7 +1188,250 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                 </label>
               </div>
             </div>
-          </aside>
+            </aside>
+            <div
+              className="trace-splitter"
+              title="拖动调整 Filter 面板宽度"
+              onMouseDown={(ev) => startPaneResize(ev, "filter")}
+            />
+          </>
+        )}
+
+        {/* CANoe-style Trace Statistics Pane (Statistics... | Minimum | Maximum | Average | Count) */}
+        {showStatsPane && (
+          <>
+            <aside
+              ref={statsPaneRef}
+              className={`stats-pane ${
+                dragState?.overZone === "stats"
+                  ? "drag-over-stats"
+                  : dragState
+                  ? "drag-ready-stats"
+                  : ""
+              }`}
+              style={{ width: statsWidth }}
+              onClick={() => {
+                setSelectedStatIds(new Set());
+                setSelectedFilterKeys(new Set());
+              }}
+            >
+              <div className="stats-pane-hdr" onClick={(ev) => ev.stopPropagation()}>
+                <div style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 600, minWidth: 0 }}>
+                  <BarChart3 size={12} color="#005fb8" style={{ flexShrink: 0 }} />
+                  <span style={{ whiteSpace: "nowrap" }}>Statistics</span>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <div className="stats-seg" title="切换统计范围：全部报文 / 自选拖入报文">
+                    <button
+                      type="button"
+                      className={statsMode === "all" ? "active" : ""}
+                      onClick={() => setStatsMode("all")}
+                    >
+                      全部
+                    </button>
+                    <button
+                      type="button"
+                      className={statsMode === "custom" ? "active" : ""}
+                      onClick={() => setStatsMode("custom")}
+                    >
+                      自选{pinnedStatItems.length > 0 ? `(${pinnedStatItems.length})` : ""}
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: 19, padding: "0 5px", fontSize: 10.5, fontFamily: "var(--font-mono)" }}
+                    title={`周期时间单位: ${statsUnit}（点击切换 ms / s）`}
+                    onClick={() => setStatsUnit((u) => (u === "ms" ? "s" : "ms"))}
+                  >
+                    {statsUnit}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: 19, width: 20, padding: 0, justifyContent: "center" }}
+                    title="重置统计计数 (Minimum / Maximum / Average / Count)"
+                    disabled={connectedBusIds.length === 0}
+                    onClick={handleResetStats}
+                  >
+                    <RotateCcw size={11} color="#4a5565" />
+                  </button>
+
+                  {statsMode === "custom" && pinnedStatItems.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ height: 19, padding: "0 4px", fontSize: 10, color: "var(--text-muted)" }}
+                      title="清空自选统计列表"
+                      onClick={() => {
+                        setPinnedStatItems([]);
+                        setSelectedStatIds(new Set());
+                      }}
+                    >
+                      清空
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: 19, width: 19, padding: 0, justifyContent: "center" }}
+                    title="关闭 Statistics 统计窗口"
+                    onClick={() => setShowStatsPane(false)}
+                  >
+                    <X size={11} color="#4a5565" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="stats-table-wrap">
+                <table className="stats-table">
+                  <colgroup>
+                    <col style={{ width: "36%" }} />
+                    <col style={{ width: "17%" }} />
+                    <col style={{ width: "17%" }} />
+                    <col style={{ width: "17%" }} />
+                    <col style={{ width: "13%" }} />
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th title="报文或信号名称（点击 + 展开信号统计）">Statistics...</th>
+                      <th className="num" title={`报文最小周期 [${statsUnit}] / 信号最小值`}>
+                        Minimum
+                      </th>
+                      <th className="num" title={`报文最大周期 [${statsUnit}] / 信号最大值`}>
+                        Maximum
+                      </th>
+                      <th className="num" title={`报文平均周期 [${statsUnit}] / 信号平均值`}>
+                        Average
+                      </th>
+                      <th className="num" title="累计帧数 / 采样次数">
+                        Count
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {displayedStatRows.map((row) => {
+                      const statKey = `${row.bus_id}_${row.id}`;
+                      const isOpen = !!expandedStats[statKey];
+                      const isSel = selectedStatIds.has(row.id);
+                      const idLabel = formatCanIdHex(row.id, row.is_extended);
+                      const msgName = row.message_name || dbcNameById.get(row.id) || "";
+                      const fullLabel = msgName ? `${idLabel} ${msgName}` : idLabel;
+
+                      return (
+                        <React.Fragment key={statKey}>
+                          <tr
+                            className={isSel ? "row-selected" : ""}
+                            title={`${fullLabel} — 周期单位: ${statsUnit}${
+                              statsMode === "custom" ? "（选中按 Del 删除）" : ""
+                            }`}
+                            onClick={(ev) => handleSelectStatRow(ev, row.id)}
+                            onDoubleClick={() =>
+                              row.signals.length > 0 &&
+                              setExpandedStats((prev) => ({ ...prev, [statKey]: !prev[statKey] }))
+                            }
+                          >
+                            <td>
+                              <div style={{ display: "flex", alignItems: "center", gap: 3, minWidth: 0 }}>
+                                {row.signals.length > 0 ? (
+                                  <span
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      setExpandedStats((prev) => ({ ...prev, [statKey]: !prev[statKey] }));
+                                    }}
+                                    style={{ cursor: "pointer", display: "inline-flex", flexShrink: 0 }}
+                                  >
+                                    {isOpen ? <MinusSquare size={11} /> : <PlusSquare size={11} />}
+                                  </span>
+                                ) : (
+                                  <span style={{ width: 11, flexShrink: 0 }} />
+                                )}
+                                <Mail
+                                  size={11}
+                                  color={isSel ? "#ffffff" : "#4a5565"}
+                                  style={{ flexShrink: 0 }}
+                                />
+                                <span
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {fullLabel}
+                                </span>
+                                {statsMode === "custom" && (
+                                  <span
+                                    className="filter-item-remove"
+                                    style={{ marginLeft: "auto" }}
+                                    title="从统计列表移除 (Del)"
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      removePinnedStatItem(row.id);
+                                    }}
+                                  >
+                                    <X size={10} />
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="num">{formatStatCycle(row.min_delta_us, statsUnit)}</td>
+                            <td className="num">{formatStatCycle(row.max_delta_us, statsUnit)}</td>
+                            <td className="num">{formatStatCycle(row.avg_delta_us, statsUnit)}</td>
+                            <td className="num">{row.count}</td>
+                          </tr>
+
+                          {isOpen &&
+                            row.signals.map((sig) => (
+                              <tr key={`${statKey}_${sig.name}`} className="stats-sig-row">
+                                <td
+                                  style={{ paddingLeft: 18 }}
+                                  title={`${sig.name}${sig.unit ? ` (${sig.unit})` : ""}`}
+                                >
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                    <Waves size={10} color="#005fb8" style={{ flexShrink: 0 }} />
+                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                      {sig.name}
+                                      {sig.unit ? ` [${sig.unit}]` : ""}
+                                    </span>
+                                  </span>
+                                </td>
+                                <td className="num">{formatStatSignalVal(sig.min)}</td>
+                                <td className="num">{formatStatSignalVal(sig.max)}</td>
+                                <td className="num">{formatStatSignalVal(sig.avg)}</td>
+                                <td className="num">{sig.count}</td>
+                              </tr>
+                            ))}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+
+                {displayedStatRows.length === 0 && (
+                  <div className="stats-empty-banner">
+                    {dragState?.overZone === "stats"
+                      ? "松开添加到 Statistics 统计窗口"
+                      : statsMode === "custom"
+                      ? "从右侧报文窗口拖入报文，或右键选择“加入 Statistics 统计”（选中按 Del 删除）"
+                      : connectedBusIds.length === 0
+                      ? "连接 CAN 总线后显示实时报文统计"
+                      : "等待报文到达后显示周期 Min / Max / Avg / Count（也可直接拖入指定报文）"}
+                  </div>
+                )}
+              </div>
+            </aside>
+            <div
+              className="trace-splitter"
+              title="拖动调整 Statistics 统计窗口宽度"
+              onMouseDown={(ev) => startPaneResize(ev, "stats")}
+            />
+          </>
         )}
 
         {/* Right Main Trace Data Grid */}
@@ -988,7 +1471,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                   triggerAutoPause();
                 }
               }}
-              onClick={() => setSelectedFilterKeys(new Set())}
+              onClick={() => {
+                setSelectedFilterKeys(new Set());
+                setSelectedStatIds(new Set());
+              }}
             >
               <table className="data-table">
                 <thead>
@@ -1324,6 +1810,8 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
               ? "over-pass"
               : dragState.overZone === "stop"
               ? "over-stop"
+              : dragState.overZone === "stats"
+              ? "over-stats"
               : ""
           }`}
           style={{ left: dragState.x + 12, top: dragState.y + 10 }}
@@ -1340,8 +1828,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
             <span className="pill pill-green">+ Pass</span>
           ) : dragState.overZone === "stop" ? (
             <span className="pill pill-rose">+ Stop</span>
+          ) : dragState.overZone === "stats" ? (
+            <span className="pill pill-blue">+ Statistics</span>
           ) : (
-            <span className="pill pill-slate">拖入左侧过滤框</span>
+            <span className="pill pill-slate">拖入过滤框 / 统计窗口</span>
           )}
         </div>
       )}
@@ -1383,6 +1873,19 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
             }}
           >
             <MinusCircle size={12} /> 加入 Stop Filter (屏蔽此报文)
+          </button>
+          <button
+            className="context-menu-item"
+            onClick={() => {
+              addPinnedStatItem({
+                id: rowMenu.id,
+                name: rowMenu.name,
+                isExtended: rowMenu.isExtended,
+              });
+              setRowMenu(null);
+            }}
+          >
+            <BarChart3 size={12} color="#005fb8" /> 加入 Statistics 统计
           </button>
         </div>
       )}

@@ -1,12 +1,15 @@
 """
-CanX Python SDK — Write CANoe-style ECU Network Nodes and Automation Scripts in pure Python.
+CanX Python SDK — Write CANoe-style ECU Network Nodes, Custom Modules, and
+Multi-Case Automation Test Suites in pure Python.
 """
 from __future__ import annotations
 
 import asyncio
 import inspect
+import re
+import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
 
 # --- Decorators (CAPL-inspired, modern async Python) ---
@@ -242,12 +245,9 @@ class Context:
         await asyncio.sleep(ms / 1000.0)
 
     def _notify_frame(self, frame: ReceivedFrame) -> None:
-        pending = []
         for fut in self._frame_waiters:
             if not fut.done():
                 fut.set_result(frame)
-            else:
-                pending.append(fut)
         self._frame_waiters = [f for f in self._frame_waiters if not f.done()]
 
     async def wait_for_signal(
@@ -273,6 +273,437 @@ class Context:
                 val = frame.signals[signal]
                 if predicate(val):
                     return val
+
+
+# --- CANoe-style Test Suite & TestContext API ---
+
+class TestAssertionError(AssertionError):
+    """Raised when a fatal test expectation or ctx.fail() fails."""
+    pass
+
+
+class _TestLoggerClient(LoggerClient):
+    """Forwards ctx.log.* calls to both global Console Logs and the Test Observer timeline."""
+    def __init__(self, ctx: "TestContext"):
+        super().__init__(ctx)
+        self._tctx = ctx
+
+    def info(self, msg: str) -> None:
+        super().info(msg)
+        self._tctx._record_step("info", str(msg))
+
+    def warn(self, msg: str) -> None:
+        super().warn(msg)
+        self._tctx._record_step("warn", str(msg))
+
+    def error(self, msg: str) -> None:
+        super().error(msg)
+        self._tctx._record_step("error", str(msg))
+
+
+class TestContext(Context):
+    """Extended execution context for Automation Test Modules with structured steps and assertions."""
+
+    def __init__(
+        self,
+        node_id: str,
+        buses: List[str],
+        sysvars: Dict[str, Any],
+        send_rpc: Callable[[Dict[str, Any]], Awaitable[None]],
+        *,
+        run_id: str = "",
+        suite_name: str = "",
+        case_id: str = "",
+        case_name: str = "",
+        suite_start_mono: Optional[float] = None,
+        sysvar_groups: Optional[Dict[str, str]] = None,
+    ):
+        super().__init__(node_id, buses, sysvars, send_rpc, sysvar_groups=sysvar_groups)
+        self.run_id = run_id
+        self.suite_name = suite_name
+        self.case_id = case_id
+        self.case_name = case_name
+        self._suite_start_mono = suite_start_mono if suite_start_mono is not None else time.monotonic()
+        self._has_soft_fail = False
+        self._fail_messages: List[str] = []
+        self._pending_step_tasks: List[asyncio.Task[Any]] = []
+        self.log = _TestLoggerClient(self)
+
+    def _set_active_case(self, case_id: str, case_name: str) -> None:
+        self.case_id = case_id
+        self.case_name = case_name
+        self._has_soft_fail = False
+        self._fail_messages = []
+
+    def _record_step(self, level: str, message: str, detail: Optional[str] = None) -> None:
+        now_ms = int(time.time() * 1000)
+        elapsed_ms = max(0, int((time.monotonic() - self._suite_start_mono) * 1000))
+        payload = {
+            "type": "test_step",
+            "run_id": self.run_id,
+            "node_id": self.node_id,
+            "step": {
+                "timestamp_ms": now_ms,
+                "elapsed_ms": elapsed_ms,
+                "case_id": self.case_id,
+                "case_name": self.case_name,
+                "level": level,
+                "message": str(message),
+                "detail": str(detail) if detail is not None else None,
+            },
+        }
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._send_rpc(payload))
+            self._pending_step_tasks.append(task)
+            self._pending_step_tasks = [t for t in self._pending_step_tasks if not t.done()]
+        except RuntimeError:
+            pass
+
+    async def _flush_steps(self) -> None:
+        if self._pending_step_tasks:
+            tasks = list(self._pending_step_tasks)
+            self._pending_step_tasks.clear()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def step(self, message: str, detail: Optional[str] = None) -> None:
+        """Log an informational test step in Test Observer."""
+        self._record_step("step", message, detail)
+
+    def pass_step(self, message: str, detail: Optional[str] = None) -> None:
+        """Record a passed verification step in Test Observer."""
+        self._record_step("pass", message, detail)
+
+    def warn_step(self, message: str, detail: Optional[str] = None) -> None:
+        """Record a warning step in Test Observer (does not fail the testcase)."""
+        self._record_step("warn", message, detail)
+
+    def fail_step(self, message: str, detail: Optional[str] = None, *, abort: bool = False) -> None:
+        """Record a failed verification step. Marks the testcase Failed; aborts immediately if abort=True."""
+        self._has_soft_fail = True
+        self._fail_messages.append(str(message))
+        self._record_step("fail", message, detail)
+        if abort:
+            raise TestAssertionError(message)
+
+    def fail(self, message: str, detail: Optional[str] = None) -> None:
+        """Fail and immediately abort the current testcase."""
+        self.fail_step(message, detail=detail, abort=True)
+
+    def expect(
+        self,
+        condition: bool,
+        message: str,
+        *,
+        detail: Optional[str] = None,
+        fatal: bool = True,
+    ) -> bool:
+        """Verify a boolean condition and record PASS/FAIL in Test Observer."""
+        ok = bool(condition)
+        if ok:
+            self.pass_step(message, detail=detail)
+        else:
+            self.fail_step(message, detail=detail, abort=fatal)
+        return ok
+
+    def expect_eq(
+        self,
+        actual: Any,
+        expected: Any,
+        message: str = "",
+        *,
+        tol: Optional[float] = None,
+        fatal: bool = True,
+    ) -> bool:
+        """Verify actual == expected (or within optional numeric tolerance `tol`)."""
+        if tol is not None:
+            try:
+                ok = abs(float(actual) - float(expected)) <= float(tol)
+            except (TypeError, ValueError):
+                ok = False
+            detail = f"actual={actual}, expected={expected} (±{tol})"
+        else:
+            ok = actual == expected
+            detail = f"actual={actual}, expected={expected}"
+        label = message or f"Expected {expected}, got {actual}"
+        return self.expect(ok, label, detail=detail, fatal=fatal)
+
+    def expect_range(
+        self,
+        actual: float,
+        low: float,
+        high: float,
+        message: str = "",
+        *,
+        fatal: bool = True,
+    ) -> bool:
+        """Verify low <= actual <= high and record actual/range in Test Observer."""
+        try:
+            val = float(actual)
+            ok = float(low) <= val <= float(high)
+        except (TypeError, ValueError):
+            ok = False
+        detail = f"actual={actual}, range=[{low}, {high}]"
+        label = message or f"Expected value in [{low}, {high}], got {actual}"
+        return self.expect(ok, label, detail=detail, fatal=fatal)
+
+
+def _slugify(text: str) -> str:
+    s = re.sub(r"[^0-9A-Za-z_]+", "_", text.strip())
+    s = re.sub(r"_+", "_", s).strip("_")
+    return s or "item"
+
+
+@dataclass
+class TestCaseDef:
+    id: str
+    name: str
+    fn: Callable[..., Any]
+    group_path: List[str]
+    group: "TestGroup"
+    description: str = ""
+    timeout_sec: Optional[float] = None
+
+    def to_tree_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "kind": "case",
+            "description": self.description,
+            "timeout_sec": self.timeout_sec,
+            "children": [],
+        }
+
+
+class TestGroup:
+    """Hierarchical container of TestCases and nested sub-groups (with optional setup/teardown hooks)."""
+
+    def __init__(
+        self,
+        suite: "TestSuite",
+        id: str,
+        name: str,
+        description: str = "",
+        parent: Optional["TestGroup"] = None,
+    ):
+        self._suite = suite
+        self.id = id
+        self.name = name
+        self.description = description
+        self.parent = parent
+        self.children: List[Union["TestGroup", TestCaseDef]] = []
+        self.before_all_hooks: List[Callable[..., Any]] = []
+        self.after_all_hooks: List[Callable[..., Any]] = []
+        self.before_each_hooks: List[Callable[..., Any]] = []
+        self.after_each_hooks: List[Callable[..., Any]] = []
+
+    def path_names(self) -> List[str]:
+        parts: List[str] = []
+        cur: Optional[TestGroup] = self
+        while cur is not None and cur.parent is not None:
+            parts.append(cur.name)
+            cur = cur.parent
+        parts.reverse()
+        return parts
+
+    def ancestor_chain(self) -> List["TestGroup"]:
+        """Returns [suite.root, ..., self] from outermost to innermost."""
+        chain: List[TestGroup] = []
+        cur: Optional[TestGroup] = self
+        while cur is not None:
+            chain.append(cur)
+            cur = cur.parent
+        chain.reverse()
+        return chain
+
+    def __enter__(self) -> "TestGroup":
+        self._suite._group_stack.append(self)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._suite._group_stack and self._suite._group_stack[-1] is self:
+            self._suite._group_stack.pop()
+
+    def group(self, name: str, *, id: Optional[str] = None, description: str = "") -> "TestGroup":
+        gid = self._suite._alloc_id(id, prefix="grp", scope=self.path_names() + [name])
+        sub = TestGroup(self._suite, id=gid, name=name, description=description, parent=self)
+        self.children.append(sub)
+        return sub
+
+    def add_case(
+        self,
+        name: str,
+        fn: Callable[..., Any],
+        *,
+        id: Optional[str] = None,
+        description: str = "",
+        timeout_sec: Optional[float] = None,
+    ) -> TestCaseDef:
+        cid = self._suite._alloc_id(
+            id,
+            prefix="tc",
+            scope=self.path_names() + [getattr(fn, "__name__", ""), name],
+        )
+        tc = TestCaseDef(
+            id=cid,
+            name=name,
+            fn=fn,
+            group_path=self.path_names(),
+            group=self,
+            description=description or (inspect.getdoc(fn) or ""),
+            timeout_sec=float(timeout_sec) if timeout_sec is not None else None,
+        )
+        self.children.append(tc)
+        return tc
+
+    def testcase(
+        self,
+        name: Optional[str] = None,
+        *,
+        id: Optional[str] = None,
+        description: str = "",
+        timeout_sec: Optional[float] = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self.add_case(
+                name=name or fn.__name__,
+                fn=fn,
+                id=id,
+                description=description,
+                timeout_sec=timeout_sec,
+            )
+            return fn
+        return decorator
+
+    def before_all(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        self.before_all_hooks.append(fn)
+        return fn
+
+    def after_all(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        self.after_all_hooks.append(fn)
+        return fn
+
+    def before_each(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        self.before_each_hooks.append(fn)
+        return fn
+
+    def after_each(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        self.after_each_hooks.append(fn)
+        return fn
+
+    def to_tree_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "kind": "group",
+            "description": self.description,
+            "timeout_sec": None,
+            "children": [c.to_tree_dict() for c in self.children],
+        }
+
+    def iter_cases(self) -> List[TestCaseDef]:
+        out: List[TestCaseDef] = []
+        for child in self.children:
+            if isinstance(child, TestCaseDef):
+                out.append(child)
+            else:
+                out.extend(child.iter_cases())
+        return out
+
+
+class TestSuite:
+    """
+    CANoe-style Automation Test Suite defined in a single master Python test module.
+
+    Example:
+        suite = TestSuite("Powertrain_Test_Module")
+
+        with suite.group("BMS Diagnostics"):
+            @suite.testcase("TC_001 - Low SOC Fault", id="tc_001")
+            async def test_low_soc(ctx: TestContext):
+                ctx.step("Inject low SOC")
+                await ctx.sysvar.set("Test::OverrideSOC", 12.0)
+                fault = await ctx.wait_for_signal("BMS_Status", "FaultLevel", lambda v: v >= 2, timeout_sec=3.0)
+                ctx.expect(fault >= 2, "BMS entered Critical FaultLevel")
+    """
+
+    def __init__(self, name: str, description: str = ""):
+        self.name = name
+        self.description = description
+        self._used_ids: set[str] = set()
+        self.root = TestGroup(self, id="suite_root", name=name, description=description, parent=None)
+        self._group_stack: List[TestGroup] = [self.root]
+
+    @property
+    def current_group(self) -> TestGroup:
+        return self._group_stack[-1] if self._group_stack else self.root
+
+    def _alloc_id(self, explicit_id: Optional[str], prefix: str, scope: List[str]) -> str:
+        if explicit_id and explicit_id.strip():
+            base = explicit_id.strip()
+        else:
+            joined = "_".join(_slugify(p) for p in scope if p)
+            base = f"{prefix}_{joined}"[:80] if joined else prefix
+        cand = base
+        idx = 2
+        while cand in self._used_ids:
+            cand = f"{base}_{idx}"
+            idx += 1
+        self._used_ids.add(cand)
+        return cand
+
+    def group(self, name: str, *, id: Optional[str] = None, description: str = "") -> TestGroup:
+        return self.current_group.group(name, id=id, description=description)
+
+    def add_case(
+        self,
+        name: str,
+        fn: Callable[..., Any],
+        *,
+        id: Optional[str] = None,
+        description: str = "",
+        timeout_sec: Optional[float] = None,
+    ) -> TestCaseDef:
+        return self.current_group.add_case(
+            name=name,
+            fn=fn,
+            id=id,
+            description=description,
+            timeout_sec=timeout_sec,
+        )
+
+    def testcase(
+        self,
+        name: Optional[str] = None,
+        *,
+        id: Optional[str] = None,
+        description: str = "",
+        timeout_sec: Optional[float] = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        return self.current_group.testcase(
+            name=name,
+            id=id,
+            description=description,
+            timeout_sec=timeout_sec,
+        )
+
+    def before_all(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        return self.current_group.before_all(fn)
+
+    def after_all(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        return self.current_group.after_all(fn)
+
+    def before_each(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        return self.current_group.before_each(fn)
+
+    def after_each(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        return self.current_group.after_each(fn)
+
+    def to_tree_list(self) -> List[Dict[str, Any]]:
+        return [c.to_tree_dict() for c in self.root.children]
+
+    def iter_cases(self) -> List[TestCaseDef]:
+        return self.root.iter_cases()
 
 
 class EcuNode:

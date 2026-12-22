@@ -659,7 +659,7 @@ const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
                     onDoubleClick(topo);
                   }}
                 >
-                  <ExternalLink size={10} /> IDE
+                  <ExternalLink size={10} /> {topo.kind === "automation_script" ? "测试器" : "IDE"}
                 </button>
               </div>
             </div>

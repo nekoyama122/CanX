@@ -1,21 +1,38 @@
 """
-CanX Python Worker Host — runs isolated ECU simulation nodes and automation test scripts,
-communicating with the Rust Core Engine over local TCP JSON-Lines.
+CanX Python Worker Host — runs isolated ECU simulation nodes, Custom Modules,
+and multi-case CANoe-style Automation Test Suites, communicating with the Rust
+Core Engine over local TCP JSON-Lines.
+
+Also supports `--discover <script_path>` for lightweight one-shot TestSuite tree
+discovery without starting hardware measurement.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import importlib.util
 import inspect
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
-from canx_sdk import Context, EcuNode, ReceivedFrame, _apply_local_sysvar, decode_sysvar
+from canx_sdk import (
+    Context,
+    EcuNode,
+    ReceivedFrame,
+    TestAssertionError,
+    TestCaseDef,
+    TestContext,
+    TestGroup,
+    TestSuite,
+    _apply_local_sysvar,
+    decode_sysvar,
+)
 
 
 class RunningNode:
@@ -25,6 +42,127 @@ class RunningNode:
         self.ctx = ctx
         self.hooks = instance.collect_hooks()
         self.tasks: List[asyncio.Task[Any]] = []
+
+
+class ActiveAutomationRun:
+    def __init__(self, run_id: str, node_id: str):
+        self.run_id = run_id
+        self.node_id = node_id
+        self.pause_event = asyncio.Event()
+        self.pause_event.set()
+        self.paused = False
+        self.stop_requested = False
+        self.current_case_task: Optional[asyncio.Task[Any]] = None
+        self.runner_task: Optional[asyncio.Task[Any]] = None
+
+
+def _resolve_script_path(project_dir: Path, script_path: str) -> Path:
+    p = Path(script_path)
+    if not p.is_absolute():
+        p = project_dir / p
+    return p.resolve()
+
+
+def _extract_test_suite(module: Any, script_path: str) -> Tuple[TestSuite, bool]:
+    """
+    Locate a TestSuite instance in a loaded test module, or wrap a legacy
+    `async def run(ctx)` / `def main(ctx)` function as a single-case TestSuite.
+    Returns `(suite, is_legacy_single)`.
+    """
+    preferred = getattr(module, "suite", None)
+    if isinstance(preferred, TestSuite):
+        return preferred, False
+
+    for _, obj in inspect.getmembers(module):
+        if isinstance(obj, TestSuite):
+            return obj, False
+
+    entry = getattr(module, "run", None) or getattr(module, "main", None)
+    if callable(entry):
+        stem = Path(script_path).stem
+        legacy = TestSuite(stem)
+        legacy.add_case(name=stem, fn=entry, id="default_run")
+        return legacy, True
+
+    raise RuntimeError(
+        f"Test module '{script_path}' must define a `TestSuite` instance (e.g. `suite = TestSuite(...)`) "
+        f"or a legacy `async def run(ctx)` function."
+    )
+
+
+def _load_fresh_module(project_dir: Path, script_path: str, mod_name: str, purge_project_modules: bool) -> Any:
+    p = _resolve_script_path(project_dir, script_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Script not found: {p}")
+
+    if purge_project_modules:
+        importlib.invalidate_caches()
+        proj_resolved = project_dir.resolve()
+        to_remove: List[str] = []
+        for name, mod in list(sys.modules.items()):
+            if name.startswith("canx_user_ecu_"):
+                continue
+            if name == "canx_sdk" or name.startswith("canx_sdk.") or name == "canx_worker" or name.startswith("canx_worker."):
+                continue
+            if name.startswith("canx_user_auto_"):
+                to_remove.append(name)
+                continue
+            mod_file = getattr(mod, "__file__", None)
+            if mod_file:
+                try:
+                    mp = Path(mod_file).resolve()
+                    if mp == proj_resolved or proj_resolved in mp.parents:
+                        to_remove.append(name)
+                except Exception:
+                    pass
+        for name in to_remove:
+            sys.modules.pop(name, None)
+
+    parent_dir = str(p.parent)
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+
+    spec = importlib.util.spec_from_file_location(mod_name, str(p))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load script: {p}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_discovery_cli(project_dir: Path, script_path: str, node_id: str) -> None:
+    try:
+        module = _load_fresh_module(project_dir, script_path, f"canx_discover_{node_id}", purge_project_modules=False)
+        suite, is_legacy = _extract_test_suite(module, script_path)
+        cases = suite.iter_cases()
+        result = {
+            "node_id": node_id,
+            "script_path": script_path,
+            "suite_name": suite.name,
+            "is_legacy_single": is_legacy,
+            "tree": suite.to_tree_list(),
+            "total_cases": len(cases),
+            "error": None,
+        }
+    except Exception:
+        result = {
+            "node_id": node_id,
+            "script_path": script_path,
+            "suite_name": Path(script_path).stem or node_id,
+            "is_legacy_single": False,
+            "tree": [],
+            "total_cases": 0,
+            "error": traceback.format_exc(),
+        }
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+
+
+async def _invoke_maybe_async(fn: Any, *args: Any) -> Any:
+    res = fn(*args)
+    if inspect.isawaitable(res):
+        return await res
+    return res
 
 
 class CanxWorker:
@@ -37,11 +175,12 @@ class CanxWorker:
         self.sysvars: Dict[str, Any] = {}
         self.nodes: Dict[str, RunningNode] = {}
         self.auto_contexts: Dict[str, Context] = {}
+        self.active_runs: Dict[str, ActiveAutomationRun] = {}
 
     async def send_rpc(self, payload: Dict[str, Any]) -> None:
         if self.writer is None:
             return
-        line = (json.dumps(payload) + "\n").encode("utf-8")
+        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         async with self.write_lock:
             self.writer.write(line)
             await self.writer.drain()
@@ -99,30 +238,45 @@ class CanxWorker:
             _apply_local_sysvar(self.sysvars, name, val)
             await self.dispatch_sysvar(name, val)
         elif mtype == "run_automation":
-            asyncio.create_task(self.run_automation_script(msg))
+            run_id = msg["run_id"]
+            node_id = msg["node_id"]
+            ctrl = ActiveAutomationRun(run_id=run_id, node_id=node_id)
+            self.active_runs[run_id] = ctrl
+            ctrl.runner_task = asyncio.create_task(self.run_automation_script(msg, ctrl))
+        elif mtype == "pause_automation":
+            ctrl = self.active_runs.get(msg.get("run_id", ""))
+            if ctrl and not ctrl.stop_requested:
+                ctrl.paused = True
+                ctrl.pause_event.clear()
+        elif mtype == "resume_automation":
+            ctrl = self.active_runs.get(msg.get("run_id", ""))
+            if ctrl and not ctrl.stop_requested:
+                ctrl.paused = False
+                ctrl.pause_event.set()
+        elif mtype == "stop_automation":
+            ctrl = self.active_runs.get(msg.get("run_id", ""))
+            if ctrl:
+                ctrl.stop_requested = True
+                ctrl.paused = False
+                ctrl.pause_event.set()
+                if ctrl.current_case_task and not ctrl.current_case_task.done():
+                    ctrl.current_case_task.cancel()
         elif mtype == "port_rx":
             await self.dispatch_port_rx(msg["node_id"], msg["port"], msg.get("value"))
         elif mtype == "ui_action":
             await self.dispatch_ui_action(msg["node_id"], msg["action"], msg.get("payload"))
-
-    def _load_module(self, script_path: str, mod_tag: str) -> Any:
-        p = Path(script_path)
-        if not p.is_absolute():
-            p = self.project_dir / p
-        spec = importlib.util.spec_from_file_location(f"canx_user_{mod_tag}", str(p))
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load script: {p}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module
 
     async def start_ecu_node(self, desc: Dict[str, Any]) -> None:
         node_id = desc["node_id"]
         script_path = desc["script_path"]
         buses = desc.get("buses", [])
         try:
-            module = self._load_module(script_path, node_id)
+            module = _load_fresh_module(
+                self.project_dir,
+                script_path,
+                f"canx_user_ecu_{node_id}",
+                purge_project_modules=False,
+            )
             ecu_cls = None
             for _, obj in inspect.getmembers(module, inspect.isclass):
                 if issubclass(obj, EcuNode) and obj is not EcuNode and obj.__name__ != "CustomNode":
@@ -201,6 +355,8 @@ class CanxWorker:
                     })
 
         for ctx in list(self.auto_contexts.values()):
+            if ctx.buses and rf.bus_id not in ctx.buses:
+                continue
             ctx._notify_frame(rf)
 
     async def dispatch_sysvar(self, name: str, val: Any) -> None:
@@ -266,35 +422,295 @@ class CanxWorker:
                         "message": traceback.format_exc(),
                     })
 
-    async def run_automation_script(self, msg: Dict[str, Any]) -> None:
+    async def run_automation_script(self, msg: Dict[str, Any], ctrl: ActiveAutomationRun) -> None:
         run_id = msg["run_id"]
         node_id = msg["node_id"]
         script_path = msg["script_path"]
         buses = msg.get("buses", [])
-        ctx = Context(node_id=node_id, buses=buses, sysvars=self.sysvars, send_rpc=self.send_rpc)
+        requested_case_ids = msg.get("case_ids")
+        stop_on_fail = bool(msg.get("stop_on_fail", False))
+
+        suite_start_mono = time.monotonic()
+        ctx = TestContext(
+            node_id=node_id,
+            buses=buses,
+            sysvars=self.sysvars,
+            send_rpc=self.send_rpc,
+            run_id=run_id,
+            suite_name=Path(script_path).stem,
+            suite_start_mono=suite_start_mono,
+        )
         self.auto_contexts[run_id] = ctx
+
+        passed_count = 0
+        failed_count = 0
+        aborted_count = 0
+        executed_count = 0
+        active_groups: List[TestGroup] = []
+
+        async def _exit_groups_down_to(target_len: int) -> None:
+            while len(active_groups) > target_len:
+                grp = active_groups.pop()
+                for hook in reversed(grp.after_all_hooks):
+                    try:
+                        await _invoke_maybe_async(hook, ctx)
+                    except Exception:
+                        ctx._record_step(
+                            "error",
+                            f"after_all hook failed in group '{grp.name}'",
+                            traceback.format_exc(),
+                        )
+
         try:
-            module = self._load_module(script_path, f"auto_{run_id}")
-            entry = getattr(module, "run", None) or getattr(module, "main", None)
-            if entry is None:
-                raise RuntimeError(f"Automation script {script_path} must define `async def run(ctx)` or `def run(ctx)`")
-            res = entry(ctx)
-            if inspect.isawaitable(res):
-                res = await res
-            summary = str(res) if res is not None else "PASS: Automation script completed without errors"
+            # Hot-reload the test suite and its project helper modules on every run
+            module = _load_fresh_module(
+                self.project_dir,
+                script_path,
+                f"canx_user_auto_{run_id.replace('-', '_')}",
+                purge_project_modules=True,
+            )
+            suite, is_legacy = _extract_test_suite(module, script_path)
+            ctx.suite_name = suite.name
+
+            all_cases = suite.iter_cases()
+            if requested_case_ids is not None:
+                wanted = set(requested_case_ids)
+                selected_cases = [c for c in all_cases if c.id in wanted]
+            else:
+                selected_cases = list(all_cases)
+
+            await self.send_rpc({
+                "type": "test_suite_started",
+                "run_id": run_id,
+                "node_id": node_id,
+                "suite_name": suite.name,
+                "total_cases": len(selected_cases),
+                "case_order": [c.id for c in selected_cases],
+            })
+
+            if not selected_cases:
+                await self.send_rpc({
+                    "type": "automation_finished",
+                    "run_id": run_id,
+                    "node_id": node_id,
+                    "passed": True,
+                    "summary": "No test cases selected to execute.",
+                    "stopped": False,
+                    "total_cases": 0,
+                    "passed_count": 0,
+                    "failed_count": 0,
+                    "aborted_count": 0,
+                    "runtime_ms": 0,
+                })
+                return
+
+            last_legacy_summary: Optional[str] = None
+
+            for tc in selected_cases:
+                if ctrl.stop_requested:
+                    break
+
+                # Cooperative case-boundary Pause / Resume
+                if not ctrl.pause_event.is_set():
+                    await self.send_rpc({
+                        "type": "test_run_paused",
+                        "run_id": run_id,
+                        "node_id": node_id,
+                        "paused": True,
+                    })
+                    await ctrl.pause_event.wait()
+                    if ctrl.stop_requested:
+                        break
+                    await self.send_rpc({
+                        "type": "test_run_paused",
+                        "run_id": run_id,
+                        "node_id": node_id,
+                        "paused": False,
+                    })
+
+                ctx._set_active_case(tc.id, tc.name)
+                case_start_mono = time.monotonic()
+                case_start_ts = int(time.time() * 1000)
+
+                await self.send_rpc({
+                    "type": "test_case_started",
+                    "run_id": run_id,
+                    "node_id": node_id,
+                    "case_id": tc.id,
+                    "name": tc.name,
+                    "group_path": tc.group_path,
+                    "timestamp_ms": case_start_ts,
+                })
+
+                verdict = "passed"
+                case_summary = ""
+                case_error: Optional[str] = None
+
+                # Transition group lifecycle hooks (after_all for left groups, before_all for entered groups)
+                target_chain = tc.group.ancestor_chain()
+                common = 0
+                while (
+                    common < len(active_groups)
+                    and common < len(target_chain)
+                    and active_groups[common] is target_chain[common]
+                ):
+                    common += 1
+
+                await _exit_groups_down_to(common)
+
+                setup_failed = False
+                for grp in target_chain[common:]:
+                    active_groups.append(grp)
+                    for hook in grp.before_all_hooks:
+                        try:
+                            await _invoke_maybe_async(hook, ctx)
+                        except Exception as exc:
+                            setup_failed = True
+                            verdict = "failed"
+                            case_error = traceback.format_exc()
+                            case_summary = f"FAIL (before_all in {grp.name}): {exc}"
+                            ctx._record_step("fail", case_summary, case_error)
+                            break
+                    if setup_failed:
+                        break
+
+                async def _execute_single_case(case_def: TestCaseDef) -> Any:
+                    for grp in target_chain:
+                        for hook in grp.before_each_hooks:
+                            await _invoke_maybe_async(hook, ctx)
+                    try:
+                        if case_def.timeout_sec is not None and case_def.timeout_sec > 0:
+                            return await asyncio.wait_for(
+                                _invoke_maybe_async(case_def.fn, ctx),
+                                timeout=case_def.timeout_sec,
+                            )
+                        return await _invoke_maybe_async(case_def.fn, ctx)
+                    finally:
+                        for grp in reversed(target_chain):
+                            for hook in reversed(grp.after_each_hooks):
+                                try:
+                                    await _invoke_maybe_async(hook, ctx)
+                                except Exception:
+                                    ctx._record_step(
+                                        "error",
+                                        f"after_each hook failed in group '{grp.name}'",
+                                        traceback.format_exc(),
+                                    )
+
+                if not setup_failed:
+                    case_task = asyncio.create_task(_execute_single_case(tc))
+                    ctrl.current_case_task = case_task
+                    try:
+                        res = await case_task
+                        if ctx._has_soft_fail:
+                            verdict = "failed"
+                            case_summary = f"FAIL: {'; '.join(ctx._fail_messages)}"
+                            case_error = "\n".join(ctx._fail_messages)
+                        else:
+                            verdict = "passed"
+                            case_summary = str(res) if res is not None else "PASS"
+                            if is_legacy and res is not None:
+                                last_legacy_summary = str(res)
+                    except asyncio.CancelledError:
+                        verdict = "aborted"
+                        case_summary = "ABORTED: Stopped by user"
+                        ctx._record_step("warn", case_summary)
+                    except asyncio.TimeoutError:
+                        verdict = "failed"
+                        case_summary = f"FAIL: Testcase timed out after {tc.timeout_sec}s"
+                        case_error = case_summary
+                        ctx._record_step("fail", case_summary)
+                    except TestAssertionError as exc:
+                        verdict = "failed"
+                        case_summary = f"FAIL: {exc}"
+                        case_error = str(exc)
+                    except AssertionError as exc:
+                        verdict = "failed"
+                        case_summary = f"FAIL: AssertionError: {exc}" if str(exc) else "FAIL: AssertionError"
+                        case_error = traceback.format_exc()
+                        ctx._record_step("fail", case_summary, case_error)
+                    except Exception as exc:
+                        verdict = "failed"
+                        case_summary = f"FAIL: {exc}"
+                        case_error = traceback.format_exc()
+                        ctx._record_step("fail", case_summary, case_error)
+                    finally:
+                        ctrl.current_case_task = None
+
+                await ctx._flush_steps()
+                case_runtime_ms = max(0, int((time.monotonic() - case_start_mono) * 1000))
+                executed_count += 1
+                if verdict == "passed":
+                    passed_count += 1
+                elif verdict == "failed":
+                    failed_count += 1
+                elif verdict == "aborted":
+                    aborted_count += 1
+
+                await self.send_rpc({
+                    "type": "test_case_finished",
+                    "run_id": run_id,
+                    "node_id": node_id,
+                    "case_id": tc.id,
+                    "name": tc.name,
+                    "group_path": tc.group_path,
+                    "verdict": verdict,
+                    "runtime_ms": case_runtime_ms,
+                    "summary": case_summary,
+                    "error": case_error,
+                    "timestamp_ms": int(time.time() * 1000),
+                })
+
+                if ctrl.stop_requested:
+                    break
+                if verdict == "failed" and stop_on_fail:
+                    ctx._record_step("warn", "Stop on Fail active — halting remaining test cases.")
+                    await ctx._flush_steps()
+                    break
+
+            await _exit_groups_down_to(0)
+            await ctx._flush_steps()
+
+            total_runtime_ms = max(0, int((time.monotonic() - suite_start_mono) * 1000))
+            overall_passed = (failed_count == 0 and aborted_count == 0 and not ctrl.stop_requested)
+            if is_legacy and last_legacy_summary and overall_passed:
+                summary = last_legacy_summary
+            elif ctrl.stop_requested:
+                summary = (
+                    f"STOPPED: {executed_count}/{len(selected_cases)} executed "
+                    f"({passed_count} passed, {failed_count} failed, {aborted_count} aborted)"
+                )
+            elif overall_passed:
+                summary = f"PASS: {passed_count}/{len(selected_cases)} test cases passed ({total_runtime_ms / 1000.0:.3f}s)"
+            else:
+                summary = (
+                    f"FAIL: {failed_count} failed, {passed_count} passed out of "
+                    f"{len(selected_cases)} selected ({total_runtime_ms / 1000.0:.3f}s)"
+                )
+
             await self.send_rpc({
                 "type": "automation_finished",
                 "run_id": run_id,
                 "node_id": node_id,
-                "passed": True,
+                "passed": overall_passed,
                 "summary": summary,
+                "stopped": ctrl.stop_requested,
+                "total_cases": len(selected_cases),
+                "passed_count": passed_count,
+                "failed_count": failed_count,
+                "aborted_count": aborted_count,
+                "runtime_ms": total_runtime_ms,
             })
         except Exception as exc:
+            await _exit_groups_down_to(0)
+            tb = traceback.format_exc()
+            ctx._record_step("error", f"Suite execution error: {exc}", tb)
+            await ctx._flush_steps()
             await self.send_rpc({
                 "type": "log",
                 "node_id": node_id,
                 "level": "error",
-                "message": traceback.format_exc(),
+                "message": tb,
             })
             await self.send_rpc({
                 "type": "automation_finished",
@@ -302,11 +718,25 @@ class CanxWorker:
                 "node_id": node_id,
                 "passed": False,
                 "summary": f"FAIL: {exc}",
+                "stopped": False,
+                "total_cases": 0,
+                "passed_count": passed_count,
+                "failed_count": failed_count + 1,
+                "aborted_count": aborted_count,
+                "runtime_ms": max(0, int((time.monotonic() - suite_start_mono) * 1000)),
             })
         finally:
             self.auto_contexts.pop(run_id, None)
+            self.active_runs.pop(run_id, None)
 
     async def stop_all(self) -> None:
+        # Cancel active automation suites cleanly
+        for ctrl in list(self.active_runs.values()):
+            ctrl.stop_requested = True
+            ctrl.paused = False
+            ctrl.pause_event.set()
+            if ctrl.current_case_task and not ctrl.current_case_task.done():
+                ctrl.current_case_task.cancel()
         for rn in list(self.nodes.values()):
             for t in rn.tasks:
                 t.cancel()
@@ -322,14 +752,23 @@ class CanxWorker:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--port", type=int, required=False)
     parser.add_argument("--project", type=str, required=True)
+    parser.add_argument("--discover", type=str, required=False)
+    parser.add_argument("--node-id", type=str, default="test_module")
     args = parser.parse_args()
 
     project_dir = Path(args.project).resolve()
     os.chdir(project_dir)
     if str(project_dir) not in sys.path:
         sys.path.insert(0, str(project_dir))
+
+    if args.discover:
+        run_discovery_cli(project_dir, args.discover, args.node_id)
+        return
+
+    if args.port is None:
+        parser.error("--port is required unless --discover is specified")
 
     worker = CanxWorker(port=args.port, project_dir=project_dir)
     asyncio.run(worker.run())

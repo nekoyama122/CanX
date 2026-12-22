@@ -54,7 +54,13 @@ pub trait McpBackend: Send + Sync + 'static {
     ) -> Value;
     fn get_scope_stats(&self, signal_key: &str, last_sec: Option<f64>) -> Value;
     fn control_replay(&self, node_id: &str, action: &str, value: Option<f64>) -> Result<Value, String>;
-    fn run_automation(&self, node_id: &str) -> BoxFuture<'_, Result<Value, String>>;
+    fn list_automation_cases(&self, node_id: &str) -> BoxFuture<'_, Result<Value, String>>;
+    fn run_automation(
+        &self,
+        node_id: &str,
+        case_ids: Option<Vec<String>>,
+        stop_on_fail: Option<bool>,
+    ) -> BoxFuture<'_, Result<Value, String>>;
     fn is_safe_mode_unlocked(&self) -> bool;
 }
 
@@ -296,9 +302,22 @@ async fn dispatch_tool_call(
             let value = args.get("value").and_then(|v| v.as_f64());
             backend.control_replay(node_id, action, value)
         }
+        "automation_list_cases" => {
+            let node_id = args.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+            backend.list_automation_cases(node_id).await
+        }
         "automation_run" => {
             let node_id = args.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
-            backend.run_automation(node_id).await
+            let case_ids = args
+                .get("case_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                });
+            let stop_on_fail = args.get("stop_on_fail").and_then(|v| v.as_bool());
+            backend.run_automation(node_id, case_ids, stop_on_fail).await
         }
         _ => Err(format!("Unknown tool: {}", name)),
     };
@@ -545,12 +564,32 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "automation_run",
-            "description": "Run a Python automation test script node and wait for structured result.",
+            "name": "automation_list_cases",
+            "description": "Discover and list all TestGroups and TestCases defined in an Automation Test Module's master Python script.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "node_id": { "type": "string" }
+                    "node_id": { "type": "string", "description": "ID of the automation_script node" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "automation_run",
+            "description": "Run a Python Automation Test Module (all enabled cases or specific case_ids) and wait for structured per-case verdicts and runtimes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "ID of the automation_script node" },
+                    "case_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of specific testcase IDs to execute in suite order. If omitted, runs all enabled testcases."
+                    },
+                    "stop_on_fail": {
+                        "type": "boolean",
+                        "description": "Optional override: halt remaining testcases on first failure."
+                    }
                 },
                 "required": ["node_id"]
             }

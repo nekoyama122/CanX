@@ -30,6 +30,16 @@ pub enum MultiplexerMode {
     Multiplexed(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalValueType {
+    #[default]
+    Unsigned,
+    Signed,
+    IeeeFloat,
+    IeeeDouble,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbcSignal {
     pub name: String,
@@ -37,14 +47,24 @@ pub struct DbcSignal {
     pub length: u16,
     pub byte_order: ByteOrder,
     pub is_signed: bool,
+    #[serde(default)]
+    pub value_type: SignalValueType,
     pub factor: f64,
     pub offset: f64,
     pub min: f64,
     pub max: f64,
+    #[serde(default)]
+    pub initial_raw_value: Option<f64>,
+    #[serde(default)]
+    pub initial_value: f64,
     pub unit: String,
     pub multiplexer: MultiplexerMode,
+    #[serde(default)]
+    pub signal_group: Option<String>,
     pub receivers: Vec<String>,
     pub value_table: HashMap<i64, String>,
+    #[serde(default)]
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,8 +74,14 @@ pub struct DbcMessage {
     pub name: String,
     pub dlc: u8,
     pub transmitter: String,
+    #[serde(default)]
+    pub transmitters: Vec<String>,
     pub is_fd: bool,
     pub cycle_time_ms: Option<u32>,
+    #[serde(default)]
+    pub send_type: Option<String>,
+    #[serde(default)]
+    pub comment: String,
     pub signals: Vec<DbcSignal>,
 }
 
@@ -78,6 +104,16 @@ pub struct DecodedMessage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DbcDatabase {
     pub source_path: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub bus_type: Option<String>,
+    #[serde(default)]
+    pub baudrate: Option<u32>,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub node_comments: HashMap<String, String>,
     pub nodes: Vec<String>,
     pub messages_by_id: HashMap<u32, DbcMessage>,
     pub id_by_name: HashMap<String, u32>,
@@ -85,13 +121,32 @@ pub struct DbcDatabase {
 
 impl DbcDatabase {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, DbcError> {
-        let content = std::fs::read_to_string(path.as_ref())?;
+        let bytes = std::fs::read(path.as_ref())?;
+        let content = decode_dbc_bytes(&bytes);
         let mut db = Self::parse(&content)?;
         db.source_path = path.as_ref().to_string_lossy().to_string();
         Ok(db)
     }
 
     pub fn merge_from(&mut self, other: DbcDatabase) {
+        if self.source_path.is_empty() && !other.source_path.is_empty() {
+            self.source_path = other.source_path;
+        }
+        if self.version.is_empty() && !other.version.is_empty() {
+            self.version = other.version;
+        }
+        if self.bus_type.is_none() {
+            self.bus_type = other.bus_type;
+        }
+        if self.baudrate.is_none() {
+            self.baudrate = other.baudrate;
+        }
+        if self.comment.is_empty() && !other.comment.is_empty() {
+            self.comment = other.comment;
+        }
+        for (k, v) in other.node_comments {
+            self.node_comments.entry(k).or_insert(v);
+        }
         for n in other.nodes {
             if !self.nodes.contains(&n) {
                 self.nodes.push(n);
@@ -106,16 +161,52 @@ impl DbcDatabase {
     pub fn parse(input: &str) -> Result<Self, DbcError> {
         let mut db = DbcDatabase::default();
         let mut current_msg_id: Option<u32> = None;
+        let mut enum_defs: HashMap<String, Vec<String>> = HashMap::new();
+        let mut default_sig_start_value: Option<f64> = None;
+        let mut pending_cm: Option<String> = None;
 
         for (idx, raw_line) in input.lines().enumerate() {
+            // Handle continuation of a multi-line CM_ comment statement
+            if let Some(mut cm_buf) = pending_cm.take() {
+                cm_buf.push('\n');
+                cm_buf.push_str(raw_line);
+                if cm_statement_complete(&cm_buf) {
+                    parse_cm_statement(&cm_buf, &mut db);
+                } else {
+                    pending_cm = Some(cm_buf);
+                }
+                continue;
+            }
+
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("VERSION ") {
+                if let Some((ver, _)) = extract_quoted_string(rest.trim()) {
+                    db.version = ver;
+                }
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("BS_:") {
+                if let Some(first_tok) = rest.split(|c: char| c.is_whitespace() || c == ':' || c == ',').find(|s| !s.is_empty()) {
+                    if let Ok(baud) = first_tok.parse::<u32>() {
+                        db.baudrate = Some(baud);
+                    }
+                }
                 continue;
             }
 
             if let Some(rest) = line.strip_prefix("BU_:") {
                 db.nodes = rest.split_whitespace().map(|s| s.to_string()).collect();
                 current_msg_id = None;
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("BO_TX_BU_ ") {
+                parse_bo_tx_bu_line(rest, &mut db);
                 continue;
             }
 
@@ -145,14 +236,58 @@ impl DbcDatabase {
                 continue;
             }
 
+            if line.starts_with("CM_ ") {
+                if cm_statement_complete(line) {
+                    parse_cm_statement(line, &mut db);
+                } else {
+                    pending_cm = Some(line.to_string());
+                }
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("SIG_VALTYPE_ ") {
+                parse_sig_valtype_line(rest, &mut db);
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("SIG_GROUP_ ") {
+                parse_sig_group_line(rest, &mut db);
+                continue;
+            }
+
             if let Some(rest) = line.strip_prefix("VAL_ ") {
                 parse_val_line(rest, &mut db);
                 continue;
             }
 
-            if let Some(rest) = line.strip_prefix("BA_ ") {
-                parse_ba_line(rest, &mut db);
+            if let Some(rest) = line.strip_prefix("BA_DEF_DEF_ ") {
+                parse_ba_def_def_line(rest, &mut default_sig_start_value);
                 continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("BA_DEF_ ") {
+                parse_ba_def_line(rest, &mut enum_defs);
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("BA_ ") {
+                parse_ba_line(rest, &mut db, &enum_defs);
+                continue;
+            }
+        }
+
+        if let Some(cm_buf) = pending_cm {
+            parse_cm_statement(&cm_buf, &mut db);
+        }
+
+        // Compute physical initial values for all signals
+        for msg in db.messages_by_id.values_mut() {
+            for sig in &mut msg.signals {
+                let raw = sig
+                    .initial_raw_value
+                    .or(default_sig_start_value)
+                    .unwrap_or(0.0);
+                sig.initial_value = clean_float(raw * sig.factor + sig.offset);
             }
         }
 
@@ -251,6 +386,241 @@ impl DbcDatabase {
     }
 }
 
+fn decode_dbc_bytes(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(decoded) = decode_windows_acp(bytes) {
+            return decoded;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_windows_acp(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            multi_byte_len: i32,
+            wide_char_str: *mut u16,
+            wide_char_len: i32,
+        ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    let src_len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            src_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            src_len,
+            buf.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    buf.truncate(written as usize);
+    Some(String::from_utf16_lossy(&buf))
+}
+
+fn clean_float(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let rounded = (v * 1e9).round() / 1e9;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+fn extract_quoted_string(s: &str) -> Option<(String, &str)> {
+    let start = s.find('"')?;
+    let mut out = String::new();
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            out.push('"');
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((out, &s[i + 1..]));
+        }
+        let ch = s[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn cm_statement_complete(s: &str) -> bool {
+    if let Some((_, tail)) = extract_quoted_string(s) {
+        tail.trim().ends_with(';')
+    } else {
+        false
+    }
+}
+
+fn parse_cm_statement(stmt: &str, db: &mut DbcDatabase) {
+    let rest = match stmt.trim().strip_prefix("CM_") {
+        Some(r) => r.trim(),
+        None => return,
+    };
+    if let Some(after) = rest.strip_prefix("SG_ ") {
+        let mut parts = after.splitn(3, char::is_whitespace);
+        let Some(raw_id_s) = parts.next() else { return };
+        let Some(sig_name) = parts.next() else { return };
+        let Some(tail) = parts.next() else { return };
+        let Ok(raw_id) = raw_id_s.parse::<u32>() else { return };
+        let id = raw_id & 0x1FFF_FFFF;
+        if let Some((text, _)) = extract_quoted_string(tail.trim()) {
+            if let Some(msg) = db.messages_by_id.get_mut(&id) {
+                if let Some(sig) = msg.signals.iter_mut().find(|s| s.name == sig_name) {
+                    sig.comment = text;
+                }
+            }
+        }
+    } else if let Some(after) = rest.strip_prefix("BO_ ") {
+        let mut parts = after.splitn(2, char::is_whitespace);
+        let Some(raw_id_s) = parts.next() else { return };
+        let Some(tail) = parts.next() else { return };
+        let Ok(raw_id) = raw_id_s.parse::<u32>() else { return };
+        let id = raw_id & 0x1FFF_FFFF;
+        if let Some((text, _)) = extract_quoted_string(tail.trim()) {
+            if let Some(msg) = db.messages_by_id.get_mut(&id) {
+                msg.comment = text;
+            }
+        }
+    } else if let Some(after) = rest.strip_prefix("BU_ ") {
+        let mut parts = after.splitn(2, char::is_whitespace);
+        let Some(node_name) = parts.next() else { return };
+        let Some(tail) = parts.next() else { return };
+        if let Some((text, _)) = extract_quoted_string(tail.trim()) {
+            db.node_comments.insert(node_name.to_string(), text);
+        }
+    } else if rest.starts_with('"') {
+        if let Some((text, _)) = extract_quoted_string(rest) {
+            db.comment = text;
+        }
+    }
+}
+
+fn parse_bo_tx_bu_line(rest: &str, db: &mut DbcDatabase) {
+    // Format: BO_TX_BU_ <msg_id> : <node1>,<node2>;
+    let trimmed = rest.trim().trim_end_matches(';').trim();
+    let Some((id_part, nodes_part)) = trimmed.split_once(':') else { return };
+    let Ok(raw_id) = id_part.trim().parse::<u32>() else { return };
+    let id = raw_id & 0x1FFF_FFFF;
+    let Some(msg) = db.messages_by_id.get_mut(&id) else { return };
+    for node in nodes_part
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "Vector__XXX")
+    {
+        if !msg.transmitters.iter().any(|t| t == node) {
+            msg.transmitters.push(node.to_string());
+        }
+    }
+}
+
+fn parse_sig_valtype_line(rest: &str, db: &mut DbcDatabase) {
+    // Format: SIG_VALTYPE_ <msg_id> <sig_name> : <0|1|2>;
+    let trimmed = rest.trim().trim_end_matches(';').trim();
+    let Some((left, right)) = trimmed.split_once(':') else { return };
+    let mut parts = left.split_whitespace();
+    let Some(raw_id_s) = parts.next() else { return };
+    let Some(sig_name) = parts.next() else { return };
+    let Ok(raw_id) = raw_id_s.parse::<u32>() else { return };
+    let Ok(vtype) = right.trim().parse::<u8>() else { return };
+    let id = raw_id & 0x1FFF_FFFF;
+    let Some(msg) = db.messages_by_id.get_mut(&id) else { return };
+    let Some(sig) = msg.signals.iter_mut().find(|s| s.name == sig_name) else { return };
+    match vtype {
+        1 => sig.value_type = SignalValueType::IeeeFloat,
+        2 => sig.value_type = SignalValueType::IeeeDouble,
+        _ => {
+            sig.value_type = if sig.is_signed {
+                SignalValueType::Signed
+            } else {
+                SignalValueType::Unsigned
+            };
+        }
+    }
+}
+
+fn parse_sig_group_line(rest: &str, db: &mut DbcDatabase) {
+    // Format: SIG_GROUP_ <msg_id> <group_name> <repetitions> : <sig1> <sig2> ... ;
+    let trimmed = rest.trim().trim_end_matches(';').trim();
+    let Some((left, right)) = trimmed.split_once(':') else { return };
+    let mut parts = left.split_whitespace();
+    let Some(raw_id_s) = parts.next() else { return };
+    let Some(group_name) = parts.next() else { return };
+    let Ok(raw_id) = raw_id_s.parse::<u32>() else { return };
+    let id = raw_id & 0x1FFF_FFFF;
+    let Some(msg) = db.messages_by_id.get_mut(&id) else { return };
+    for sig_name in right.split_whitespace() {
+        if let Some(sig) = msg.signals.iter_mut().find(|s| s.name == sig_name) {
+            sig.signal_group = Some(group_name.to_string());
+        }
+    }
+}
+
+fn parse_ba_def_line(rest: &str, enum_defs: &mut HashMap<String, Vec<String>>) {
+    // Example: BA_DEF_ BO_ "GenMsgSendType" ENUM "Cyclic","Spontaneous","NotUsed";
+    let trimmed = rest.trim().trim_end_matches(';').trim();
+    let Some((attr_name, after_name)) = extract_quoted_string(trimmed) else { return };
+    let after_name = after_name.trim();
+    let Some(enum_rest) = after_name.strip_prefix("ENUM") else { return };
+    let mut vals = Vec::new();
+    let mut cursor = enum_rest.trim();
+    while let Some((label, next)) = extract_quoted_string(cursor) {
+        vals.push(label);
+        cursor = next.trim().trim_start_matches(',').trim();
+    }
+    if !vals.is_empty() {
+        enum_defs.insert(attr_name, vals);
+    }
+}
+
+fn parse_ba_def_def_line(rest: &str, default_sig_start_value: &mut Option<f64>) {
+    // Example: BA_DEF_DEF_ "GenSigStartValue" 0;
+    let trimmed = rest.trim().trim_end_matches(';').trim();
+    let Some((attr_name, after_name)) = extract_quoted_string(trimmed) else { return };
+    if attr_name == "GenSigStartValue" {
+        if let Ok(v) = after_name.trim().parse::<f64>() {
+            *default_sig_start_value = Some(v);
+        }
+    }
+}
+
 fn parse_can_id(s: &str) -> Result<u32, std::num::ParseIntError> {
     let trimmed = s.trim();
     if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
@@ -271,6 +641,11 @@ fn parse_bo_line(rest: &str) -> Option<DbcMessage> {
 
     let is_extended = (raw_id & 0x8000_0000) != 0;
     let id = raw_id & 0x1FFF_FFFF;
+    let transmitters = if transmitter != "Vector__XXX" && !transmitter.is_empty() {
+        vec![transmitter.clone()]
+    } else {
+        Vec::new()
+    };
 
     Some(DbcMessage {
         id,
@@ -278,8 +653,11 @@ fn parse_bo_line(rest: &str) -> Option<DbcMessage> {
         name,
         dlc,
         transmitter,
+        transmitters,
         is_fd: dlc > 8,
         cycle_time_ms: None,
+        send_type: None,
+        comment: String::new(),
         signals: Vec::new(),
     })
 }
@@ -295,6 +673,7 @@ fn parse_sg_line(rest: &str) -> Option<DbcSignal> {
     let multiplexer = match left_parts.next() {
         Some("M") => MultiplexerMode::Multiplexor,
         Some(m) if m.starts_with('m') => m[1..]
+            .trim_end_matches('M')
             .parse::<u64>()
             .map(MultiplexerMode::Multiplexed)
             .unwrap_or(MultiplexerMode::Plain),
@@ -315,6 +694,11 @@ fn parse_sg_line(rest: &str) -> Option<DbcSignal> {
         ByteOrder::Motorola
     };
     let is_signed = order_sign.ends_with('-');
+    let value_type = if is_signed {
+        SignalValueType::Signed
+    } else {
+        SignalValueType::Unsigned
+    };
 
     // Parse (factor,offset)
     let scale_spec = tokens.next()?;
@@ -357,14 +741,19 @@ fn parse_sg_line(rest: &str) -> Option<DbcSignal> {
         length,
         byte_order,
         is_signed,
+        value_type,
         factor,
         offset,
         min,
         max,
+        initial_raw_value: None,
+        initial_value: 0.0,
         unit,
         multiplexer,
+        signal_group: None,
         receivers,
         value_table: HashMap::new(),
+        comment: String::new(),
     })
 }
 
@@ -399,28 +788,81 @@ fn parse_val_line(rest: &str, db: &mut DbcDatabase) {
     }
 }
 
-fn parse_ba_line(rest: &str, db: &mut DbcDatabase) {
-    // BA_ "GenMsgCycleTime" BO_ <id> <ms>;
-    // BA_ "VFrameFormat" BO_ <id> <val>;  (14 or 15 indicates CAN FD)
+fn parse_ba_line(rest: &str, db: &mut DbcDatabase, enum_defs: &HashMap<String, Vec<String>>) {
     let trimmed = rest.trim().trim_end_matches(';').trim();
-    if let Some(after) = trimmed.strip_prefix("\"GenMsgCycleTime\" BO_ ") {
-        let mut p = after.split_whitespace();
-        if let (Some(id_s), Some(ms_s)) = (p.next(), p.next()) {
-            if let (Ok(raw_id), Ok(ms)) = (id_s.parse::<u32>(), ms_s.parse::<u32>()) {
-                if let Some(msg) = db.messages_by_id.get_mut(&(raw_id & 0x1FFF_FFFF)) {
-                    msg.cycle_time_ms = Some(ms);
+    let Some((attr_name, after_attr)) = extract_quoted_string(trimmed) else { return };
+    let after = after_attr.trim();
+
+    if attr_name == "BusType" {
+        if let Some((bt, _)) = extract_quoted_string(after) {
+            db.bus_type = Some(bt);
+        } else if !after.is_empty() {
+            db.bus_type = Some(after.to_string());
+        }
+        return;
+    }
+
+    if attr_name == "Baudrate" && !after.starts_with("BO_") && !after.starts_with("SG_") && !after.starts_with("BU_") {
+        if let Ok(b) = after.parse::<u32>() {
+            db.baudrate = Some(b);
+        }
+        return;
+    }
+
+    if let Some(bo_rest) = after.strip_prefix("BO_ ") {
+        let mut p = bo_rest.splitn(2, char::is_whitespace);
+        let Some(id_s) = p.next() else { return };
+        let Some(val_s) = p.next() else { return };
+        let Ok(raw_id) = id_s.parse::<u32>() else { return };
+        let val_s = val_s.trim();
+        let Some(msg) = db.messages_by_id.get_mut(&(raw_id & 0x1FFF_FFFF)) else { return };
+
+        match attr_name.as_str() {
+            "GenMsgCycleTime" => {
+                if let Ok(ms) = val_s.parse::<f64>() {
+                    msg.cycle_time_ms = Some(ms.round() as u32);
                 }
             }
-        }
-    } else if let Some(after) = trimmed.strip_prefix("\"VFrameFormat\" BO_ ") {
-        let mut p = after.split_whitespace();
-        if let (Some(id_s), Some(v_s)) = (p.next(), p.next()) {
-            if let (Ok(raw_id), Ok(v)) = (id_s.parse::<u32>(), v_s.parse::<u32>()) {
-                if v == 14 || v == 15 {
-                    if let Some(msg) = db.messages_by_id.get_mut(&(raw_id & 0x1FFF_FFFF)) {
+            "VFrameFormat" => {
+                if let Ok(v) = val_s.parse::<usize>() {
+                    let is_fd_enum = enum_defs
+                        .get("VFrameFormat")
+                        .and_then(|list| list.get(v))
+                        .map(|label| label.to_ascii_uppercase().contains("FD"))
+                        .unwrap_or(false);
+                    if v == 14 || v == 15 || is_fd_enum {
                         msg.is_fd = true;
                     }
                 }
+            }
+            "GenMsgSendType" => {
+                if let Some((s, _)) = extract_quoted_string(val_s) {
+                    msg.send_type = Some(s);
+                } else if let Ok(idx) = val_s.parse::<usize>() {
+                    if let Some(label) = enum_defs.get("GenMsgSendType").and_then(|l| l.get(idx)) {
+                        msg.send_type = Some(label.clone());
+                    } else {
+                        msg.send_type = Some(val_s.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(sg_rest) = after.strip_prefix("SG_ ") {
+        let mut p = sg_rest.splitn(3, char::is_whitespace);
+        let Some(id_s) = p.next() else { return };
+        let Some(sig_name) = p.next() else { return };
+        let Some(val_s) = p.next() else { return };
+        let Ok(raw_id) = id_s.parse::<u32>() else { return };
+        let Some(msg) = db.messages_by_id.get_mut(&(raw_id & 0x1FFF_FFFF)) else { return };
+        let Some(sig) = msg.signals.iter_mut().find(|s| s.name == sig_name) else { return };
+
+        if attr_name == "GenSigStartValue" {
+            if let Ok(raw_v) = val_s.trim().parse::<f64>() {
+                sig.initial_raw_value = Some(raw_v);
             }
         }
     }
@@ -512,7 +954,7 @@ mod tests {
     use super::*;
 
     const SAMPLE_DBC: &str = r#"
-VERSION ""
+VERSION "1.0"
 BU_: BMS VCU MCU
 
 BO_ 256 BMS_Status: 8 BMS
@@ -520,16 +962,54 @@ BO_ 256 BMS_Status: 8 BMS
  SG_ PackCurrent : 23|16@0- (0.1,-500) [-500|500] "A" VCU
  SG_ FaultLevel : 32|2@1+ (1,0) [0|3] "" VCU
 
+BO_ 263 BMS_Measure: 16 BMS
+ SG_ BMS_BattVolt_U7 : 88|14@0+ (0.1,0) [0|1638.3] "V" MCU,VCU
+ SG_ BMS_Measure_Checksum : 8|16@0+ (1,0) [0|65535] "" MCU
+ SG_ BMS_Measure_Counter : 16|8@0+ (1,0) [0|255] "" MCU
+
+CM_ "Vehicle CAN-FD Network";
+CM_ BU_ BMS "Battery Management System";
+CM_ BO_ 263 "High-voltage battery measurement frame";
+CM_ SG_ 263 BMS_BattVolt_U7 "Battery terminal voltage
+measured at U7";
+
 VAL_ 256 FaultLevel 0 "NoFault" 1 "Warning" 2 "Critical" 3 "Emergency" ;
+BA_DEF_ BO_ "GenMsgSendType" ENUM "Cyclic","Event","IfActive";
+BA_DEF_DEF_ "GenSigStartValue" 0;
+BA_ "BusType" "CAN FD";
 BA_ "GenMsgCycleTime" BO_ 256 20;
+BA_ "GenMsgSendType" BO_ 263 0;
+BA_ "VFrameFormat" BO_ 263 14;
+BA_ "GenSigStartValue" SG_ 263 BMS_BattVolt_U7 16382;
+SIG_GROUP_ 263 Grp_Measure 1 : BMS_Measure_Checksum BMS_Measure_Counter ;
 "#;
 
     #[test]
     fn test_dbc_parse_encode_decode_roundtrip() {
         let db = DbcDatabase::parse(SAMPLE_DBC).expect("parse dbc");
+        assert_eq!(db.version, "1.0");
+        assert_eq!(db.bus_type.as_deref(), Some("CAN FD"));
+        assert_eq!(db.comment, "Vehicle CAN-FD Network");
+        assert_eq!(
+            db.node_comments.get("BMS").map(String::as_str),
+            Some("Battery Management System")
+        );
+
         let msg = db.messages_by_id.get(&256).expect("msg 256");
         assert_eq!(msg.name, "BMS_Status");
         assert_eq!(msg.cycle_time_ms, Some(20));
+
+        let meas = db.messages_by_id.get(&263).expect("msg 263");
+        assert!(meas.is_fd);
+        assert_eq!(meas.send_type.as_deref(), Some("Cyclic"));
+        assert_eq!(meas.comment, "High-voltage battery measurement frame");
+        let volt = meas.signals.iter().find(|s| s.name == "BMS_BattVolt_U7").unwrap();
+        assert_eq!(volt.byte_order, ByteOrder::Motorola);
+        assert_eq!(volt.value_type, SignalValueType::Unsigned);
+        assert!((volt.initial_value - 1638.2).abs() < 1e-6);
+        assert!(volt.comment.contains("measured at U7"));
+        let chk = meas.signals.iter().find(|s| s.name == "BMS_Measure_Checksum").unwrap();
+        assert_eq!(chk.signal_group.as_deref(), Some("Grp_Measure"));
 
         let mut vals = HashMap::new();
         vals.insert("PackSOC".to_string(), 82.5);
