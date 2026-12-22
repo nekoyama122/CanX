@@ -1,8 +1,9 @@
-import React from "react";
-import { AlertTriangle, Cable, RefreshCw } from "lucide-react";
+import React, { useState } from "react";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { AlertTriangle, Cable, CheckCircle2, FolderOpen, RefreshCw, RotateCcw, XCircle } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
-import type { TopologyNode } from "../../types/canx";
+import type { HardwareScanResult, TopologyNode } from "../../types/canx";
 
 interface ChannelMappingPanelProps {
   nodeId?: string;
@@ -11,9 +12,13 @@ interface ChannelMappingPanelProps {
 export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
   const devices = useCanxStore((s) => s.devices);
+  const hardwareDiagnostics = useCanxStore((s) => s.hardwareDiagnostics);
   const virtualStats = useCanxStore((s) => s.virtualStats);
   const upsertNode = useCanxStore((s) => s.upsertNode);
+  const scanHardware = useCanxStore((s) => s.scanHardware);
+  const setVxlapiDllPath = useCanxStore((s) => s.setVxlapiDllPath);
   const pushToast = useCanxStore((s) => s.pushToast);
+  const [scanning, setScanning] = useState(false);
 
   const channelNodes = (project?.nodes ?? []).filter((n) => n.kind === "can_channel");
   const activeNode =
@@ -42,18 +47,79 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
     upsertNode(next);
   };
 
+  const reportScanToast = (res: HardwareScanResult | null) => {
+    if (!res) return;
+    const xl = res.vector_xl;
+    if (xl.driver_loaded && xl.real_device_count > 0) {
+      pushToast(
+        "success",
+        `扫描完成：检测到 ${xl.real_device_count} 台真实 Vector 硬件（${xl.total_xl_channels} 通道），驱动 ${xl.dll_version ?? "vxlapi64.dll"}`
+      );
+    } else if (xl.driver_loaded) {
+      pushToast(
+        "info",
+        `已加载 ${xl.dll_version ?? "vxlapi64.dll"}，未检测到已连接的物理设备（仅 Virtual VN1630 可用）`
+      );
+    } else {
+      pushToast(
+        "error",
+        xl.error ?? "未检测到 Vector XL 驱动 (vxlapi64.dll)，当前仅 Virtual VN1630 可用"
+      );
+    }
+  };
+
+  const handleScanHardware = async () => {
+    setScanning(true);
+    try {
+      const res = await scanHardware();
+      reportScanToast(res);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleBrowseVxlapiDll = async () => {
+    try {
+      const picked = await openFileDialog({
+        title: "选择 Vector XL 64 位驱动库 (vxlapi64.dll)",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Vector XL Driver (vxlapi64.dll)", extensions: ["dll"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      setScanning(true);
+      const res = await setVxlapiDllPath(picked);
+      reportScanToast(res);
+    } catch (e) {
+      pushToast("error", `打开文件选择框失败: ${String(e)}`);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleResetVxlapiDll = async () => {
+    setScanning(true);
+    try {
+      const res = await setVxlapiDllPath(null);
+      reportScanToast(res);
+    } finally {
+      setScanning(false);
+    }
+  };
+
   const handleDeviceChange = (serial: string) => {
     const dev = devices.find((d) => d.serial === serial);
     if (!dev) return;
+    const firstCh = dev.channels[0]?.channel_index ?? 1;
     updateCfg({
       mapping: {
         driver_kind: dev.kind,
         device_serial: dev.serial,
-        hardware_channel: 1,
+        hardware_channel: firstCh,
         is_virtual: dev.is_virtual,
       },
     });
-    pushToast("success", `已将 ${activeNode.name} 映射到 ${dev.model}`);
+    pushToast("success", `已将 ${activeNode.name} 映射到 ${dev.model} [${dev.serial}]`);
   };
 
   const currentDevice = devices.find((d) => d.serial === cfg.mapping.device_serial) ?? devices[0];
@@ -73,14 +139,8 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
             {cfg.mapping.is_virtual ? "虚拟通道" : "真实硬件"}
           </span>
         </div>
-        <button
-          className="btn btn-sm"
-          onClick={async () => {
-            await useCanxStore.getState().init();
-            pushToast("info", "已重新扫描可用硬件（Virtual VN1630 + Vector XL）");
-          }}
-        >
-          <RefreshCw size={12} /> 扫描硬件
+        <button className="btn btn-sm" disabled={scanning} onClick={handleScanHardware}>
+          <RefreshCw size={12} /> {scanning ? "扫描中..." : "扫描硬件"}
         </button>
       </div>
 
@@ -154,6 +214,101 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
           </span>
         </div>
       </div>
+
+      {/* Vector XL Driver Status & Diagnostics (visible even in no-console portable builds) */}
+      {hardwareDiagnostics && (
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {hardwareDiagnostics.driver_loaded ? (
+                <CheckCircle2 size={14} color="#167936" />
+              ) : (
+                <XCircle size={14} color="#c5221f" />
+              )}
+              <b>Vector XL 驱动状态</b>
+              <span
+                className={`pill ${
+                  hardwareDiagnostics.driver_loaded && hardwareDiagnostics.real_device_count > 0
+                    ? "pill-green"
+                    : hardwareDiagnostics.driver_loaded
+                    ? "pill-blue"
+                    : ""
+                }`}
+                style={
+                  !hardwareDiagnostics.driver_loaded
+                    ? { background: "#fce8e6", color: "#c5221f", borderColor: "#f6aea9" }
+                    : undefined
+                }
+              >
+                {hardwareDiagnostics.driver_loaded
+                  ? hardwareDiagnostics.real_device_count > 0
+                    ? `已就绪 · ${hardwareDiagnostics.real_device_count} 台硬件 / ${hardwareDiagnostics.total_xl_channels} 通道`
+                    : "驱动已加载 · 未发现物理设备"
+                  : "未加载 vxlapi64.dll"}
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button className="btn btn-sm" disabled={scanning} onClick={handleBrowseVxlapiDll}>
+                <FolderOpen size={12} /> 指定 vxlapi64.dll...
+              </button>
+              {hardwareDiagnostics.custom_dll_path && (
+                <button className="btn btn-sm" disabled={scanning} onClick={handleResetVxlapiDll}>
+                  <RotateCcw size={12} /> 恢复自动搜索
+                </button>
+              )}
+            </div>
+          </div>
+
+          {hardwareDiagnostics.dll_path && (
+            <div style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-secondary)", wordBreak: "break-all" }}>
+              驱动路径: <b style={{ color: "var(--text-primary)" }}>{hardwareDiagnostics.dll_path}</b>
+              {hardwareDiagnostics.dll_version ? ` (${hardwareDiagnostics.dll_version})` : ""}
+            </div>
+          )}
+
+          {hardwareDiagnostics.error && (
+            <div
+              style={{
+                background: "#fce8e6",
+                border: "1px solid #f6aea9",
+                color: "#a50e0e",
+                borderRadius: 3,
+                padding: "6px 8px",
+                fontSize: 11.5,
+                lineHeight: 1.5,
+              }}
+            >
+              {hardwareDiagnostics.error}
+            </div>
+          )}
+
+          <details style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+            <summary style={{ cursor: "pointer", userSelect: "none" }}>
+              查看驱动搜索与诊断详情（已检查 {hardwareDiagnostics.tried_paths.length} 项）
+            </summary>
+            <div
+              style={{
+                marginTop: 6,
+                maxHeight: 140,
+                overflowY: "auto",
+                background: "#f7f8fa",
+                border: "1px solid var(--border-subtle)",
+                borderRadius: 3,
+                padding: "6px 8px",
+                fontFamily: "var(--font-mono)",
+                fontSize: 10.5,
+                lineHeight: 1.5,
+              }}
+            >
+              {hardwareDiagnostics.tried_paths.map((line, i) => (
+                <div key={i} style={{ wordBreak: "break-all" }}>
+                  {line}
+                </div>
+              ))}
+            </div>
+          </details>
+        </div>
+      )}
 
       {!cfg.mapping.is_virtual && (
         <div className="card" style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>

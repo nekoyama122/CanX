@@ -326,6 +326,22 @@ export interface DetectedDevice {
   channels: ChannelCapability[];
 }
 
+export interface VectorXlDiagnostics {
+  driver_loaded: boolean;
+  dll_path?: string | null;
+  dll_version?: string | null;
+  real_device_count: number;
+  total_xl_channels: number;
+  custom_dll_path?: string | null;
+  error?: string | null;
+  tried_paths: string[];
+}
+
+export interface HardwareScanResult {
+  devices: DetectedDevice[];
+  vector_xl: VectorXlDiagnostics;
+}
+
 export interface ChannelRuntimeStats {
   channel_index: number;
   active: boolean;

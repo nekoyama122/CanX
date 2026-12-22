@@ -6,7 +6,7 @@ use canx_core::{
     CanFrame, CanxProject, MeasurementState, NodeLogEvent, ReplayStatusEvent, SysVarDef,
     SysVarValue, TopologyEdge, TopologyNode,
 };
-use canx_hal::{ChannelRuntimeStats, DetectedDevice};
+use canx_hal::{ChannelRuntimeStats, DetectedDevice, HardwareScanResult};
 use canx_mcp::start_mcp_server;
 use canx_storage::{FixedTraceRow, ScopeSeriesWindow, TracePage, TraceQuery};
 use engine::{
@@ -248,6 +248,19 @@ async fn stop_measurement(app: AppHandle, state: State<'_, AppState>) -> Result<
 #[tauri::command]
 fn list_hardware_devices(state: State<AppState>) -> Vec<DetectedDevice> {
     state.engine.list_hardware_devices()
+}
+
+#[tauri::command]
+fn scan_hardware_devices(state: State<AppState>) -> HardwareScanResult {
+    state.engine.scan_hardware_devices()
+}
+
+#[tauri::command]
+fn set_vxlapi_dll_path(
+    state: State<AppState>,
+    path: Option<String>,
+) -> Result<HardwareScanResult, String> {
+    state.engine.set_vxlapi_dll_path(path)
 }
 
 #[tauri::command]
@@ -666,6 +679,8 @@ pub fn run() {
             start_measurement,
             stop_measurement,
             list_hardware_devices,
+            scan_hardware_devices,
+            set_vxlapi_dll_path,
             get_virtual_channel_stats,
             inject_virtual_error,
             send_manual_frame,

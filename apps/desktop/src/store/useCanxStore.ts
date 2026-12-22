@@ -5,6 +5,7 @@ import type {
   CanxProject,
   ChannelRuntimeStats,
   DetectedDevice,
+  HardwareScanResult,
   MeasurementState,
   NodeLogEvent,
   RecentProjectEntry,
@@ -12,6 +13,7 @@ import type {
   SysVarDef,
   TopologyEdge,
   TopologyNode,
+  VectorXlDiagnostics,
 } from "../types/canx";
 
 export type TerminalDockPosition = "right" | "bottom" | "left" | "hidden";
@@ -35,6 +37,7 @@ interface CanxStore {
   terminalDock: TerminalDockPosition;
 
   devices: DetectedDevice[];
+  hardwareDiagnostics: VectorXlDiagnostics | null;
   virtualStats: ChannelRuntimeStats[];
   sysvars: SysVarDef[];
   replays: ReplayStatusEvent[];
@@ -42,6 +45,8 @@ interface CanxStore {
   toasts: ToastNotice[];
 
   init: () => Promise<() => void>;
+  scanHardware: () => Promise<HardwareScanResult | null>;
+  setVxlapiDllPath: (path: string | null) => Promise<HardwareScanResult | null>;
   refreshWorkspace: () => Promise<void>;
   refreshRuntime: () => Promise<void>;
   createProject: (parentDir: string, name: string, description: string, template: string) => Promise<boolean>;
@@ -86,6 +91,7 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
   terminalDock: "right", // Default docked on the right as requested
 
   devices: [],
+  hardwareDiagnostics: null,
   virtualStats: [],
   sysvars: [],
   replays: [],
@@ -123,11 +129,33 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     }
   },
 
+  scanHardware: async () => {
+    try {
+      const res = await api.scanHardwareDevices();
+      set({ devices: res.devices, hardwareDiagnostics: res.vector_xl });
+      return res;
+    } catch (e) {
+      get().pushToast("error", `硬件扫描调用失败: ${String(e)}`);
+      return null;
+    }
+  },
+
+  setVxlapiDllPath: async (path) => {
+    try {
+      const res = await api.setVxlapiDllPath(path);
+      set({ devices: res.devices, hardwareDiagnostics: res.vector_xl });
+      return res;
+    } catch (e) {
+      get().pushToast("error", `设置 vxlapi64.dll 路径失败: ${String(e)}`);
+      return null;
+    }
+  },
+
   init: async () => {
     try {
       const info = await api.getWorkspaceInfo();
-      const [devices, sysvars, replays] = await Promise.all([
-        api.listHardwareDevices(),
+      const [hwScan, sysvars, replays] = await Promise.all([
+        api.scanHardwareDevices(),
         api.listSysvars(),
         api.listReplayStatuses(),
       ]);
@@ -139,7 +167,8 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
         measurementState: info.state,
         mcpUrl: info.mcp_url,
         safeModeUnlocked: info.safe_mode_unlocked,
-        devices,
+        devices: hwScan.devices,
+        hardwareDiagnostics: hwScan.vector_xl,
         sysvars,
         replays,
       });

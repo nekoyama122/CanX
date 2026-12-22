@@ -7,6 +7,7 @@ import type {
   DbcMessageSummary,
   DetectedDevice,
   FixedTraceRow,
+  HardwareScanResult,
   MeasurementState,
   NodeLogEvent,
   RecentProjectEntry,
@@ -70,6 +71,9 @@ export const api = {
   stopMeasurement: () => invoke<MeasurementState>("stop_measurement"),
 
   listHardwareDevices: () => invoke<DetectedDevice[]>("list_hardware_devices"),
+  scanHardwareDevices: () => invoke<HardwareScanResult>("scan_hardware_devices"),
+  setVxlapiDllPath: (path: string | null) =>
+    invoke<HardwareScanResult>("set_vxlapi_dll_path", { path }),
   getVirtualChannelStats: () => invoke<ChannelRuntimeStats[]>("get_virtual_channel_stats"),
   injectVirtualError: (hwChannel: number, busId: string) =>
     invoke<void>("inject_virtual_error", { hwChannel, busId }),

@@ -1,13 +1,15 @@
 use crate::driver::{
     CanDriver, ChannelBitTiming, ChannelCapability, ChannelRuntimeStats, DetectedDevice, HalError,
+    HardwareScanResult, VectorXlDiagnostics,
 };
 use canx_core::{CanFrame, FrameDirection, HardwareKind};
 use libloading::{Library, Symbol};
-use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_char, CStr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // ============================================================================
 // Vector XL Driver Library (`vxlapi64.dll`) Exact 64-bit Windows C ABI
@@ -445,11 +447,226 @@ pub fn build_canfd_conf(timing: &ChannelBitTiming) -> XlCanFdConf {
 }
 
 // ============================================================================
-// Dynamically Loaded `vxlapi64.dll` API Table
+// Dynamically Loaded `vxlapi64.dll` Discovery & API Table
 // ============================================================================
+
+static CUSTOM_VXLAPI_PATH: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn custom_vxlapi_lock() -> &'static RwLock<Option<String>> {
+    CUSTOM_VXLAPI_PATH.get_or_init(|| RwLock::new(None))
+}
+
+/// Set or clear an explicit `vxlapi64.dll` file (or folder) override path.
+pub fn set_custom_vxlapi_path(path: Option<String>) {
+    let cleaned = path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    *custom_vxlapi_lock().write() = cleaned;
+}
+
+/// Read the currently configured custom `vxlapi64.dll` override path, if any.
+pub fn get_custom_vxlapi_path() -> Option<String> {
+    custom_vxlapi_lock().read().clone()
+}
+
+fn normalize_dll_candidate(raw: &str) -> String {
+    let p = Path::new(raw.trim());
+    if p.is_dir() {
+        p.join("vxlapi64.dll").to_string_lossy().to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn push_unique_candidate(out: &mut Vec<String>, seen: &mut HashSet<String>, candidate: String) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = trimmed.to_ascii_lowercase().replace('/', "\\");
+    if seen.insert(key) {
+        out.push(trimmed.to_string());
+    }
+}
+
+/// Bounded shallow scan for `vxlapi64.dll` inside Vector installation trees.
+fn scan_dir_for_vxlapi64(root: &Path, max_depth: usize, found: &mut Vec<PathBuf>) {
+    if max_depth == 0 || !root.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_file() {
+            if name.eq_ignore_ascii_case("vxlapi64.dll") {
+                found.push(path);
+            }
+        } else if path.is_dir() {
+            // Skip obviously unrelated huge directories
+            let lower = name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "doc" | "docs" | "help" | "samples" | "demo" | "demos" | "logs" | "cache") {
+                continue;
+            }
+            subdirs.push(path);
+        }
+    }
+    // Sort descending so newer versioned directories (e.g. CANoe 17 before CANoe 11, XL Driver 20.x before 10.x) come first
+    subdirs.sort_by(|a, b| b.to_string_lossy().to_ascii_lowercase().cmp(&a.to_string_lossy().to_ascii_lowercase()));
+    for sub in subdirs {
+        scan_dir_for_vxlapi64(&sub, max_depth - 1, found);
+    }
+}
+
+/// Discover all candidate `vxlapi64.dll` locations in priority order.
+pub fn discover_vxlapi64_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    // 1. Explicit UI / config override
+    if let Some(custom) = get_custom_vxlapi_path() {
+        push_unique_candidate(&mut out, &mut seen, normalize_dll_candidate(&custom));
+    }
+
+    // 2. Environment variable override
+    if let Ok(env_path) = std::env::var("CANX_VXLAPI64_PATH") {
+        if !env_path.trim().is_empty() {
+            push_unique_candidate(&mut out, &mut seen, normalize_dll_candidate(&env_path));
+        }
+    }
+
+    // 3. Portable executable-adjacent locations
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            push_unique_candidate(&mut out, &mut seen, dir.join("vxlapi64.dll").to_string_lossy().to_string());
+            push_unique_candidate(&mut out, &mut seen, dir.join("drivers").join("vxlapi64.dll").to_string_lossy().to_string());
+            push_unique_candidate(&mut out, &mut seen, dir.join("bin").join("vxlapi64.dll").to_string_lossy().to_string());
+        }
+    }
+
+    // 4. Default OS DLL search path (PATH / KnownDLLs / System32)
+    push_unique_candidate(&mut out, &mut seen, "vxlapi64.dll".to_string());
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    push_unique_candidate(
+        &mut out,
+        &mut seen,
+        Path::new(&sys_root).join("System32").join("vxlapi64.dll").to_string_lossy().to_string(),
+    );
+
+    // 5. Well-known Vector Platform Manager, Vector XL Driver Library & Hardware Manager paths
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+    let public = std::env::var("PUBLIC").unwrap_or_else(|_| r"C:\Users\Public".to_string());
+    let common_pf = std::env::var("CommonProgramFiles").unwrap_or_else(|_| r"C:\Program Files\Common Files".to_string());
+    let common_pf86 = std::env::var("CommonProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)\Common Files".to_string());
+    let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+
+    let well_known = [
+        // Vector Platform Manager (standard on CANoe 11/16/17 + Vector Hardware Manager setups)
+        Path::new(&pf86).join(r"Vector Platform Manager\VtpDrivers\Common\vxlapi64.dll"),
+        Path::new(&pf).join(r"Vector Platform Manager\VtpDrivers\Common\vxlapi64.dll"),
+        // Vector XL Driver Library
+        Path::new(&pf).join(r"Vector XL Driver Library\bin\vxlapi64.dll"),
+        Path::new(&pf86).join(r"Vector XL Driver Library\bin\vxlapi64.dll"),
+        Path::new(&public).join(r"Documents\Vector\XL Driver Library\bin\vxlapi64.dll"),
+        // Vector Hardware Manager / Driver Setup
+        Path::new(&pf).join(r"Vector Hardware Manager\vxlapi64.dll"),
+        Path::new(&pf).join(r"Vector Hardware Manager\bin\vxlapi64.dll"),
+        Path::new(&pf86).join(r"Vector Hardware Manager\vxlapi64.dll"),
+        Path::new(&pf86).join(r"Vector Hardware Manager\bin\vxlapi64.dll"),
+        Path::new(&pf).join(r"Vector Driver Setup\vxlapi64.dll"),
+        Path::new(&pf86).join(r"Vector Driver Setup\vxlapi64.dll"),
+        Path::new(&common_pf).join(r"Vector\vxlapi64.dll"),
+        Path::new(&common_pf86).join(r"Vector\vxlapi64.dll"),
+    ];
+    for p in well_known {
+        push_unique_candidate(&mut out, &mut seen, p.to_string_lossy().to_string());
+    }
+
+    // 6. Bounded scan of Vector* installation folders (catches versioned XL Driver Library,
+    //    Vector CANoe 17/16/11\Exec64, Vector CANalyzer, Vector Platform Manager, etc.)
+    let mut scan_roots: Vec<PathBuf> = vec![
+        PathBuf::from(&public).join(r"Documents\Vector"),
+        PathBuf::from(&common_pf).join("Vector"),
+        PathBuf::from(&common_pf86).join("Vector"),
+        PathBuf::from(&program_data).join("Vector"),
+    ];
+
+    let mut pf_bases = vec![PathBuf::from(&pf), PathBuf::from(&pf86)];
+    for extra in [
+        r"D:\Program Files",
+        r"D:\Program Files (x86)",
+        r"E:\Program Files",
+        r"E:\Program Files (x86)",
+    ] {
+        let ep = PathBuf::from(extra);
+        if ep.is_dir() {
+            pf_bases.push(ep);
+        }
+    }
+
+    for base in pf_bases {
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            let mut vector_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_ascii_lowercase().contains("vector"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            vector_dirs.sort_by(|a, b| {
+                b.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .cmp(&a.to_string_lossy().to_ascii_lowercase())
+            });
+            scan_roots.extend(vector_dirs);
+        }
+    }
+
+    let mut discovered: Vec<PathBuf> = Vec::new();
+    for root in scan_roots {
+        if root.is_dir() {
+            scan_dir_for_vxlapi64(&root, 4, &mut discovered);
+        }
+    }
+    for p in discovered {
+        push_unique_candidate(&mut out, &mut seen, p.to_string_lossy().to_string());
+    }
+
+    out
+}
+
+/// Load a DLL from an absolute path using `LOAD_WITH_ALTERED_SEARCH_PATH` on Windows
+/// so dependent sibling DLLs inside the Vector folder (e.g. `VtpDrivers\Common\`) resolve cleanly.
+fn load_library_smart(path: &str) -> Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        let p = Path::new(path);
+        if p.is_absolute() {
+            const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+            if let Ok(win_lib) = unsafe {
+                libloading::os::windows::Library::load_with_flags(
+                    path,
+                    LOAD_WITH_ALTERED_SEARCH_PATH,
+                )
+            } {
+                return Ok(Library::from(win_lib));
+            }
+        }
+    }
+    unsafe { Library::new(path) }
+}
 
 struct VectorXlApi {
     _lib: Library,
+    loaded_path: String,
     xl_open_driver: FnXlOpenDriver,
     xl_close_driver: FnXlCloseDriver,
     xl_get_error_string: Option<FnXlGetErrorString>,
@@ -472,30 +689,13 @@ unsafe impl Send for VectorXlApi {}
 unsafe impl Sync for VectorXlApi {}
 
 impl VectorXlApi {
-    fn load() -> Result<Arc<Self>, HalError> {
-        let dll_candidates = [
-            "vxlapi64.dll",
-            r"C:\Windows\System32\vxlapi64.dll",
-            r"C:\Program Files\Vector XL Driver Library\bin\vxlapi64.dll",
-            r"C:\Users\Public\Documents\Vector\XL Driver Library\bin\vxlapi64.dll",
-        ];
-
-        let lib = dll_candidates
-            .iter()
-            .find_map(|p| unsafe { Library::new(p).ok() })
-            .ok_or_else(|| {
-                HalError::DriverNotFound(
-                    "未检测到 Vector XL 驱动 (vxlapi64.dll)。请先安装 Vector Driver Setup 或切换为内置虚拟 VN1630。"
-                        .to_string(),
-                )
-            })?;
-
+    fn from_library(lib: Library, loaded_path: String) -> Result<Arc<Self>, HalError> {
         unsafe {
             let get_req = |name: &[u8]| -> Result<*const (), HalError> {
                 let sym: Symbol<*const ()> = lib.get(name).map_err(|e| {
                     HalError::DriverNotFound(format!(
                         "vxlapi64.dll 缺少符号 {}: {}",
-                        String::from_utf8_lossy(name),
+                        String::from_utf8_lossy(name).trim_end_matches('\0'),
                         e
                     ))
                 })?;
@@ -546,6 +746,7 @@ impl VectorXlApi {
 
             Ok(Arc::new(Self {
                 _lib: lib,
+                loaded_path,
                 xl_open_driver,
                 xl_close_driver,
                 xl_get_error_string,
@@ -564,6 +765,74 @@ impl VectorXlApi {
                 xl_can_receive,
             }))
         }
+    }
+
+    /// Load all loadable `vxlapi64.dll` candidates in priority order along with detailed lookup traces.
+    fn load_candidates() -> (Vec<Arc<Self>>, Vec<String>) {
+        let candidates = discover_vxlapi64_candidates();
+        let mut loaded = Vec::new();
+        let mut tried = Vec::new();
+
+        for path in candidates {
+            let is_bare = path == "vxlapi64.dll";
+            if !is_bare && !Path::new(&path).exists() {
+                tried.push(format!("{} (不存在)", path));
+                continue;
+            }
+            match load_library_smart(&path) {
+                Ok(lib) => match Self::from_library(lib, path.clone()) {
+                    Ok(api) => {
+                        tried.push(format!("{} (DLL 加载成功)", path));
+                        loaded.push(api);
+                    }
+                    Err(e) => {
+                        tried.push(format!("{} (符号校验失败: {})", path, e));
+                    }
+                },
+                Err(e) => {
+                    if is_bare {
+                        tried.push(format!("{} (系统 PATH 未找到: {})", path, e));
+                    } else {
+                        tried.push(format!("{} (加载失败: {})", path, e));
+                    }
+                }
+            }
+        }
+
+        (loaded, tried)
+    }
+
+    /// Load the first working `vxlapi64.dll` (verifying symbols, and preferring one whose `xlOpenDriver` succeeds).
+    fn load() -> Result<Arc<Self>, HalError> {
+        let (candidates, tried) = Self::load_candidates();
+        if candidates.is_empty() {
+            return Err(HalError::DriverNotFound(format!(
+                "未检测到 Vector XL 驱动 (vxlapi64.dll)。已搜索 {} 个位置（含 Vector Platform Manager / XL Driver Library / System32），请安装 Vector 驱动或在通道映射界面手动指定 vxlapi64.dll 路径。",
+                tried.len()
+            )));
+        }
+
+        let mut last_err: Option<String> = None;
+        for api in &candidates {
+            let st = unsafe { (api.xl_open_driver)() };
+            if st == XL_SUCCESS {
+                unsafe {
+                    let _ = (api.xl_close_driver)();
+                }
+                return Ok(api.clone());
+            } else {
+                last_err = Some(format!(
+                    "{}: xlOpenDriver 失败 ({})",
+                    api.loaded_path,
+                    api.err_text(st)
+                ));
+            }
+        }
+
+        Err(HalError::ApiError {
+            code: -1,
+            msg: last_err.unwrap_or_else(|| "所有候选 vxlapi64.dll 均无法打开驱动".to_string()),
+        })
     }
 
     fn err_text(&self, status: XlStatus) -> String {
@@ -649,92 +918,154 @@ fn query_driver_channels(api: &VectorXlApi) -> Result<(u32, Vec<EnumeratedXlChan
 pub struct VectorXlProbe;
 
 impl VectorXlProbe {
-    pub fn detect_devices() -> Vec<DetectedDevice> {
-        let api = match VectorXlApi::load() {
-            Ok(a) => a,
-            Err(_) => {
-                tracing::info!(
-                    "Vector XL driver (vxlapi64.dll) not installed; real VN1630 unavailable, Virtual VN1630 ready."
+    pub fn detect_with_diagnostics() -> (Vec<DetectedDevice>, VectorXlDiagnostics) {
+        let custom_dll_path = get_custom_vxlapi_path();
+        let (candidates, mut tried_paths) = VectorXlApi::load_candidates();
+
+        if candidates.is_empty() {
+            let msg = format!(
+                "未检测到 Vector XL 驱动 (vxlapi64.dll)，已检查 {} 个候选路径（含 System32、Vector Platform Manager、XL Driver Library、CANoe 等目录）。可在通道映射界面手动指定 vxlapi64.dll，或切换使用内置 Virtual VN1630。",
+                tried_paths.len()
+            );
+            tracing::info!("{}", msg);
+            return (
+                Vec::new(),
+                VectorXlDiagnostics {
+                    driver_loaded: false,
+                    dll_path: None,
+                    dll_version: None,
+                    real_device_count: 0,
+                    total_xl_channels: 0,
+                    custom_dll_path,
+                    error: Some(msg),
+                    tried_paths,
+                },
+            );
+        }
+
+        let mut last_error: Option<String> = None;
+        let mut last_dll_path: Option<String> = None;
+
+        for api in candidates {
+            last_dll_path = Some(api.loaded_path.clone());
+            let st = unsafe { (api.xl_open_driver)() };
+            if st != XL_SUCCESS {
+                let err = format!(
+                    "{}: xlOpenDriver 失败 — {}",
+                    api.loaded_path,
+                    api.err_text(st)
                 );
-                return Vec::new();
+                tracing::warn!("{}", err);
+                tried_paths.push(format!("{} (xlOpenDriver 失败: {})", api.loaded_path, api.err_text(st)));
+                last_error = Some(err);
+                continue;
             }
-        };
 
-        let st = unsafe { (api.xl_open_driver)() };
-        if st != XL_SUCCESS {
-            tracing::warn!("vxlapi64.dll xlOpenDriver failed: {}", api.err_text(st));
-            return Vec::new();
-        }
-
-        let res = query_driver_channels(&api);
-        unsafe {
-            let _ = (api.xl_close_driver)();
-        }
-
-        let (dll_ver, channels) = match res {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("Vector XL channel enumeration failed: {}", e);
-                return Vec::new();
+            let res = query_driver_channels(&api);
+            unsafe {
+                let _ = (api.xl_close_driver)();
             }
-        };
 
-        let ver_str = format!(
-            "vxlapi64.dll ({}.{}.{})",
-            (dll_ver >> 24) & 0xFF,
-            (dll_ver >> 16) & 0xFF,
-            dll_ver & 0xFFFF
-        );
+            let (dll_ver, channels) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = format!("{}: 枚举通道失败 — {}", api.loaded_path, e);
+                    tracing::warn!("{}", err);
+                    tried_paths.push(format!("{} (xlGetDriverConfig 失败: {})", api.loaded_path, e));
+                    last_error = Some(err);
+                    continue;
+                }
+            };
 
-        // Group channels by (serial, hw_type, hw_index)
-        let mut grouped: BTreeMap<(String, u8, u8), Vec<EnumeratedXlChannel>> = BTreeMap::new();
-        for ch in channels {
-            grouped
-                .entry((ch.serial.clone(), ch.hw_type, ch.hw_index))
-                .or_default()
-                .push(ch);
+            let ver_str = format!(
+                "vxlapi64.dll ({}.{}.{})",
+                (dll_ver >> 24) & 0xFF,
+                (dll_ver >> 16) & 0xFF,
+                dll_ver & 0xFFFF
+            );
+            let total_xl_channels = channels.len();
+
+            // Group channels by (serial, hw_type, hw_index)
+            let mut grouped: BTreeMap<(String, u8, u8), Vec<EnumeratedXlChannel>> = BTreeMap::new();
+            for ch in channels {
+                grouped
+                    .entry((ch.serial.clone(), ch.hw_type, ch.hw_index))
+                    .or_default()
+                    .push(ch);
+            }
+
+            let mut devices = Vec::new();
+            for ((serial, _hw_type, _hw_index), mut chs) in grouped {
+                chs.sort_by_key(|c| c.hw_channel_1based);
+                let first = &chs[0];
+                let caps: Vec<ChannelCapability> = chs
+                    .iter()
+                    .map(|c| {
+                        let fd_tag = if c.supports_can_fd { "CAN-FD" } else { "CAN 2.0" };
+                        let trcv_suffix = if c.transceiver_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", c.transceiver_name)
+                        };
+                        ChannelCapability {
+                            channel_index: c.hw_channel_1based,
+                            label: format!("CH{} ({}{})", c.hw_channel_1based, fd_tag, trcv_suffix),
+                            supports_can: true,
+                            supports_can_fd: c.supports_can_fd,
+                            max_bitrate: 1_000_000,
+                            max_data_bitrate: if c.supports_can_fd { 8_000_000 } else { 1_000_000 },
+                        }
+                    })
+                    .collect();
+
+                devices.push(DetectedDevice {
+                    kind: HardwareKind::VectorVn1630,
+                    model: first.model.clone(),
+                    serial,
+                    is_virtual: false, // Exposed as real Vector XL driver target (even for Vector Virtual CAN)
+                    driver_version: ver_str.clone(),
+                    channels: caps,
+                });
+            }
+
+            tracing::info!(
+                "Vector XL enumeration found {} device(s) ({} CAN ch) via {} [{}]",
+                devices.len(),
+                total_xl_channels,
+                ver_str,
+                api.loaded_path
+            );
+
+            let diag = VectorXlDiagnostics {
+                driver_loaded: true,
+                dll_path: Some(api.loaded_path.clone()),
+                dll_version: Some(ver_str),
+                real_device_count: devices.len(),
+                total_xl_channels,
+                custom_dll_path,
+                error: None,
+                tried_paths,
+            };
+            return (devices, diag);
         }
 
-        let mut devices = Vec::new();
-        for ((serial, _hw_type, _hw_index), mut chs) in grouped {
-            chs.sort_by_key(|c| c.hw_channel_1based);
-            let first = &chs[0];
-            let caps: Vec<ChannelCapability> = chs
-                .iter()
-                .map(|c| {
-                    let fd_tag = if c.supports_can_fd { "CAN-FD" } else { "CAN 2.0" };
-                    let trcv_suffix = if c.transceiver_name.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {}", c.transceiver_name)
-                    };
-                    ChannelCapability {
-                        channel_index: c.hw_channel_1based,
-                        label: format!("CH{} ({}{})", c.hw_channel_1based, fd_tag, trcv_suffix),
-                        supports_can: true,
-                        supports_can_fd: c.supports_can_fd,
-                        max_bitrate: 1_000_000,
-                        max_data_bitrate: if c.supports_can_fd { 8_000_000 } else { 1_000_000 },
-                    }
-                })
-                .collect();
+        (
+            Vec::new(),
+            VectorXlDiagnostics {
+                driver_loaded: false,
+                dll_path: last_dll_path,
+                dll_version: None,
+                real_device_count: 0,
+                total_xl_channels: 0,
+                custom_dll_path,
+                error: last_error.or_else(|| Some("Vector XL 驱动初始化失败".to_string())),
+                tried_paths,
+            },
+        )
+    }
 
-            devices.push(DetectedDevice {
-                kind: HardwareKind::VectorVn1630,
-                model: first.model.clone(),
-                serial,
-                is_virtual: false, // Exposed as real Vector XL driver target (even for Vector Virtual CAN)
-                driver_version: ver_str.clone(),
-                channels: caps,
-            });
-        }
-
-        tracing::info!(
-            "Vector XL enumeration found {} device(s) via {}",
-            devices.len(),
-            ver_str
-        );
-        devices
+    pub fn detect_devices() -> Vec<DetectedDevice> {
+        Self::detect_with_diagnostics().0
     }
 }
 
@@ -947,13 +1278,14 @@ impl VectorXlChannelSession {
         }
 
         tracing::info!(
-            "Activated Vector XL {} CH{} (mask=0x{:X}, mode={}, silent={}, bus={})",
+            "Activated Vector XL {} CH{} (mask=0x{:X}, mode={}, silent={}, bus={}, dll={})",
             target.serial,
             target.hw_channel_1based,
             target.channel_mask,
             if use_fd { "CAN-FD V4" } else { "CAN 2.0 V3" },
             silent,
-            bus_id
+            bus_id,
+            api.loaded_path
         );
 
         Ok(Arc::new(Self {
@@ -1427,11 +1759,17 @@ impl CanDriver for VectorVn1630Driver {
     }
 }
 
+/// Scan all available devices and return detailed Vector XL driver diagnostics.
+pub fn scan_all_hardware() -> HardwareScanResult {
+    let mut devices = vec![crate::VirtualVn1630Driver::new("VN1630-VIRT-0001").info()];
+    let (xl_devices, vector_xl) = VectorXlProbe::detect_with_diagnostics();
+    devices.extend(xl_devices);
+    HardwareScanResult { devices, vector_xl }
+}
+
 /// Enumerate all available devices: always includes built-in Virtual VN1630 plus any detected real hardware.
 pub fn enumerate_all_devices() -> Vec<DetectedDevice> {
-    let mut list = vec![crate::VirtualVn1630Driver::new("VN1630-VIRT-0001").info()];
-    list.extend(VectorXlProbe::detect_devices());
-    list
+    scan_all_hardware().devices
 }
 
 #[cfg(test)]
@@ -1480,5 +1818,32 @@ mod tests {
         assert_eq!(dlc_to_len(len_to_dlc(12, true), true), 12);
         assert_eq!(dlc_to_len(len_to_dlc(64, true), true), 64);
         assert_eq!(dlc_to_len(len_to_dlc(8, false), false), 8);
+    }
+
+    #[test]
+    fn test_vxlapi64_candidate_discovery_and_override() {
+        set_custom_vxlapi_path(None);
+        let list = discover_vxlapi64_candidates();
+        assert!(
+            list.iter().any(|p| p
+                .to_ascii_lowercase()
+                .contains(r"vector platform manager\vtpdrivers\common\vxlapi64.dll")),
+            "Must include Vector Platform Manager VtpDrivers\\Common\\vxlapi64.dll, got: {:?}",
+            list
+        );
+        assert!(list.iter().any(|p| p == "vxlapi64.dll"));
+
+        let custom = r"D:\CustomVector\vxlapi64.dll";
+        set_custom_vxlapi_path(Some(custom.to_string()));
+        let with_custom = discover_vxlapi64_candidates();
+        assert_eq!(with_custom.first().map(|s| s.as_str()), Some(custom));
+        set_custom_vxlapi_path(None);
+
+        let scan = scan_all_hardware();
+        assert!(
+            scan.devices.iter().any(|d| d.is_virtual && d.serial == "VN1630-VIRT-0001"),
+            "Built-in Virtual VN1630 must always be present"
+        );
+        assert!(!scan.vector_xl.tried_paths.is_empty());
     }
 }

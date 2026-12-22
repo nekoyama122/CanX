@@ -5,8 +5,9 @@ use canx_core::{
     TopologyNode,
 };
 use canx_hal::{
-    enumerate_all_devices, CanDriver, ChannelBitTiming, ChannelRuntimeStats, DetectedDevice,
-    VectorXlChannelSession, VirtualVn1630Driver,
+    enumerate_all_devices, scan_all_hardware, set_custom_vxlapi_path, CanDriver, ChannelBitTiming,
+    ChannelRuntimeStats, DetectedDevice, HardwareScanResult, VectorXlChannelSession,
+    VirtualVn1630Driver,
 };
 use canx_mcp::{BoxFuture, McpBackend};
 use canx_pybridge::{
@@ -92,6 +93,11 @@ pub struct CanxEngine {
 
 impl CanxEngine {
     pub fn new(project_root: PathBuf, sdk_root: PathBuf) -> Arc<Self> {
+        // Restore user-configured Vector XL DLL override (if any) before any hardware scans
+        if let Some(saved_dll) = load_hardware_settings_file().vxlapi64_path {
+            set_custom_vxlapi_path(Some(saved_dll));
+        }
+
         let project = load_project_or_default(&project_root);
         let sysvars = Arc::new(SysVarStore::new());
         load_sysvars_file(&project_root, &sysvars);
@@ -1612,6 +1618,68 @@ impl CanxEngine {
         enumerate_all_devices()
     }
 
+    pub fn scan_hardware_devices(&self) -> HardwareScanResult {
+        let scan = scan_all_hardware();
+        let diag = &scan.vector_xl;
+
+        if diag.driver_loaded {
+            let dll = diag.dll_path.as_deref().unwrap_or("vxlapi64.dll");
+            let ver = diag.dll_version.as_deref().unwrap_or("vxlapi64.dll");
+            if diag.real_device_count > 0 {
+                self.push_log(
+                    "hardware",
+                    "info",
+                    format!(
+                        "硬件扫描成功：检测到 {} 台真实 Vector 硬件（共 {} 个 CAN 通道），已加载 {} [{}]",
+                        diag.real_device_count, diag.total_xl_channels, ver, dll
+                    ),
+                );
+            } else {
+                self.push_log(
+                    "hardware",
+                    "warn",
+                    format!(
+                        "已加载 {} [{}]，但未检测到已连接的物理 Vector 硬件（当前仅内置 Virtual VN1630 可用）",
+                        ver, dll
+                    ),
+                );
+            }
+        } else {
+            let err = diag
+                .error
+                .as_deref()
+                .unwrap_or("未检测到 Vector XL 驱动 (vxlapi64.dll)");
+            self.push_log("hardware", "warn", format!("硬件扫描（Vector XL）未就绪：{}", err));
+        }
+
+        write_hardware_probe_log(&scan);
+        scan
+    }
+
+    pub fn set_vxlapi_dll_path(&self, path: Option<String>) -> Result<HardwareScanResult, String> {
+        let normalized = match path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let p = PathBuf::from(&raw);
+                let target = if p.is_dir() {
+                    p.join("vxlapi64.dll")
+                } else {
+                    p
+                };
+                if !target.exists() {
+                    return Err(format!("指定的驱动文件不存在：{}", target.display()));
+                }
+                Some(target.to_string_lossy().to_string())
+            }
+            None => None,
+        };
+
+        save_hardware_settings_file(&HardwareSettings {
+            vxlapi64_path: normalized.clone(),
+        });
+        set_custom_vxlapi_path(normalized);
+        Ok(self.scan_hardware_devices())
+    }
+
     pub fn virtual_channel_stats(&self) -> Vec<ChannelRuntimeStats> {
         (1..=4)
             .filter_map(|ch| self.virtual_vn1630.channel_stats(ch))
@@ -1669,12 +1737,14 @@ impl CanxEngine {
 impl McpBackend for CanxEngine {
     fn get_topology_json(&self) -> Value {
         let proj = self.project.read().clone();
+        let hw = scan_all_hardware();
         json!({
             "state": *self.state.read(),
             "project_root": self.project_root.read().to_string_lossy(),
             "project": proj,
             "replays": self.list_replay_statuses(),
-            "hardware_devices": self.list_hardware_devices()
+            "hardware_devices": hw.devices,
+            "hardware_diagnostics": hw.vector_xl
         })
     }
 
@@ -2378,13 +2448,91 @@ fn load_sysvars_file(root: &Path, store: &SysVarStore) {
     store.load_defs(Vec::new());
 }
 
-fn recent_projects_config_path() -> PathBuf {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct HardwareSettings {
+    vxlapi64_path: Option<String>,
+}
+
+fn canx_user_config_dir() -> PathBuf {
     let base = std::env::var("APPDATA")
         .or_else(|_| std::env::var("XDG_CONFIG_HOME"))
         .or_else(|_| std::env::var("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
-    base.join("CanX").join("recent_projects.json")
+    base.join("CanX")
+}
+
+fn recent_projects_config_path() -> PathBuf {
+    canx_user_config_dir().join("recent_projects.json")
+}
+
+fn hardware_settings_config_path() -> PathBuf {
+    canx_user_config_dir().join("hardware_settings.json")
+}
+
+fn load_hardware_settings_file() -> HardwareSettings {
+    let p = hardware_settings_config_path();
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return HardwareSettings::default();
+    };
+    serde_json::from_str::<HardwareSettings>(&text).unwrap_or_default()
+}
+
+fn save_hardware_settings_file(settings: &HardwareSettings) {
+    let p = hardware_settings_config_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(p, text);
+    }
+}
+
+fn write_hardware_probe_log(scan: &HardwareScanResult) {
+    let dir = canx_user_config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("hardware_probe.log");
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "CanX Vector XL Hardware Probe Report ({})",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
+    lines.push(format!("driver_loaded: {}", scan.vector_xl.driver_loaded));
+    lines.push(format!(
+        "dll_path: {}",
+        scan.vector_xl.dll_path.as_deref().unwrap_or("<none>")
+    ));
+    lines.push(format!(
+        "dll_version: {}",
+        scan.vector_xl.dll_version.as_deref().unwrap_or("<none>")
+    ));
+    lines.push(format!(
+        "custom_dll_path: {}",
+        scan.vector_xl.custom_dll_path.as_deref().unwrap_or("<auto>")
+    ));
+    lines.push(format!(
+        "real_device_count: {} (total_xl_channels: {})",
+        scan.vector_xl.real_device_count, scan.vector_xl.total_xl_channels
+    ));
+    if let Some(err) = &scan.vector_xl.error {
+        lines.push(format!("error: {}", err));
+    }
+    lines.push("devices:".to_string());
+    for d in &scan.devices {
+        lines.push(format!(
+            "  - {} [{}] (virtual={}, channels={}, driver={})",
+            d.model,
+            d.serial,
+            d.is_virtual,
+            d.channels.len(),
+            d.driver_version
+        ));
+    }
+    lines.push("tried_paths:".to_string());
+    for t in &scan.vector_xl.tried_paths {
+        lines.push(format!("  - {}", t));
+    }
+    let _ = std::fs::write(log_path, lines.join("\n"));
 }
 
 pub fn load_recent_projects_file() -> Vec<RecentProjectEntry> {

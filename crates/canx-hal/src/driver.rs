@@ -37,6 +37,24 @@ pub struct DetectedDevice {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VectorXlDiagnostics {
+    pub driver_loaded: bool,
+    pub dll_path: Option<String>,
+    pub dll_version: Option<String>,
+    pub real_device_count: usize,
+    pub total_xl_channels: usize,
+    pub custom_dll_path: Option<String>,
+    pub error: Option<String>,
+    pub tried_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareScanResult {
+    pub devices: Vec<DetectedDevice>,
+    pub vector_xl: VectorXlDiagnostics,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChannelRuntimeStats {
     pub channel_index: u8,
     pub active: bool,
