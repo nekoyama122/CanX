@@ -11,31 +11,30 @@
 1. **技术栈（方案 A）与并发模型**：
    - **实时核心引擎（Rust 多线程 Tokio 运行时）**：`canx-core` / `canx-hal` / `canx-codec` / `canx-storage` / `canx-pybridge` / `canx-mcp`。虚拟负载定时器、SysVar 广播、Log Replay 回放线程、真实 VN1630 RX 轮询线程（1ms 节拍）、内置 MCP Server 与各终端 PTY 读线程均并发运行，互不阻塞。
    - **桌面外壳与 UI**：`Tauri v2 + React 19 + TypeScript + Vite + React Flow (@xyflow/react) + xterm.js`。
-   - **Python 运行宿主（独立子进程内 `asyncio` 协程并发）**：`canx_sdk` + `canx_worker`，通过本地 TCP JSON-Lines 与 Rust 核心通信；所有 ECU 节点、自动化 Testcase 与自定义模组 `logic.py` 运行在独立 Python 子进程内（不卡 Rust/UI，注意脚本内应使用 `await ctx.sleep_ms(...)` 避免阻塞事件循环）。双击代码模块调用外部 **VS Code / PyCharm** 并自动生成 `.pyi` 补全存根。若目标便携机未安装 Python，引擎会自动降级跳过 Python 节点而不阻断硬件测量。
-2. **硬件无关的 CAN 通道映射（Channel Mapping）**：
+   - **Python 运行宿主（独立子进程内 `asyncio` 协程并发）**：`canx_sdk` + `canx_worker`，通过本地 TCP JSON-Lines（**16 MiB 行缓冲上限**）与 Rust 核心通信；所有 ECU 节点、自动化 TestSuite 与自定义模组 `logic.py` 运行在独立 Python 子进程内（不卡 Rust/UI，脚本内应使用 `await ctx.sleep_ms(...)` 避免阻塞事件循环）。Rust 侧持续消费 `stdout`/`stderr` 并转发日志（杜绝 `print()` 写满 OS 管道死锁），定时器采用基于 `loop.time()` 的绝对 deadline 漂移补偿，`wait_for_signal` 采用过滤式持久化 waiter 杜绝同 tick 多帧漏帧竞态。若目标便携机未安装 Python，引擎会自动降级跳过 Python 节点而不阻断硬件测量。
+2. **硬件无关的 CAN 通道映射（Channel Mapping）与 Vector XL 自动发现**：
    - 画布上放逻辑 **`CAN Channel` 模块**（不直接放硬件盒子），双击可一键映射到：
-     - **内置 4 通道 Virtual VN1630**（无需实物即可仿真/负载统计/跨通道短接环回/丢包/延迟/Bus-Off/错误帧注入）；
-     - **真实 Vector VN1630 / Vector XL（`vxlapi64.dll` 完整收发）**：动态调用 `xlGetDriverConfig` 枚举真实序列号/收发器/CAN-FD 能力，支持 Classic CAN (V3) 与 CAN-FD (V4) 位定时与双向收发，并提供 **只听模式（Silent Mode）**（实车首次联调安全防发包）。
+     - **内置 4 通道 Virtual VN1630**（无需实物即可仿真/负载统计/跨通道短接环回/丢包/延迟/Bus-Off/错误帧注入，`rx_queue` 有 4096 帧上限防内存泄漏）；
+     - **真实 Vector VN1630 / Vector XL（`vxlapi64.dll` 完整收发）**：两阶段 DLL 自动发现 —— **Fast Path（<1ms，零递归）**优先覆盖自定义路径（持久化在 `%APPDATA%\CanX\hardware_settings.json`）、上次命中缓存、`CANX_VXLAPI64_PATH`、exe 同级目录、`System32` 以及 **Vector Platform Manager (`VtpDrivers\Common\vxlapi64.dll`)** / Vector XL Driver Library / Vector Hardware Manager 等标准路径；仅 Fast Path 全部失败时才走 **Deep Scan 兜底**（`DirEntry::file_type()` 浅层扫描 `Vector*` 目录）。Windows 绝对路径加载使用 `LOAD_WITH_ALTERED_SEARCH_PATH` 确保同级依赖库正常解析。通道映射窗口内展示真实驱动诊断卡片并支持手动浏览指定 DLL，同时输出 `%APPDATA%\CanX\hardware_probe.log` 便于无控制台便携版排障。支持 Classic CAN (V3) 与 CAN-FD (V4) 双向收发及 **只听模式（Silent Mode）**。
 3. **零冲突独立回放总线（Isolated Replay Bus）**：
    - `CAN Bus` 分 `Live` 与 `Replay` 两种模式。`Log Replay` 仅能连接 `Replay` 总线；校验层禁止 `CAN Channel` / `ECU 节点` / `自动化脚本` 接入 `Replay` 总线（`CustomModule` 仅当 CAN 端口勾选 `read_only` 时允许挂接 Replay），彻底杜绝 ID 冲突，同时支持示波器中 **Live 与 Replay 同屏波形对比**。
-4. **自定义空模组（Custom Module）与模组间互联**：
-   - 支持创建目录式空模组（自动在工程目录下生成 `modules/<id>/module.yaml`、`panel.json`、`logic.py`、`ui/index.html`）。
-   - 支持自由编辑多方向、多类型自定义端口（`can_bus` / `signal` / `event` / `json`），支持 **CustomModule ↔ CustomModule 点对点多端口直连与实时端口路由**（未启动测量时 UI↔UI 也实时联动，启动测量后同步触发 Python `@on_port` / `ctx.port.emit`）。
-   - 双 UI 形态共存、一键切换：
-     - **可视化拖拽设计器（Panel Designer）**：9 种工业控件（按钮、开关、滑块、数值输入、数值显示、LED、SVG 仪表盘、标签、日志框），8px 网格拖拽/缩放，支持绑定端口、全局 SysVar（含结构体单字段）与 CAN DBC 信号，支持一键导出为 HTML 源码。
-     - **自定义 HTML/JS 沙箱**：内嵌受控 `iframe` 并自动注入 `window.canx` SDK（`emitPort`/`onPort`/`sendAction`/`onState`/`getSysVar`/`setSysVar`/`sendCanSignal`），支持在线编辑热重载与外部 IDE 编辑。
-5. **全局系统变量（SysVars）分组与结构体**：
-   - 支持 **分组（Group）** 与嵌套 **结构体（Struct）**，支持点路径读写（如 `Powertrain::MotorState.rpm`）。
-   - 全模块通用：Python（`ctx.sysvar.get/set/group` + `@on_sysvar_change`）、示波器（自动展平结构体数值成员实时绘图）、自定义模组 Panel/HTML、MCP CLI Agent 与独立系统变量管理窗口（左分组树 + 表格内展开结构体成员滑块/开关控制）。
-6. **工程管理体系（手动保存模式）**：
-   - 顶栏新增 **「文件 ▾」** 菜单，支持 **新建工程（4 套模板：单路 CAN-FD / 双路实时+回放 / 复制 Demo / 空白）**、**打开工程（文件夹或 `.canx.yaml`）**、**最近工程持久化（`%APPDATA%\CanX\recent_projects.json`，启动自动恢复上次工程）**、**手动保存（`Ctrl+S` + `*` 未保存标记）**、**工程另存为（完整深拷贝 `databases/nodes/tests/logs/modules`）**。
-   - 切换工程时自动停测量（释放真实 VN1630 句柄与 Python Worker）、清空旧工程 Trace/Scope/日志/回放/端口态、重写新工程 `.mcp.json` 与 `.canx/stubs/` 并跨窗口同步。
-   - `CanBusPanel` 与 `LogReplayPanel` 均已接入原生文件浏览弹窗，选中工程外部 `.dbc` / `.asc` / `.csv` 后自动复制到工程 `databases/` / `logs/` 并转为便携相对路径。
-7. **内置多标签 AI 终端 & 完整 MCP 闭环**：
-   - 支持 **多终端会话标签页**（`+ 新建` / 独立关闭），快捷按钮为 **`agy` / `claude` / `codex`**（已移除 `gemini`）；支持停靠左/下/右/弹出独立窗口，折叠隐藏时改为 CSS 隐藏不卸载组件，后端维护 256KB 历史缓冲，开关终端永不丢失进程与输出。
-   - 内置 MCP Server（`http://127.0.0.1:18765/mcp`，自动写工程根目录 `.mcp.json`）已补齐 **全套拓扑与系统变量增删改连线工具**（`topology_add_node` / `update` / `delete` / `connect` / `disconnect`、`sysvar_define` / `remove` / `set` / `list`、`dbc_inspect`、`measurement_control`、`bus_send_frame/signal`、`trace_query`、`scope_get_stats`、`replay_control`、`automation_run`），并通过 `project_events` / `sysvar_events` / `workspace_events` 实时刷新桌面端画布与窗口。
-   - **各 CLI Agent 自动加载 MCP 现状**：`claude` 会自动发现工程目录 `.mcp.json`（首次需信任确认）；`agy` 需配置 `~/.gemini/config/mcp_config.json`（或工作区插件 `.agents/plugins/.../mcp_config.json`）；`codex` 需配置 `~/.codex/config.toml` 或启动传 `-c mcp_servers.canx.url="$env:CANX_MCP_URL"`。
-8. **暂缓项**：
+   - 后端新增 `replay_events` -> `"replays-updated"` 跨窗广播，确保测量 Idle 状态下启动回放或拖动 Seek 时，Trace 与 Scope 均能即时响应刷新。
+4. **CANoe 风格 Trace / Scope / DBC 查看器 / 多用例测试套件**：
+   - **Trace（`TracePanel.tsx`）**：Chronological 与 Fixed Diff 双模式、左侧可拖拽 **Pass / Stop Filter** 与 **Statistics 统计面板**（周期 Min/Max/Avg/Count & 信号统计，500ms 独立降频）、**行 `React.memo` + 轻量虚拟滚动**（DOM 节点从 ~6805 降至 ~550）、拖拽 ghost 使用 DOM `transform` 零表格重渲染、滚轮离顶自动暂停/回顶自动恢复/拖拽临时冻结松手恢复。后端 `TraceBuffer` 采用反向尾扫 + $O(1)$ `bus_counts` + 零分配 ASCII 匹配 + 16,384 条目上限。
+   - **Scope（`ScopePanel.tsx`）**：分轨独立/同屏叠加、只增不减单调 Y 轴、Step/Linear 波形、双游标 C1/C2、通配符 DBC 搜索、**Canvas 尺寸复用（不重复分配 GPU Texture）+ 独立透明 Hover Overlay Canvas（鼠标划过主波形 0 次重绘）**、后端 `ScopeBuffer` 使用 $O(\log N)$ 二分时间窗口查找。
+   - **DBC 查看器（`DbcViewerPanel.tsx`）**：独立窗口浏览总线已加载 `.dbc` 的完整报文列表、信号位布局图、属性、值表与收发节点。
+   - **多用例自动化测试模块（`TestModulePanel.tsx`）**：支持 `TestSuite` / `TestGroup` / `TestCase` 树形发现（后端按目录 `.py` `mtime+size` 指纹缓存，秒开）、勾选子集执行、`stop_on_fail`、暂停/恢复/停止、实时 Test Observer 步骤流、HTML/JSON 测试报告导出。
+5. **自定义空模组（Custom Module）与模组间互联**：
+   - 目录式空模组（`modules/<id>/{module.yaml, panel.json, logic.py, ui/index.html}`），支持多方向多类型端口（`can_bus`/`signal`/`event`/`json`）、模组间点对点多端口实时路由、**可视化 Panel Designer（9 控件 + 导出 HTML）** 与 **自定义 HTML/JS 沙箱（`window.canx` SDK）** 双形态共存。
+6. **全局系统变量（SysVars）分组与结构体**：
+   - 支持 **分组（Group）** 与嵌套 **结构体（Struct）**、点路径读写（如 `Powertrain::MotorState.rpm`），全模块通用（Python、Scope、Custom Module、MCP、SysVar 窗口），转发带 80ms 尾沿合并节流避免高频写爆多窗口 IPC。
+7. **工程管理体系（手动保存模式）**：
+   - 顶栏 **「文件 ▾」**：新建工程（4 套模板）、打开工程（文件夹或 `.canx.yaml`）、最近工程持久化（`%APPDATA%\CanX\recent_projects.json`，启动自动恢复）、手动保存（`Ctrl+S` + `*` 脏标）、工程另存为（深拷贝资产/脚本/模组），以及 DBC/Log 原生文件浏览自动导入。
+8. **内置多标签 AI 终端 & 完整 MCP 闭环**：
+   - 多会话标签页 PTY 终端（`agy` / `claude` / `codex`，已移除 `gemini`），支持左/下/右停靠与独立弹出，CSS `display: none` 折叠保活 + 256KB 历史缓冲。
+   - 内置 MCP Server（`http://127.0.0.1:18765/mcp`，自动写 `.mcp.json`）具备全套拓扑与 SysVar CRUD、测量控制、发帧、Trace/Scope/DBC 查询与测试运行工具；MCP 读拓扑复用硬件扫描缓存，不阻塞。
+   - **各 CLI Agent 自动加载 MCP 现状**：`claude` 自动发现 `.mcp.json`；`agy` 需配置 `~/.gemini/config/mcp_config.json` 或工作区插件 `.agents/plugins/.../mcp_config.json`；`codex` 需配置 `~/.codex/config.toml` 或启动传 `-c mcp_servers.canx.url="$env:CANX_MCP_URL"`。
+9. **暂缓项**：
    - **CDD / UDS 诊断解析**已确认延后开发（`CanBusConfig` 已预留 `cdd_files`）。
 
 ---
@@ -53,13 +52,13 @@
 # 1. 启动开发模式
 .\start-canx.ps1
 
-# 2. 打包 Windows x64 免安装便携版 (产出 dist-portable\CanX-Portable-win64.zip, ~4.5 MB)
+# 2. 打包 Windows x64 免安装便携版 (产出 dist-portable\CanX-Portable-win64.zip, ~5.1 MB)
 .\build-portable.ps1
 
 # 3. 前端编译检查（TypeScript + Vite）
 Set-Location f:\project_gen2\CanX\apps\desktop; npm run build
 
-# 4. 运行全量 Rust 单元测试 + ABI 校验 + Python/MCP/CustomModule 端到端测试
+# 4. 运行全量 Rust 单元测试 + ABI 校验 + Python/MCP/CustomModule/TestSuite 端到端测试
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 Set-Location f:\project_gen2\CanX; cargo test --workspace
 
@@ -81,35 +80,37 @@ f:\project_gen2\CanX\
 │   │   ├── sysvar.rs          # SysVarStore（分组 group、嵌套 Struct、点路径读写、flatten_numeric）
 │   │   └── events.rs          # RuntimeEvent, MeasurementState, ReplayStatusEvent
 │   ├── canx-hal/src/
-│   │   ├── driver.rs          # CanDriver 统一抽象 trait
-│   │   ├── virtual_vn1630.rs  # 4 通道 Virtual VN1630（负载、环回、丢包/延迟/错误帧/Bus-Off）
-│   │   └── vector_xl.rs       # 完整 vxlapi64.dll 64位 FFI（设备枚举、CAN/CAN-FD 收发、Silent 模式、ABI 单测）
-│   ├── canx-codec/src/        # dbc.rs (Intel/Motorola/多路复用/值表), replay.rs (.asc/.csv)
-│   ├── canx-storage/src/      # trace_buffer.rs, scope_buffer.rs (Min-Max 降采样)
-│   ├── canx-pybridge/src/     # bridge.rs (含 PortRx/EmitPort/UiAction/PushUiState), stubgen.rs
-│   └── canx-mcp/src/lib.rs    # Axum MCP Server（含全部拓扑增删改连线与 SysVar 分组/结构体工具）
+│   │   ├── driver.rs          # CanDriver 统一抽象 trait、VectorXlDiagnostics、HardwareScanResult
+│   │   ├── virtual_vn1630.rs  # 4 通道 Virtual VN1630（负载、环回、丢包/延迟/错误帧/Bus-Off、4096 有界队列）
+│   │   └── vector_xl.rs       # 完整 vxlapi64.dll 64位 FFI（Fast/Deep 两阶段自动发现、CAN/CAN-FD 收发、Silent 模式、ABI 单测）
+│   ├── canx-codec/src/        # dbc.rs (Intel/Motorola/多路复用/值表/详情检查), replay.rs (.asc/.csv)
+│   ├── canx-storage/src/      # trace_buffer.rs (反向尾扫/bus_counts/统计/16k上限), scope_buffer.rs (二分窗口/Min-Max 降采样)
+│   ├── canx-pybridge/src/     # bridge.rs (stdout/stderr 双消费防死锁、TestSuite 发现与流式事件), stubgen.rs
+│   └── canx-mcp/src/lib.rs    # Axum MCP Server（拓扑/SysVar CRUD、测试套件与实时控制）
 ├── python/
-│   ├── canx_sdk/__init__.py   # EcuNode/CustomNode, @on_port/@on_ui_action, 分组/结构体 SysVar 点路径客户端
-│   └── canx_worker/__main__.py# 独立 Python Worker 运行宿主
-├── examples/demo_vehicle/     # 演示工程（Live+Replay 总线、DBC、BMS/MCU、烟雾测试、含结构体示例的 sysvars.yaml）
+│   ├── canx_sdk/__init__.py   # EcuNode/CustomNode/TestSuite/TestContext、过滤式 wait_for_signal、分组结构体 SysVar
+│   └── canx_worker/__main__.py# 独立 Python Worker（16 MiB 行限、绝对 deadline 定时器、多用例测试执行器与 --discover CLI）
+├── examples/demo_vehicle/     # 演示工程（Live+Replay 总线、DBC、BMS/MCU、多用例烟雾测试、结构体 sysvars.yaml）
 └── apps/desktop/
     ├── src-tauri/src/
-    │   ├── engine.rs          # CanxEngine（工程管理、真实 VN1630 TX/RX、端口路由、MCP 写操作与广播、4项 E2E 单测）
-    │   ├── lib.rs             # Tauri v2 Commands（便携路径、工程创建/打开/保存/另存为、多会话 PTY、跨窗口同步）
+    │   ├── engine.rs          # CanxEngine（工程管理、硬件缓存、按需 DBC/Replay 重载、TestSuite 缓存、6项后台/E2E）
+    │   ├── lib.rs             # Tauri v2 Commands（全部重活/查询 async 化、6 路带 Lagged 恢复的事件转发、去重广播）
     │   ├── pty.rs             # 多会话 PtyManager（HashMap<session_id> + 256KB 历史缓冲）
     │   └── ide.rs             # VS Code / PyCharm 外部脚本启动器
     └── src/
-        ├── App.tsx            # 工业顶栏（含自定义空模组入口）+ 画布 + 折叠保活多标签终端 + 独立窗口路由
+        ├── App.tsx            # 工业顶栏 + 画布 + 折叠保活多标签终端 + 按窗口模式裁剪的轻量刷新 + 独立窗口路由
         ├── main.tsx / styles.css / api/client.ts / store/useCanxStore.ts
         └── components/
-            ├── canvas/TopologyCanvas.tsx   # 横向可调长总线、60fps 垂直连线、多端口 CustomModule 节点与模组间正交连线
+            ├── canvas/TopologyCanvas.tsx   # 横向可调长总线、静态高亮垂直连线（关闭动画边）、Del 删模块、左上未连模块排布
             └── panels/
-                ├── TracePanel.tsx          # CANoe 风格 Trace（左 Pass/Stop Filter、内联信号树、通道页签）
-                ├── ScopePanel.tsx          # CANoe Graphics 风格示波器（左表右图、Step 波形、双游标、SignalSearchModal）
-                ├── CustomModulePanel.tsx   # 自定义模组独立窗口（运行视图 + 拖拽 Panel Designer + HTML 编辑器 + 接口配置）
-                ├── ChannelMappingPanel.tsx # 通道映射 + 只听模式 + Virtual VN1630 故障注入
-                ├── CanBusPanel.tsx         # Live/Replay 模式、波特率/采样点、DBC 原生浏览导入与预览
-                ├── LogReplayPanel.tsx      # 独立回放控制 + 日志原生浏览导入
+                ├── TracePanel.tsx          # 虚拟滚动 + 行 memo、Pass/Stop 过滤、Statistics 统计、空闲 0 轮询
+                ├── ScopePanel.tsx          # Canvas 尺寸复用 + 独立 Hover Overlay、双游标、空闲 0 轮询、SignalSearchModal
+                ├── DbcViewerPanel.tsx      # DBC 报文/信号位图/值表/属性查看器
+                ├── TestModulePanel.tsx     # CANoe 风格多用例测试树、Test Observer 与 HTML/JSON 报告导出
+                ├── CustomModulePanel.tsx   # 自定义模组独立窗口（运行视图 + Panel Designer + HTML 编辑器 + 接口配置）
+                ├── ChannelMappingPanel.tsx # 通道映射 + 懒扫描硬件 + Vector XL 诊断卡片 + 手动指定 DLL + 只听模式
+                ├── CanBusPanel.tsx         # Live/Replay 模式、波特率/采样点、DBC 原生浏览导入与查看器入口
+                ├── LogReplayPanel.tsx      # 独立回放控制（本地 draft 路径与进度条，松手提交 Seek）
                 ├── ProjectDialogs.tsx      # 新建工程（4套模板）与工程另存为模态框
                 ├── SysVarPanel.tsx         # 左侧分组树 + 结构体可展开树表与成员字段编辑器
                 ├── TerminalPanel.tsx       # 多标签持久化 xterm.js 终端（agy/claude/codex）
@@ -121,17 +122,20 @@ f:\project_gen2\CanX\
 ## 4. 关键踩坑记录与开发约束（务必遵守！）
 
 1. **Tauri v2 Windows 弹窗与阻塞红线**：
-   - `open_module_window`（`WebviewWindowBuilder::build()`）及 PTY/IDE 命令**必须是 `async fn`**，否则在 Windows WebView2 上死锁主 UI 线程。
+   - `open_module_window`（`WebviewWindowBuilder::build()`）、硬件扫描（`scan_hardware_devices` / `list_hardware_devices` / `set_vxlapi_dll_path`）、Trace/Scope 查询及 PTY/IDE 命令**必须是 `async fn`**，防止阻塞同步 IPC 线程或死锁 WebView2。
    - `capabilities/default.json` 中 `"windows": ["*"]` 不可改回 `["main"]`。
-2. **React Flow `ConnectionMode.Loose` 句柄红线**：
-   - 画布上所有节点（含 `CanBusRailNode` 隐形吸附点与 `CustomModuleFlowNode` 自定义端口）的 `<Handle>` **必须使用 `type="source"`**，并在端口增删时调用 `useUpdateNodeInternals(id)`。
-3. **避免 React Flow 渲染死循环**：
-   - `TopologyCanvas.tsx` 同步 `project -> rfNodes` 时，上游 `useMemo` **绝不可依赖 `rfNodes`**。
-4. **Vector XL `vxlapi64.dll` 64 位 ABI 红线**：
-   - 仅 `XlChannelConfig` 为 `#[repr(C, packed(1))]`（227 bytes），其余结构体均为标准 `#[repr(C)]`；`XLportHandle` 在 Win64 上是 `i32`（C `long`）；V4 CAN-FD 模式下 `xlOpenPort` 的 `rxQueueSize` 以字节计且需为 2 的幂（≥8192）。已有单测 `test_vector_xl_64bit_abi_exact_sizes_and_offsets` 守护。
-5. **Serde 命名与 Trace/Scope 连接隔离**：
-   - `bridge.rs` 中 `SysVarChanged` / `SetSysVar` 须保留 `#[serde(rename = "sysvar_changed")]` / `"set_sysvar"`。
-   - `TracePanel` 和 `ScopePanel` 未连接总线时禁止全量查询，必须保持空态。
+2. **React Flow 渲染与 GPU 红线**：
+   - 画布所有 `<Handle>`（含 `CanBusRailNode` 与 `CustomModuleFlowNode`）**必须使用 `type="source"`**（`ConnectionMode.Loose` 要求），端口变化调用 `useUpdateNodeInternals(id)`。
+   - `TopologyCanvas.tsx` 上游 `useMemo` **绝不可依赖 `rfNodes`**；连线**不可开启 `animated: true`**（CSS `stroke-dashoffset` 会导致 WebView2 持续占 ~19% GPU，最小化仍占 ~17%）。
+3. **跨窗口事件与空闲低功耗红线**：
+   - `useCanxStore.init()` **禁止调用硬件扫描**（由 `ChannelMappingPanel` 懒触发）；`App.tsx` **禁止加回全局 600ms 轮询**，保持按 `windowMode` + `visibilityState` 裁剪。
+   - 所有 `tokio::sync::broadcast` 接收循环**必须显式匹配 `RecvError::Lagged(n)` 并 `continue`**，禁止用 `while let Ok(...)` 防止高频突发导致事件永久中断。
+   - `TracePanel` / `ScopePanel` 未连接总线必须保持空态；停测且无已连回放播放时保持 **0 轮询**，依赖 `"replays-updated"` / `"measurement-state"` / `"sysvars-updated"` 触发单次补拉。
+4. **Vector XL `vxlapi64.dll` 64 位 ABI 与发现红线**：
+   - 仅 `XlChannelConfig` 为 `#[repr(C, packed(1))]`（227 bytes），其余结构体均为标准 `#[repr(C)]`；`XLportHandle` 为 `i32`；V4 CAN-FD `rxQueueSize` 为 2 的幂字节数（≥8192）。已有单测 `test_vector_xl_64bit_abi_exact_sizes_and_offsets` 守护。
+   - 保持 Fast Path 短路优先、仅全失败才 Deep Scan，避免在多 CANoe 台架机上遍历 6 万文件卡死 8 秒。
+5. **Python Worker 稳定性红线**：
+   - `bridge.rs` 中 `SysVarChanged` / `SetSysVar` 须保留 `#[serde(rename = "sysvar_changed")]` / `"set_sysvar"`；`child.stdout` 必须持续异步读取消费；TCP `StreamReader` `limit` 保持 ≥16 MiB。
 6. **终端保活约束**：
    - `App.tsx` 隐藏终端必须通过 CSS `display: none` 而非条件卸载，保证多标签 PTY 进程与历史输出不丢失。
 
@@ -140,19 +144,20 @@ f:\project_gen2\CanX\
 ## 5. 当前状态与下阶段建议 Backlog
 
 ### 当前验证与交付状态
-- **前端构建**：`npm run build`（`tsc && vite build`）0 错误。
-- **后端测试**：`cargo test --workspace` **14/14 全部通过（0 失败）**：
+- **前端构建**：`npm run build`（`tsc && vite build`）0 错误（2.47s）。
+- **后端测试**：`cargo test --workspace` **19/19 全部通过（0 失败，0 warning）**：
   - `canx-codec` (1): DBC 解析与 Intel/Motorola 编解码回环
   - `canx-core` (3): Replay 防冲突、CustomModule 端口校验与路由、SysVar 分组与结构体点路径
-  - `canx-hal` (3): Virtual VN1630 环回与 Bus-Off、Vector XL 64-bit 精确 ABI 校验、CAN-FD 位定时与 DLC 映射
-  - `canx-storage` (3): Scope 窗口边界、回退时间戳重置、时间对齐降采样
-  - `canx-desktop` (4): Demo 全链路 E2E、CustomModule 脚手架与点对点端口路由 E2E、MCP 创建节点/Testcase/分组结构体 SysVar E2E、工程创建/手动保存/另存为/打开与资产导入 E2E
-- **便携打包**：已通过 `build-portable.ps1` 生成 `dist-portable/CanX-Portable-win64.zip`（**4.54 MB**，内含 `CanX.exe` 14.13 MB + `python/` + `examples/demo_vehicle/`）。注：若需让便携包包含本次最新的 MCP 工具与结构体 SysVar，重跑一次 `.\build-portable.ps1` 即可。
-- **Git 同步**：已推送至 `origin/dev`（最新 commit `168f3af`）。
+  - `canx-hal` (5): Virtual VN1630 环回/Bus-Off 与 4096 队列防泄漏、Vector XL 64-bit 精确 ABI、CAN-FD 位定时与 DLC、DLL 自动发现与路径覆盖
+  - `canx-storage` (5): Scope 二分窗口边界/回退重置/时间对齐降采样、Trace 统计周期与信号计算、Trace 反向尾扫/每总线计数/零分配搜索
+  - `canx-desktop` (5): Demo 全链路 E2E、CustomModule 脚手架与点对点端口路由 E2E、MCP 拓扑与分组结构体 SysVar E2E、工程创建/手动保存/另存为/打开 E2E、多用例 TestSuite 发现/子集/stop_on_fail/报告 E2E
+- **Python 专项验证**：同 tick 多帧突发 `wait_for_signal` 0 漏帧/0 waiter 泄漏、50ms deadline 定时器实测 19.51 Hz、130KB 单行 TCP JSON 正常通信。
+- **最新便携包**：`dist-portable/CanX-Portable-win64.zip`（**5.11 MB**，内含 `CanX.exe` **16.05 MB** + `python/` + `examples/demo_vehicle/`），已包含全部 P0/P1/P2 优化与 VN1630 驱动修复。
+- **Git 同步**：已推送至 `origin/dev`（最新功能 commit `f49de0e` + 本文档更新）。
 
 ### 建议下一阶段推进方向（按优先级）
-1. **真实 VN1630 实机联调与微调**：在装有 `vxlapi64.dll` 与 VN1630 盒子的测试机上实测通道枚举、Classic CAN / CAN-FD 收发、只听模式与真实负载率统计，按实机反馈打磨细节。
-2. **更多 CAN 硬件驱动扩展**：基于 `CanDriver` trait 扩展 PCAN (`PCANBasic.dll`)、周立功 ZLG (`zlgcan.dll`)、Kvaser、同星等驱动。
-3. **Python 节点强隔离选项（按需）**：在 `PythonBridge` 增加可选「每节点独立 Python 进程」模式，彻底隔离阻塞脚本或崩溃风险。
-4. **Trace / 示波器进阶能力**：Trace 十万行虚拟滚动、列宽拖拽、`.blf` 二进制日志读写；示波器触发捕获（Trigger）、PNG/CSV 导出。
+1. **台架机 VN1630A 性能与实车复测**：验证最新便携包在台架机上的启动/开窗耗时（目标 `<2s`）、运行态 CPU/GPU（目标 CPU `~10%` / GPU `~1%`）、停测空转（目标 `~0%`），以及 VN1630A 实车 Classic CAN / CAN-FD 长时间收发与总线负载率统计。
+2. **`agy` / `codex` 零配置自动加载 MCP**：启动/切工程时同步生成 `.agents/plugins/canx-mcp/{plugin.json, mcp_config.json}`，并在 `TerminalPanel.tsx` 为 `codex` 快捷启动自动附加 `-c mcp_servers.canx.url="$env:CANX_MCP_URL"`。
+3. **更多 CAN 硬件驱动扩展**：基于 `CanDriver` trait 扩展 PCAN (`PCANBasic.dll`)、周立功 ZLG (`zlgcan.dll`)、Kvaser、同星等驱动。
+4. **规模与进阶能力**：Trace `max_entries` 生效/可配、`.blf` 二进制日志读写；TestModule step 增量事件推送（避免 5000 step 全量克隆）与 Test Observer / DBC Viewer 虚拟化；示波器触发捕获（Trigger）与 PNG/CSV 导出。
 5. **后续阶段**：CDD / ODX + ISO-TP + UDS 诊断解析引擎。
