@@ -242,8 +242,10 @@ const VerdictGlyph: React.FC<{ verdict: TestCaseVerdict; failedCount?: number }>
 
 export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
+  const measurementState = useCanxStore((s) => s.measurementState);
   const upsertNode = useCanxStore((s) => s.upsertNode);
   const pushToast = useCanxStore((s) => s.pushToast);
+  const isSimRunning = measurementState === "running";
 
   const node = useMemo(() => {
     if (!project || !nodeId) return null;
@@ -418,6 +420,10 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
   const handleRunCases = useCallback(
     async (caseIdsToRun: string[]) => {
       if (!nodeId) return;
+      if (!isSimRunning) {
+        pushToast("error", "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试");
+        return;
+      }
       if (caseIdsToRun.length === 0) {
         pushToast("error", "请至少勾选一条测试用例再运行");
         return;
@@ -428,11 +434,15 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         pushToast("error", String(e));
       }
     },
-    [nodeId, stopOnFail, pushToast]
+    [nodeId, isSimRunning, stopOnFail, pushToast]
   );
 
   const handlePlayOrResume = useCallback(async () => {
     if (!nodeId) return;
+    if (!isSimRunning) {
+      pushToast("error", "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试");
+      return;
+    }
     if (isPaused) {
       try {
         await api.resumeAutomation(nodeId);
@@ -444,7 +454,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
     // Re-discover latest script structure before starting so UI tree stays in sync with hot-reloaded Python
     await refreshDiscovery();
     await handleRunCases(checkedCaseIds);
-  }, [nodeId, isPaused, refreshDiscovery, handleRunCases, checkedCaseIds, pushToast]);
+  }, [nodeId, isSimRunning, isPaused, refreshDiscovery, handleRunCases, checkedCaseIds, pushToast]);
 
   const handlePause = useCallback(async () => {
     if (!nodeId || !isRunning) return;
@@ -671,7 +681,8 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
               {!isBusy && groupCases.length > 0 && (
                 <button
                   className="tm-inline-run"
-                  title="仅运行此分组下已勾选的用例"
+                  disabled={!isSimRunning}
+                  title={isSimRunning ? "仅运行此分组下已勾选的用例" : "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试"}
                   onClick={(e) => {
                     e.stopPropagation();
                     const toRun = groupCases.filter((id) => !disabledSet.has(id));
@@ -737,7 +748,8 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
               {!isBusy && (
                 <button
                   className="tm-inline-run"
-                  title="单独运行此用例"
+                  disabled={!isSimRunning}
+                  title={isSimRunning ? "单独运行此用例" : "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试"}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleRunCases([item.id]);
@@ -863,6 +875,14 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
           </button>
         </div>
       </div>
+
+      {/* Simulation State Guard Banner */}
+      {!isSimRunning && (
+        <div className="tm-sim-guard-banner">
+          <AlertTriangle size={14} color="#b45309" style={{ flexShrink: 0 }} />
+          <span>仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试</span>
+        </div>
+      )}
 
       {/* CANoe-style Tab Strip */}
       <div className="tm-tabbar">
@@ -1188,9 +1208,15 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
           <div className="tm-transport">
             <button
               className="tm-transport-btn play"
-              disabled={isRunning || (!isPaused && checkedCaseIds.length === 0)}
+              disabled={!isSimRunning || isRunning || (!isPaused && checkedCaseIds.length === 0)}
               onClick={handlePlayOrResume}
-              title={isPaused ? "恢复执行 (Resume)" : "按列表顺序运行已勾选用例 (Start)"}
+              title={
+                !isSimRunning
+                  ? "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试"
+                  : isPaused
+                  ? "恢复执行 (Resume)"
+                  : "按列表顺序运行已勾选用例 (Start)"
+              }
             >
               <Play size={14} fill="currentColor" />
             </button>
@@ -1223,7 +1249,8 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         >
           <button
             className="tm-ctx-item"
-            disabled={isBusy}
+            disabled={!isSimRunning || isBusy}
+            title={!isSimRunning ? "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试" : undefined}
             onClick={() => {
               const ids =
                 ctxMenu.node.kind === "case"

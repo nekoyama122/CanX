@@ -78,6 +78,9 @@ pub struct CanChannelNodeConfig {
     pub logical_channel: u8,
     pub enabled: bool,
     pub silent: bool,
+    /// Enable single-node Self-ACK (virtual self-echo / XL TX-ACK receipt) when not in silent mode
+    #[serde(default)]
+    pub self_ack: bool,
     /// Bound physical or virtual transceiver channel (editable via Channel Mapping panel)
     pub mapping: ChannelMappingTarget,
     /// Optional virtual harness loopback partner hardware channel (active when mapped to virtual)
@@ -98,6 +101,7 @@ impl Default for CanChannelNodeConfig {
             logical_channel: 1,
             enabled: true,
             silent: false,
+            self_ack: false,
             mapping: ChannelMappingTarget::default(),
             virtual_loopback_to: None,
             fault_drop_rate_pct: 0.0,
@@ -987,6 +991,224 @@ mod tests {
                 bus_tap_ratio: None,
             })
             .is_ok());
+    }
+
+    #[test]
+    fn test_can_channel_self_ack_serde_default_and_roundtrip() {
+        use serde::de::value::{Error as DeError, MapDeserializer};
+        use serde::de::IntoDeserializer;
+        use serde::ser::{Impossible, SerializeStruct, Serializer};
+
+        #[derive(Clone)]
+        enum TestVal {
+            Bool(bool),
+            U8(u8),
+            Str(String),
+            Map(Vec<(&'static str, TestVal)>),
+        }
+
+        impl<'de> IntoDeserializer<'de, DeError> for TestVal {
+            type Deserializer = Self;
+            fn into_deserializer(self) -> Self::Deserializer {
+                self
+            }
+        }
+
+        impl<'de> serde::Deserializer<'de> for TestVal {
+            type Error = DeError;
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                match self {
+                    TestVal::Bool(v) => visitor.visit_bool(v),
+                    TestVal::U8(v) => visitor.visit_u8(v),
+                    TestVal::Str(v) => visitor.visit_string(v),
+                    TestVal::Map(entries) => {
+                        let map = MapDeserializer::new(entries.into_iter());
+                        visitor.visit_map(map)
+                    }
+                }
+            }
+
+            fn deserialize_enum<V: serde::de::Visitor<'de>>(
+                self,
+                _name: &'static str,
+                _variants: &'static [&'static str],
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self {
+                    TestVal::Str(s) => visitor.visit_enum(s.into_deserializer()),
+                    other => other.deserialize_any(visitor),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct identifier ignored_any
+            }
+        }
+
+        // Minimal serializer capturing top-level struct fields for round-trip verification
+        struct CaptureStructSerializer(Vec<(&'static str, TestVal)>);
+        struct CaptureTopSerializer;
+
+        impl Serializer for CaptureTopSerializer {
+            type Ok = Vec<(&'static str, TestVal)>;
+            type Error = DeError;
+            type SerializeSeq = Impossible<Self::Ok, Self::Error>;
+            type SerializeTuple = Impossible<Self::Ok, Self::Error>;
+            type SerializeTupleStruct = Impossible<Self::Ok, Self::Error>;
+            type SerializeTupleVariant = Impossible<Self::Ok, Self::Error>;
+            type SerializeMap = Impossible<Self::Ok, Self::Error>;
+            type SerializeStruct = CaptureStructSerializer;
+            type SerializeStructVariant = Impossible<Self::Ok, Self::Error>;
+
+            fn serialize_struct(
+                self,
+                _name: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeStruct, Self::Error> {
+                Ok(CaptureStructSerializer(Vec::new()))
+            }
+
+            fn serialize_bool(self, _v: bool) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_i8(self, _v: i8) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_i16(self, _v: i16) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_i32(self, _v: i32) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_i64(self, _v: i64) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_u8(self, _v: u8) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_u16(self, _v: u16) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_u32(self, _v: u32) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_u64(self, _v: u64) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_f32(self, _v: f32) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_f64(self, _v: f64) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_char(self, _v: char) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_str(self, _v: &str) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_bytes(self, _v: &[u8]) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_none(self) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_some<T: ?Sized + Serialize>(self, _value: &T) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_unit(self) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_unit_variant(self, _name: &'static str, _variant_index: u32, _variant: &'static str) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _name: &'static str, _value: &T) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _name: &'static str, _variant_index: u32, _variant: &'static str, _value: &T) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> { unreachable!() }
+            fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> { unreachable!() }
+            fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> { unreachable!() }
+            fn serialize_tuple_variant(self, _name: &'static str, _variant_index: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeTupleVariant, Self::Error> { unreachable!() }
+            fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> { unreachable!() }
+            fn serialize_struct_variant(self, _name: &'static str, _variant_index: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeStructVariant, Self::Error> { unreachable!() }
+        }
+
+        struct CaptureValSerializer;
+        impl Serializer for CaptureValSerializer {
+            type Ok = TestVal;
+            type Error = DeError;
+            type SerializeSeq = Impossible<Self::Ok, Self::Error>;
+            type SerializeTuple = Impossible<Self::Ok, Self::Error>;
+            type SerializeTupleStruct = Impossible<Self::Ok, Self::Error>;
+            type SerializeTupleVariant = Impossible<Self::Ok, Self::Error>;
+            type SerializeMap = Impossible<Self::Ok, Self::Error>;
+            type SerializeStruct = CaptureValStructSerializer;
+            type SerializeStructVariant = Impossible<Self::Ok, Self::Error>;
+
+            fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> { Ok(TestVal::Bool(v)) }
+            fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(v)) }
+            fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> { Ok(TestVal::Str(v.to_string())) }
+            fn serialize_unit_variant(self, _n: &'static str, _i: u32, variant: &'static str) -> Result<Self::Ok, Self::Error> {
+                Ok(TestVal::Str(variant.to_string()))
+            }
+            fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+                Ok(CaptureValStructSerializer(Vec::new()))
+            }
+            fn serialize_i8(self, _v: i8) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_i16(self, _v: i16) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_i32(self, _v: i32) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_i64(self, _v: i64) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_u16(self, _v: u16) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_u32(self, _v: u32) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_u64(self, _v: u64) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_f32(self, _v: f32) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_f64(self, _v: f64) -> Result<Self::Ok, Self::Error> { Ok(TestVal::U8(0)) }
+            fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> { Ok(TestVal::Str(v.to_string())) }
+            fn serialize_bytes(self, _v: &[u8]) -> Result<Self::Ok, Self::Error> { unreachable!() }
+            fn serialize_none(self) -> Result<Self::Ok, Self::Error> { Ok(TestVal::Bool(false)) }
+            fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Self::Ok, Self::Error> { value.serialize(self) }
+            fn serialize_unit(self) -> Result<Self::Ok, Self::Error> { Ok(TestVal::Bool(false)) }
+            fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> { Ok(TestVal::Bool(false)) }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> { value.serialize(self) }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _name: &'static str, _i: u32, _v: &'static str, value: &T) -> Result<Self::Ok, Self::Error> { value.serialize(self) }
+            fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> { unreachable!() }
+            fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> { unreachable!() }
+            fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> { unreachable!() }
+            fn serialize_tuple_variant(self, _name: &'static str, _i: u32, _v: &'static str, _len: usize) -> Result<Self::SerializeTupleVariant, Self::Error> { unreachable!() }
+            fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> { unreachable!() }
+            fn serialize_struct_variant(self, _name: &'static str, _i: u32, _v: &'static str, _len: usize) -> Result<Self::SerializeStructVariant, Self::Error> { unreachable!() }
+        }
+
+        struct CaptureValStructSerializer(Vec<(&'static str, TestVal)>);
+        impl SerializeStruct for CaptureValStructSerializer {
+            type Ok = TestVal;
+            type Error = DeError;
+            fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
+                let v = value.serialize(CaptureValSerializer)?;
+                self.0.push((key, v));
+                Ok(())
+            }
+            fn end(self) -> Result<Self::Ok, Self::Error> {
+                Ok(TestVal::Map(self.0))
+            }
+        }
+
+        impl SerializeStruct for CaptureStructSerializer {
+            type Ok = Vec<(&'static str, TestVal)>;
+            type Error = DeError;
+            fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
+                // Skip optional/fault scalar fields when testing minimal legacy layout
+                if matches!(key, "logical_channel" | "enabled" | "silent" | "self_ack" | "mapping") {
+                    let v = value.serialize(CaptureValSerializer)?;
+                    self.0.push((key, v));
+                }
+                Ok(())
+            }
+            fn end(self) -> Result<Self::Ok, Self::Error> {
+                Ok(self.0)
+            }
+        }
+
+        // 1. Default has self_ack == false
+        let def = CanChannelNodeConfig::default();
+        assert!(!def.self_ack);
+
+        // 2. Legacy serialized config WITHOUT `self_ack` deserializes with self_ack == false
+        let legacy_fields = vec![
+            ("logical_channel", TestVal::U8(1)),
+            ("enabled", TestVal::Bool(true)),
+            ("silent", TestVal::Bool(false)),
+            (
+                "mapping",
+                TestVal::Map(vec![
+                    ("driver_kind", TestVal::Str("virtual_vn1630".into())),
+                    ("device_serial", TestVal::Str("VN1630-VIRT-0001".into())),
+                    ("hardware_channel", TestVal::U8(1)),
+                    ("is_virtual", TestVal::Bool(true)),
+                ]),
+            ),
+        ];
+        let legacy_cfg =
+            CanChannelNodeConfig::deserialize(MapDeserializer::new(legacy_fields.into_iter()))
+                .expect("legacy config without self_ack must deserialize");
+        assert!(!legacy_cfg.self_ack);
+
+        // 3. Config with self_ack == true round-trips cleanly
+        let mut enabled_cfg = CanChannelNodeConfig::default();
+        enabled_cfg.self_ack = true;
+        let serialized = enabled_cfg.serialize(CaptureTopSerializer).unwrap();
+        let round_tripped =
+            CanChannelNodeConfig::deserialize(MapDeserializer::new(serialized.into_iter()))
+                .expect("round-tripped config must deserialize");
+        assert!(round_tripped.self_ack);
+        assert_eq!(round_tripped.logical_channel, 1);
     }
 }
 

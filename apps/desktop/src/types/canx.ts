@@ -19,6 +19,7 @@ export interface CanChannelNodeConfig {
   logical_channel: number;
   enabled: boolean;
   silent: boolean;
+  self_ack?: boolean;
   mapping: ChannelMappingTarget;
   virtual_loopback_to?: number | null;
   fault_drop_rate_pct: number;
@@ -347,6 +348,7 @@ export interface TraceStatRow {
   id: number;
   is_extended: boolean;
   is_fd: boolean;
+  is_error?: boolean;
   message_name?: string | null;
   count: number;
   delta_count: number;

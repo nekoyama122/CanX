@@ -286,7 +286,9 @@ async fn send_manual_frame(
 ) -> Result<(), String> {
     let mut f = CanFrame::new_data(&bus_id, id, data, is_extended, is_fd, "manual_tx");
     f.timestamp_us = state.engine.now_us();
-    state.engine.route_live_frame(f, None).await
+    state.engine.route_live_frame(f, None).await?;
+    let _ = state.engine.trace_events.send(());
+    Ok(())
 }
 
 #[tauri::command]
@@ -305,7 +307,9 @@ async fn send_manual_signal(
     };
     let mut f = CanFrame::new_data(&bus_id, id, data, is_ext, is_fd, "manual_tx");
     f.timestamp_us = state.engine.now_us();
-    state.engine.route_live_frame(f, None).await
+    state.engine.route_live_frame(f, None).await?;
+    let _ = state.engine.trace_events.send(());
+    Ok(())
 }
 
 #[tauri::command]
@@ -335,6 +339,7 @@ fn clear_trace(state: State<AppState>, bus_id: Option<String>) {
     } else {
         state.engine.trace.clear();
     }
+    let _ = state.engine.trace_events.send(());
 }
 
 #[tauri::command]
@@ -590,8 +595,11 @@ fn write_custom_html(
 }
 
 #[tauri::command]
-fn get_custom_runtime(state: State<AppState>, node_id: String) -> Value {
-    state.engine.get_custom_runtime_snapshot(&node_id)
+async fn get_custom_runtime(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<Value, String> {
+    Ok(state.engine.get_custom_runtime_snapshot(&node_id))
 }
 
 #[tauri::command]
@@ -820,6 +828,42 @@ pub fn run() {
                         Err(RecvError::Lagged(n)) => {
                             tracing::warn!("replays-updated broadcast lagged by {} msg(s); emitting catch-up", n);
                             let _ = app_handle_rep.emit("replays-updated", ());
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            let app_handle_trace = app.handle().clone();
+            let mut rx_trace = engine.trace_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx_trace.recv().await {
+                        Ok(()) => {
+                            let _ = app_handle_trace.emit("trace-updated", ());
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("trace-updated broadcast lagged by {} msg(s); emitting catch-up", n);
+                            let _ = app_handle_trace.emit("trace-updated", ());
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            let app_handle_meas = app.handle().clone();
+            let eng_meas = engine.clone();
+            let mut rx_meas = engine.measurement_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx_meas.recv().await {
+                        Ok(st) => {
+                            let _ = app_handle_meas.emit("measurement-state", st);
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("measurement-state broadcast lagged by {} msg(s); re-emitting latest state", n);
+                            let latest = *eng_meas.state.read();
+                            let _ = app_handle_meas.emit("measurement-state", latest);
                         }
                         Err(RecvError::Closed) => break,
                     }

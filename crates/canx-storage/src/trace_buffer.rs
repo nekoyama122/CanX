@@ -79,6 +79,8 @@ pub struct TraceStatRow {
     pub id: u32,
     pub is_extended: bool,
     pub is_fd: bool,
+    #[serde(default)]
+    pub is_error: bool,
     pub message_name: Option<String>,
     pub count: u64,
     pub delta_count: u64,
@@ -174,6 +176,7 @@ struct MessageStatAcc {
     id: u32,
     is_extended: bool,
     is_fd: bool,
+    is_error: bool,
     message_name: Option<String>,
     count: u64,
     delta_count: u64,
@@ -200,6 +203,7 @@ impl MessageStatAcc {
             id: frame.id,
             is_extended: frame.is_extended,
             is_fd: frame.is_fd,
+            is_error: frame.is_error,
             message_name: message_name.clone(),
             count: 1,
             delta_count: 0,
@@ -264,6 +268,7 @@ impl MessageStatAcc {
             id: self.id,
             is_extended: self.is_extended,
             is_fd: self.is_fd,
+            is_error: self.is_error,
             message_name: self.message_name.clone(),
             count: self.count,
             delta_count: self.delta_count,
@@ -283,8 +288,8 @@ struct TraceInner {
     next_seq: u64,
     ring: VecDeque<TraceEntry>,
     bus_counts: HashMap<String, usize>,
-    fixed: BTreeMap<(String, u32), FixedTraceRow>,
-    stats: BTreeMap<(String, u32), MessageStatAcc>,
+    fixed: BTreeMap<(String, u32, bool), FixedTraceRow>,
+    stats: BTreeMap<(String, u32, bool), MessageStatAcc>,
 }
 
 pub struct TraceBuffer {
@@ -322,7 +327,7 @@ impl TraceBuffer {
             signals,
         };
 
-        let key = (frame.bus_id.clone(), frame.id);
+        let key = (frame.bus_id.clone(), frame.id, frame.is_error);
         if let Some(existing) = inner.fixed.get_mut(&key) {
             let delta_us = frame
                 .timestamp_us
@@ -385,14 +390,14 @@ impl TraceBuffer {
         let mut inner = self.inner.write();
         inner.ring.retain(|e| e.frame.bus_id != bus_id);
         inner.bus_counts.remove(bus_id);
-        inner.fixed.retain(|(b, _), _| b != bus_id);
-        inner.stats.retain(|(b, _), _| b != bus_id);
+        inner.fixed.retain(|(b, _, _), _| b != bus_id);
+        inner.stats.retain(|(b, _, _), _| b != bus_id);
     }
 
     pub fn reset_statistics(&self, bus_id: Option<&str>) {
         let mut inner = self.inner.write();
         if let Some(b) = bus_id {
-            inner.stats.retain(|(k_bus, _), _| k_bus != b);
+            inner.stats.retain(|(k_bus, _, _), _| k_bus != b);
         } else {
             inner.stats.clear();
         }
@@ -484,7 +489,13 @@ impl TraceBuffer {
                     .iter()
                     .any(|s| contains_ascii_ci(&s.name, txt));
                 let src_match = contains_ascii_ci(&e.frame.source, txt);
-                if !msg_match && !sig_match && !src_match && !id_hex_contains(e.frame.id, txt) {
+                let err_match = e.frame.is_error && contains_ascii_ci("error frame", txt);
+                if !msg_match
+                    && !sig_match
+                    && !src_match
+                    && !err_match
+                    && !id_hex_contains(e.frame.id, txt)
+                {
                     return false;
                 }
             }
@@ -536,6 +547,7 @@ impl TraceBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canx_core::FrameDirection;
 
     fn make_frame(bus: &str, id: u32, ts_us: u64) -> CanFrame {
         let mut f = CanFrame::new_data(bus, id, vec![1, 2, 3, 4], false, false, "test");
@@ -642,5 +654,83 @@ mod tests {
         });
         assert_eq!(page_sig.entries.len(), 4);
         assert_eq!(page_sig.total, buf.snapshot_frames(Some("bus_b")).len());
+    }
+
+    #[test]
+    fn test_error_frame_non_collision_with_id_zero_and_text_search() {
+        let buf = TraceBuffer::new(1000);
+
+        // Valid 0x000 data frame
+        let data_frame = CanFrame {
+            timestamp_us: 10_000,
+            bus_id: "bus_pt".into(),
+            channel: 1,
+            id: 0x000,
+            is_extended: false,
+            is_fd: false,
+            brs: false,
+            esi: false,
+            is_rtr: false,
+            is_error: false,
+            dlc: 2,
+            data: vec![0xAA, 0xBB],
+            direction: FrameDirection::Rx,
+            source: "VN1630-VIRT-0001:ch1".into(),
+        };
+        buf.push(
+            data_frame,
+            Some("NMT_Msg".into()),
+            vec![make_signal("Cmd", 1.0, "")],
+        );
+
+        // Error frame with id: 0 on the exact same bus
+        let err_frame = CanFrame {
+            timestamp_us: 20_000,
+            bus_id: "bus_pt".into(),
+            channel: 1,
+            id: 0x000,
+            is_extended: false,
+            is_fd: false,
+            brs: false,
+            esi: false,
+            is_rtr: false,
+            is_error: true,
+            dlc: 0,
+            data: vec![],
+            direction: FrameDirection::Rx,
+            source: "VN1630-VIRT-0001:ch1".into(),
+        };
+        buf.push(err_frame, None, vec![]);
+
+        // query_fixed keeps both rows distinct
+        let fixed = buf.query_fixed(&["bus_pt".into()]);
+        assert_eq!(fixed.len(), 2);
+        assert_eq!(fixed.iter().filter(|r| !r.entry.frame.is_error).count(), 1);
+        assert_eq!(fixed.iter().filter(|r| r.entry.frame.is_error).count(), 1);
+
+        // query_statistics keeps both rows distinct and preserves TraceStatRow.is_error
+        let stats = buf.query_statistics(&["bus_pt".into()]);
+        assert_eq!(stats.len(), 2);
+        let normal_stat = stats.iter().find(|r| !r.is_error).expect("normal 0x000 stat");
+        let err_stat = stats.iter().find(|r| r.is_error).expect("error stat");
+        assert_eq!(normal_stat.id, 0);
+        assert_eq!(normal_stat.count, 1);
+        assert_eq!(err_stat.id, 0);
+        assert_eq!(err_stat.count, 1);
+
+        // Chronological text search "error" matches the error frame (and not the normal frame)
+        let err_page = buf.query_chronological(&TraceQuery {
+            bus_ids: vec!["bus_pt".into()],
+            text: Some("error".into()),
+            ..Default::default()
+        });
+        assert_eq!(err_page.total, 1);
+        assert_eq!(err_page.entries.len(), 1);
+        assert!(err_page.entries[0].frame.is_error);
+
+        // clear_bus removes both normal and error entries cleanly
+        buf.clear_bus("bus_pt");
+        assert!(buf.query_fixed(&["bus_pt".into()]).is_empty());
+        assert!(buf.query_statistics(&["bus_pt".into()]).is_empty());
     }
 }

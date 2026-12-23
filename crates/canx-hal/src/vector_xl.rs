@@ -1194,6 +1194,7 @@ pub struct VectorXlChannelSession {
     pub device_serial: String,
     pub is_fd_mode: bool,
     pub silent: bool,
+    pub self_ack: bool,
     tx_count: AtomicU64,
     rx_count: AtomicU64,
     error_count: AtomicU64,
@@ -1205,7 +1206,7 @@ unsafe impl Send for VectorXlChannelSession {}
 unsafe impl Sync for VectorXlChannelSession {}
 
 impl VectorXlChannelSession {
-    /// Open, configure (bitrate/sample point/FD/silent), and activate a real Vector XL channel.
+    /// Open, configure (bitrate/sample point/FD/silent/self-ack), and activate a real Vector XL channel.
     pub fn open_and_start(
         bus_id: String,
         logical_channel: u8,
@@ -1213,6 +1214,7 @@ impl VectorXlChannelSession {
         hardware_channel: u8,
         timing: ChannelBitTiming,
         silent: bool,
+        self_ack: bool,
     ) -> Result<Arc<Self>, HalError> {
         let api = VectorXlApi::load()?;
 
@@ -1365,8 +1367,9 @@ impl VectorXlChannelSession {
         }
 
         if let Some(set_mode) = api.xl_can_set_channel_mode {
-            // txReceipt=1, txrq=0
-            let _ = unsafe { set_mode(port_handle, target.channel_mask, 1, 0) };
+            // Enable software TX-ACK receipt into RX queue when self_ack is active and not in silent mode
+            let tx_receipt = if self_ack && !silent { 1 } else { 0 };
+            let _ = unsafe { set_mode(port_handle, target.channel_mask, tx_receipt, 0) };
         }
 
         let st = unsafe {
@@ -1389,12 +1392,13 @@ impl VectorXlChannelSession {
         }
 
         tracing::info!(
-            "Activated Vector XL {} CH{} (mask=0x{:X}, mode={}, silent={}, bus={}, dll={})",
+            "Activated Vector XL {} CH{} (mask=0x{:X}, mode={}, silent={}, self_ack={}, bus={}, dll={})",
             target.serial,
             target.hw_channel_1based,
             target.channel_mask,
             if use_fd { "CAN-FD V4" } else { "CAN 2.0 V3" },
             silent,
+            self_ack && !silent,
             bus_id,
             api.loaded_path
         );
@@ -1409,6 +1413,7 @@ impl VectorXlChannelSession {
             device_serial: target.serial,
             is_fd_mode: use_fd,
             silent,
+            self_ack,
             tx_count: AtomicU64::new(0),
             rx_count: AtomicU64::new(0),
             error_count: AtomicU64::new(0),
@@ -1645,7 +1650,41 @@ impl VectorXlChannelSession {
                             .store((cs.bus_status & XL_CHIPSTAT_BUSOFF) != 0, Ordering::Relaxed);
                     }
                     XL_CAN_EV_TAG_TX_OK => {
-                        // Local TX confirmation; already recorded by CanxEngine upon transmit
+                        if self.self_ack && !self.silent {
+                            let msg = unsafe { rx_ev.tag_data.can_tx_ok_msg };
+                            let is_extended = (msg.can_id & XL_CAN_EXT_MSG_ID) != 0;
+                            let id = if is_extended {
+                                msg.can_id & 0x1FFF_FFFF
+                            } else {
+                                msg.can_id & 0x7FF
+                            };
+                            let is_fd = (msg.msg_flags & XL_CAN_RXMSG_FLAG_EDL) != 0;
+                            let brs = (msg.msg_flags & XL_CAN_RXMSG_FLAG_BRS) != 0;
+                            let esi = (msg.msg_flags & XL_CAN_RXMSG_FLAG_ESI) != 0;
+                            let is_rtr = (msg.msg_flags & XL_CAN_RXMSG_FLAG_RTR) != 0;
+                            let len = dlc_to_len(msg.dlc, is_fd);
+
+                            self.rx_count.fetch_add(1, Ordering::Relaxed);
+                            frames.push(CanFrame {
+                                timestamp_us: ts_us,
+                                bus_id: self.bus_id.clone(),
+                                channel: self.logical_channel,
+                                id,
+                                is_extended,
+                                is_fd,
+                                brs,
+                                esi,
+                                is_rtr,
+                                is_error: false,
+                                dlc: msg.dlc,
+                                data: msg.data[..len].to_vec(),
+                                direction: FrameDirection::Rx,
+                                source: format!(
+                                    "hw_self_ack:{}:ch{}",
+                                    self.device_serial, self.hw_channel
+                                ),
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -1671,7 +1710,8 @@ impl VectorXlChannelSession {
                 match ev.tag {
                     XL_RECEIVE_MSG => {
                         let msg = unsafe { ev.tag_data.msg };
-                        if (msg.flags & XL_CAN_MSG_FLAG_TX_COMPLETED) != 0 {
+                        let is_tx_completed = (msg.flags & XL_CAN_MSG_FLAG_TX_COMPLETED) != 0;
+                        if is_tx_completed && !(self.self_ack && !self.silent) {
                             continue;
                         }
                         let is_extended = (msg.id & XL_CAN_EXT_MSG_ID) != 0;
@@ -1690,6 +1730,12 @@ impl VectorXlChannelSession {
                             self.rx_count.fetch_add(1, Ordering::Relaxed);
                         }
 
+                        let source = if is_tx_completed {
+                            format!("hw_self_ack:{}:ch{}", self.device_serial, self.hw_channel)
+                        } else {
+                            format!("hw:{}:ch{}", self.device_serial, self.hw_channel)
+                        };
+
                         frames.push(CanFrame {
                             timestamp_us: ts_us,
                             bus_id: self.bus_id.clone(),
@@ -1704,7 +1750,7 @@ impl VectorXlChannelSession {
                             dlc: len as u8,
                             data: msg.data[..len].to_vec(),
                             direction: FrameDirection::Rx,
-                            source: format!("hw:{}:ch{}", self.device_serial, self.hw_channel),
+                            source,
                         });
                     }
                     XL_CHIP_STATE => {
@@ -1725,6 +1771,8 @@ impl VectorXlChannelSession {
             channel_index: self.hw_channel,
             active: !self.closed.load(Ordering::Relaxed),
             bus_off: self.bus_off.load(Ordering::Relaxed),
+            silent: self.silent,
+            self_ack: self.self_ack,
             tx_count: self.tx_count.load(Ordering::Relaxed),
             rx_count: self.rx_count.load(Ordering::Relaxed),
             error_count: self.error_count.load(Ordering::Relaxed),
@@ -1825,6 +1873,7 @@ impl CanDriver for VectorVn1630Driver {
             &self.serial,
             channel,
             timing,
+            false,
             false,
         )?;
         self.sessions.lock().insert(channel, sess);

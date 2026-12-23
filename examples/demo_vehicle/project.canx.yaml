@@ -149,6 +149,200 @@ nodes:
     max_entries: 100000
     display_mode: chronological
     auto_record_path: null
+- id: cm_vcu_cockpit
+  name: VCU_Cockpit
+  position:
+    x: 960.0
+    y: 267.0
+  kind: custom_module
+  config:
+    module_dir: modules/cm_vcu_cockpit
+    description: Powertrain VCU Cockpit & Health Telemetry Monitor (CAN-FD + Ports + Panel/HTML Dual UI)
+    ui_mode: panel
+    enable_python: true
+    script_path: modules/cm_vcu_cockpit/logic.py
+    html_path: modules/cm_vcu_cockpit/ui/index.html
+    ports:
+    - id: p_can
+      name: can_pt
+      direction: in_out
+      kind: can_bus
+      side: top
+      unit: ''
+      read_only: false
+    - id: p_mode_in
+      name: drive_mode_req
+      direction: input
+      kind: signal
+      side: left
+      unit: ''
+      read_only: false
+    - id: p_speed_out
+      name: vehicle_speed
+      direction: output
+      kind: signal
+      side: right
+      unit: km/h
+      read_only: false
+    - id: p_health_evt
+      name: health_event
+      direction: output
+      kind: event
+      side: right
+      unit: ''
+      read_only: false
+    - id: p_telemetry
+      name: telemetry_json
+      direction: output
+      kind: json
+      side: bottom
+      unit: ''
+      read_only: false
+    panel_widgets:
+    - id: w_gauge_rpm
+      kind: gauge
+      label: Motor Speed
+      x: 16.0
+      y: 16.0
+      w: 184.0
+      h: 152.0
+      binding_kind: can_signal
+      binding_target: bus_pt_live::MCU_Status.MotorSpeed
+      min: 0.0
+      max: 10000.0
+      step: 100.0
+      unit: rpm
+      on_value: '1'
+      off_value: '0'
+      color: '#005fb8'
+    - id: w_gauge_soc
+      kind: gauge
+      label: Pack SOC
+      x: 216.0
+      y: 16.0
+      w: 184.0
+      h: 152.0
+      binding_kind: can_signal
+      binding_target: bus_pt_live::BMS_Status.PackSOC
+      min: 0.0
+      max: 100.0
+      step: 1.0
+      unit: '%'
+      on_value: '1'
+      off_value: '0'
+      color: '#0f7b3e'
+    - id: w_val_speed
+      kind: value_display
+      label: Vehicle Speed
+      x: 416.0
+      y: 16.0
+      w: 176.0
+      h: 72.0
+      binding_kind: port_out
+      binding_target: vehicle_speed
+      min: 0.0
+      max: 300.0
+      step: 1.0
+      unit: km/h
+      on_value: '1'
+      off_value: '0'
+      color: '#005fb8'
+    - id: w_val_volt
+      kind: value_display
+      label: Pack Voltage
+      x: 416.0
+      y: 96.0
+      w: 176.0
+      h: 72.0
+      binding_kind: can_signal
+      binding_target: bus_pt_live::BMS_Status.PackVoltage
+      min: 0.0
+      max: 800.0
+      step: 1.0
+      unit: V
+      on_value: '1'
+      off_value: '0'
+      color: '#0284c7'
+    - id: w_led_ready
+      kind: led
+      label: MCU Drive Ready
+      x: 608.0
+      y: 16.0
+      w: 144.0
+      h: 152.0
+      binding_kind: can_signal
+      binding_target: bus_pt_live::MCU_Status.DriveReady
+      min: 0.0
+      max: 1.0
+      step: 1.0
+      unit: ''
+      on_value: '1'
+      off_value: '0'
+      color: '#16a34a'
+    - id: w_slider_throttle
+      kind: slider
+      label: Throttle Pedal
+      x: 16.0
+      y: 184.0
+      w: 280.0
+      h: 64.0
+      binding_kind: sys_var
+      binding_target: Vehicle::ThrottlePct
+      min: 0.0
+      max: 100.0
+      step: 5.0
+      unit: '%'
+      on_value: '1'
+      off_value: '0'
+      color: '#005fb8'
+    - id: w_toggle_charge
+      kind: toggle
+      label: Charge Enable
+      x: 312.0
+      y: 184.0
+      w: 208.0
+      h: 64.0
+      binding_kind: sys_var
+      binding_target: Vehicle::Charging
+      min: 0.0
+      max: 1.0
+      step: 1.0
+      unit: ''
+      on_value: 'true'
+      off_value: 'false'
+      color: '#0f7b3e'
+    - id: w_btn_sport
+      kind: button
+      label: Send Sport VCU Cmd
+      x: 536.0
+      y: 184.0
+      w: 216.0
+      h: 64.0
+      binding_kind: none
+      binding_target: ''
+      min: 0.0
+      max: 100.0
+      step: 1.0
+      unit: ''
+      on_value: '1'
+      off_value: '0'
+      color: '#d97706'
+    - id: w_log_events
+      kind: log_box
+      label: VCU Cockpit Events
+      x: 16.0
+      y: 264.0
+      w: 736.0
+      h: 176.0
+      binding_kind: none
+      binding_target: ''
+      min: 0.0
+      max: 100.0
+      step: 1.0
+      unit: ''
+      on_value: '1'
+      off_value: '0'
+      color: '#334155'
 edges:
 - id: e_ch_bus
   source: ch_pt_1
@@ -195,6 +389,12 @@ edges:
 - id: e_ecu_mcu_bus_pt_live_1797790424918
   source: ecu_mcu
   source_handle: null
+  target: bus_pt_live
+  target_handle: null
+  bus_tap_ratio: null
+- id: e_bus_vcu_cockpit
+  source: cm_vcu_cockpit
+  source_handle: p_can
   target: bus_pt_live
   target_handle: null
   bus_tap_ratio: null

@@ -54,6 +54,10 @@ impl LogRecording {
 
         for f in frames {
             let ts_sec = (f.timestamp_us as f64) / 1_000_000.0;
+            if f.is_error {
+                writeln!(w, "{:11.6} {:<2} ErrorFrame", ts_sec, f.channel.max(1))?;
+                continue;
+            }
             let dir = match f.direction {
                 FrameDirection::Tx => "Tx",
                 _ => "Rx",
@@ -118,7 +122,7 @@ fn parse_asc_file(path: &Path, bus_id: &str) -> Result<Vec<CanFrame>, LogError> 
         }
 
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 6 {
+        if parts.len() < 3 {
             continue;
         }
         let Ok(ts_sec) = parts[0].parse::<f64>() else {
@@ -127,6 +131,41 @@ fn parse_asc_file(path: &Path, bus_id: &str) -> Result<Vec<CanFrame>, LogError> 
         let raw_ts_us = (ts_sec * 1_000_000.0).max(0.0) as u64;
         let first_ts = *base_ts_us.get_or_insert(raw_ts_us);
         let rel_ts_us = raw_ts_us.saturating_sub(first_ts);
+
+        // Classic CAN or CAN-FD ErrorFrame lines:
+        // e.g. `<ts> <ch> ErrorFrame` or `<ts> CANFD <ch> ... ErrorFrame ...`
+        if parts[2].eq_ignore_ascii_case("ErrorFrame")
+            || (parts[1].eq_ignore_ascii_case("CANFD")
+                && parts[2..].iter().any(|p| p.eq_ignore_ascii_case("ErrorFrame")))
+        {
+            let is_fd = parts[1].eq_ignore_ascii_case("CANFD");
+            let channel = if is_fd {
+                parts.get(2).and_then(|s| s.parse::<u8>().ok()).unwrap_or(1)
+            } else {
+                parts[1].parse::<u8>().unwrap_or(1)
+            };
+            frames.push(CanFrame {
+                timestamp_us: rel_ts_us,
+                bus_id: bus_id.to_string(),
+                channel,
+                id: 0,
+                is_extended: false,
+                is_fd,
+                brs: false,
+                esi: false,
+                is_rtr: false,
+                is_error: true,
+                dlc: 0,
+                data: Vec::new(),
+                direction: FrameDirection::Replay,
+                source: "log_replay".to_string(),
+            });
+            continue;
+        }
+
+        if parts.len() < 6 {
+            continue;
+        }
 
         // CANFD format: <ts> CANFD <ch> <dir> <id> <brs> <esi> <dlc> <len> <bytes...>
         if parts[1].eq_ignore_ascii_case("CANFD") && parts.len() >= 9 {
@@ -255,4 +294,65 @@ fn parse_csv_file(path: &Path, bus_id: &str) -> Result<Vec<CanFrame>, LogError> 
 
     frames.sort_by_key(|f| f.timestamp_us);
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_asc_error_frame_parse_and_write_roundtrip() {
+        let dir = std::env::temp_dir().join("canx_replay_err_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("input.asc");
+        let dst_path = dir.join("output.asc");
+
+        let asc_content = "\
+date Mon Jan  1 00:00:00 2026
+base hex  timestamps absolute
+Begin Triggerblock
+   0.100000 1  120        Rx d 4 01 02 03 04
+   0.250000 2  ErrorFrame
+   0.350000 CANFD 1 Rx ErrorFrame 0 0
+   0.500000 CANFD 1 Rx 200 1 0 8 8 11 22 33 44 55 66 77 88
+End TriggerBlock
+";
+        std::fs::write(&src_path, asc_content).unwrap();
+
+        let rec = LogRecording::load_file(&src_path, "bus_rep").unwrap();
+        assert_eq!(rec.frames.len(), 4);
+
+        assert!(!rec.frames[0].is_error);
+        assert_eq!(rec.frames[0].id, 0x120);
+
+        assert!(rec.frames[1].is_error);
+        assert_eq!(rec.frames[1].channel, 2);
+        assert_eq!(rec.frames[1].direction, FrameDirection::Replay);
+        assert_eq!(rec.frames[1].timestamp_us, 150_000);
+
+        assert!(rec.frames[2].is_error);
+        assert!(rec.frames[2].is_fd);
+        assert_eq!(rec.frames[2].channel, 1);
+        assert_eq!(rec.frames[2].direction, FrameDirection::Replay);
+
+        assert!(!rec.frames[3].is_error);
+        assert!(rec.frames[3].is_fd);
+        assert_eq!(rec.frames[3].id, 0x200);
+
+        LogRecording::write_asc(&dst_path, &rec.frames).unwrap();
+        let written = std::fs::read_to_string(&dst_path).unwrap();
+        assert!(written.contains("ErrorFrame"));
+
+        let rec2 = LogRecording::load_file(&dst_path, "bus_rep").unwrap();
+        assert_eq!(rec2.frames.len(), 4);
+        assert!(!rec2.frames[0].is_error);
+        assert!(rec2.frames[1].is_error);
+        assert_eq!(rec2.frames[1].channel, 2);
+        assert!(rec2.frames[2].is_error);
+        assert_eq!(rec2.frames[2].channel, 1);
+        assert!(!rec2.frames[3].is_error);
+        assert_eq!(rec2.frames[3].id, 0x200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -11,6 +11,8 @@ const MAX_VIRTUAL_RX_QUEUE: usize = 4096;
 struct VirtualChannelState {
     active: bool,
     bus_off: bool,
+    silent: bool,
+    self_ack: bool,
     timing: ChannelBitTiming,
     loopback_partner: Option<u8>,
     rx_queue: VecDeque<CanFrame>,
@@ -26,6 +28,8 @@ impl Default for VirtualChannelState {
         Self {
             active: false,
             bus_off: false,
+            silent: false,
+            self_ack: false,
             timing: ChannelBitTiming {
                 is_fd: true,
                 bitrate: 500_000,
@@ -85,6 +89,14 @@ impl VirtualVn1630Driver {
             let _ = channel_to_idx(p)?;
         }
         self.channels.write()[idx].loopback_partner = partner;
+        Ok(())
+    }
+
+    pub fn set_channel_mode(&self, channel: u8, silent: bool, self_ack: bool) -> Result<(), HalError> {
+        let idx = channel_to_idx(channel)?;
+        let mut chs = self.channels.write();
+        chs[idx].silent = silent;
+        chs[idx].self_ack = self_ack;
         Ok(())
     }
 
@@ -189,6 +201,12 @@ impl CanDriver for VirtualVn1630Driver {
 
     fn transmit(&self, channel: u8, mut frame: CanFrame) -> Result<Vec<CanFrame>, HalError> {
         let idx = channel_to_idx(channel)?;
+        if self.channels.read()[idx].silent {
+            return Err(HalError::ApiError {
+                code: -2,
+                msg: format!("Virtual CH{} is in Silent Mode (TX disabled)", channel),
+            });
+        }
         if self.should_drop() {
             return Ok(Vec::new());
         }
@@ -198,6 +216,12 @@ impl CanDriver for VirtualVn1630Driver {
         frame.channel = channel;
 
         let mut chs = self.channels.write();
+        if chs[idx].silent {
+            return Err(HalError::ApiError {
+                code: -2,
+                msg: format!("Virtual CH{} is in Silent Mode (TX disabled)", channel),
+            });
+        }
         if chs[idx].bus_off {
             chs[idx].error_count += 1;
             return Err(HalError::BusOff);
@@ -208,6 +232,21 @@ impl CanDriver for VirtualVn1630Driver {
         chs[idx].bits_accum += bits;
 
         let mut emitted = Vec::new();
+        // Single-node Self-ACK: echo TX frame onto own RX queue when enabled and not silent
+        if !chs[idx].silent && chs[idx].self_ack {
+            let mut self_rx = frame.clone();
+            self_rx.channel = channel;
+            self_rx.direction = FrameDirection::Rx;
+            self_rx.source = format!("{}:ch{}->self_ack", self.serial, channel);
+            chs[idx].rx_count += 1;
+            chs[idx].bits_accum += bits;
+            if chs[idx].rx_queue.len() >= MAX_VIRTUAL_RX_QUEUE {
+                chs[idx].rx_queue.pop_front();
+            }
+            chs[idx].rx_queue.push_back(self_rx.clone());
+            emitted.push(self_rx);
+        }
+
         // Optional virtual harness cross-channel loopback (e.g., CH1 wired to CH2)
         if let Some(partner) = chs[idx].loopback_partner {
             if let Ok(p_idx) = channel_to_idx(partner) {
@@ -242,6 +281,8 @@ impl CanDriver for VirtualVn1630Driver {
             channel_index: channel,
             active: st.active,
             bus_off: st.bus_off,
+            silent: st.silent,
+            self_ack: st.self_ack,
             tx_count: st.tx_count,
             rx_count: st.rx_count,
             error_count: st.error_count,
@@ -287,5 +328,54 @@ mod tests {
         }
         let drained = drv.poll_rx(2).unwrap();
         assert_eq!(drained.len(), MAX_VIRTUAL_RX_QUEUE);
+    }
+
+    #[test]
+    fn test_virtual_vn1630_self_ack_and_silent_mode() {
+        let drv = VirtualVn1630Driver::new("VN1630-VIRT-MODE");
+        drv.start_channel(1).unwrap();
+
+        let frame = CanFrame::new_data("bus_pt", 0x123, vec![0x11, 0x22], false, false, "ecu");
+
+        // 1. Default self_ack == false: TX succeeds without loopback partner and produces no self-echo
+        let emitted = drv.transmit(1, frame.clone()).unwrap();
+        assert!(emitted.is_empty());
+        assert!(drv.poll_rx(1).unwrap().is_empty());
+        let st0 = drv.channel_stats(1).unwrap();
+        assert!(!st0.silent);
+        assert!(!st0.self_ack);
+        assert_eq!(st0.tx_count, 1);
+        assert_eq!(st0.rx_count, 0);
+
+        // 2. self_ack == true, silent == false: echoes onto own rx_queue + emitted, increments rx_count
+        drv.set_channel_mode(1, false, true).unwrap();
+        let emitted = drv.transmit(1, frame.clone()).unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].direction, FrameDirection::Rx);
+        assert_eq!(emitted[0].channel, 1);
+        assert_eq!(emitted[0].source, "VN1630-VIRT-MODE:ch1->self_ack");
+
+        let rx = drv.poll_rx(1).unwrap();
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0].id, 0x123);
+        assert_eq!(rx[0].direction, FrameDirection::Rx);
+        assert_eq!(rx[0].source, "VN1630-VIRT-MODE:ch1->self_ack");
+
+        let st1 = drv.channel_stats(1).unwrap();
+        assert!(!st1.silent);
+        assert!(st1.self_ack);
+        assert_eq!(st1.tx_count, 2);
+        assert_eq!(st1.rx_count, 1);
+
+        // 3. silent == true (even with self_ack == true): rejects TX and suppresses self_ack
+        drv.set_channel_mode(1, true, true).unwrap();
+        let err = drv.transmit(1, frame).unwrap_err();
+        assert!(matches!(err, HalError::ApiError { code: -2, .. }));
+        assert!(drv.poll_rx(1).unwrap().is_empty());
+        let st2 = drv.channel_stats(1).unwrap();
+        assert!(st2.silent);
+        assert!(st2.self_ack);
+        assert_eq!(st2.tx_count, 2);
+        assert_eq!(st2.rx_count, 1);
     }
 }

@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>VCU_Cockpit — Powertrain Monitor</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: #f0f3f7;
+      color: #161c24;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 12px;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #ffffff;
+      border: 1px solid #c5cdd8;
+      border-radius: 3px;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+    }
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      color: #0f172a;
+    }
+    .subtitle {
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      color: #64748b;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 2px;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      border: 1px solid transparent;
+      transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+    }
+    .badge-ok { background: #ecfdf5; color: #0f7b3e; border-color: #86efac; }
+    .badge-warn { background: #fffbeb; color: #b45309; border-color: #fcd34d; }
+    .badge-crit { background: #fef2f2; color: #c62828; border-color: #fca5a5; }
+    .badge-muted { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(110px, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .kpi {
+      background: #ffffff;
+      border: 1px solid #c5cdd8;
+      border-radius: 3px;
+      padding: 8px 10px;
+    }
+    .kpi-lbl {
+      font-size: 10px;
+      font-weight: 600;
+      color: #526072;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+    }
+    .kpi-val {
+      margin-top: 4px;
+      font-family: Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 19px;
+      font-weight: 700;
+      color: #005fb8;
+    }
+    .kpi-unit {
+      font-size: 11px;
+      font-weight: 500;
+      color: #64748b;
+      margin-left: 3px;
+    }
+    .bar-track {
+      margin-top: 6px;
+      height: 5px;
+      background: #e2e8f0;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: #005fb8;
+      transition: width 130ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: width;
+    }
+
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #c5cdd8;
+      border-radius: 3px;
+      padding: 10px 12px;
+    }
+    .card-hdr {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 700;
+      color: #1e293b;
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 6px;
+      margin-bottom: 8px;
+    }
+    .ctrl-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .ctrl-row:last-child { margin-bottom: 0; }
+    .mode-group {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      border: 1px solid #aeb8c6;
+      background: #f8fafc;
+      color: #1e293b;
+      border-radius: 2px;
+      padding: 5px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn:hover { background: #e2e8f0; }
+    .btn-active {
+      background: #005fb8;
+      border-color: #005fb8;
+      color: #ffffff;
+    }
+    .btn-sport {
+      background: #d97706;
+      border-color: #b45309;
+      color: #ffffff;
+    }
+    .btn-sport:hover { background: #b45309; }
+    .btn-charge-on {
+      background: #0f7b3e;
+      border-color: #0f7b3e;
+      color: #ffffff;
+    }
+    input[type="range"] {
+      flex: 1;
+      min-width: 140px;
+      accent-color: #005fb8;
+    }
+    .mono { font-family: Consolas, monospace; }
+
+    .port-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+    .port-item {
+      background: #f8fafc;
+      border: 1px solid #d5dce6;
+      border-radius: 2px;
+      padding: 6px 8px;
+    }
+    .port-name { font-size: 11px; font-weight: 700; color: #334155; }
+    .port-val {
+      margin-top: 2px;
+      font-family: Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: #005fb8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    pre {
+      margin: 0;
+      height: 148px;
+      background: #161c24;
+      color: #dbeafe;
+      padding: 8px;
+      border-radius: 2px;
+      overflow: auto;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-group">
+      <span class="title">VCU_Cockpit · Powertrain Monitor</span>
+      <span id="meta-line" class="subtitle">Connecting to CanX SDK...</span>
+    </div>
+    <div style="display:flex; align-items:center; gap:6px;">
+      <span id="ready-pill" class="badge badge-muted">MCU: WAIT</span>
+      <span id="mode-pill" class="badge badge-muted">MODE: Normal</span>
+      <span id="health-pill" class="badge badge-ok">HEALTH: OK</span>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-lbl">Vehicle Speed</div>
+      <div class="kpi-val"><span id="kpi-speed">--</span><span class="kpi-unit">km/h</span></div>
+      <div class="bar-track"><div id="bar-speed" class="bar-fill"></div></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Motor Speed</div>
+      <div class="kpi-val"><span id="kpi-rpm">--</span><span class="kpi-unit">rpm</span></div>
+      <div class="bar-track"><div id="bar-rpm" class="bar-fill"></div></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Pack SOC</div>
+      <div class="kpi-val" style="color:#0f7b3e;"><span id="kpi-soc">--</span><span class="kpi-unit">%</span></div>
+      <div class="bar-track"><div id="bar-soc" class="bar-fill" style="background:#0f7b3e;"></div></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Pack Voltage</div>
+      <div class="kpi-val" style="color:#0284c7;"><span id="kpi-volt">--</span><span class="kpi-unit">V</span></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">HV Power</div>
+      <div class="kpi-val" style="color:#7c3aed;"><span id="kpi-power">--</span><span class="kpi-unit">kW</span></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Motor Torque</div>
+      <div class="kpi-val" style="color:#0f172a;"><span id="kpi-torque">--</span><span class="kpi-unit">Nm</span></div>
+    </div>
+  </div>
+
+  <div class="main-grid">
+    <div class="card">
+      <div class="card-hdr">
+        <span>VCU Driver Controls (CAN + SysVar)</span>
+        <span id="last-cmd" class="subtitle">Idle</span>
+      </div>
+      <div class="ctrl-row">
+        <span style="font-weight:600; min-width:74px;">Drive Mode:</span>
+        <div class="mode-group" id="mode-buttons">
+          <button class="btn" data-mode="Park">Park</button>
+          <button class="btn" data-mode="Eco">Eco</button>
+          <button class="btn btn-active" data-mode="Normal">Normal</button>
+          <button class="btn" data-mode="Sport">Sport</button>
+          <button class="btn" data-mode="Reverse">Reverse</button>
+        </div>
+      </div>
+      <div class="ctrl-row">
+        <span style="font-weight:600; min-width:74px;">Throttle:</span>
+        <input id="throttle-slider" type="range" min="0" max="100" step="5" value="35" />
+        <span id="throttle-val" class="mono" style="font-weight:700; min-width:44px; text-align:right;">35 %</span>
+      </div>
+      <div class="ctrl-row">
+        <button id="btn-charge" class="btn">Charge Enable: OFF</button>
+        <button id="btn-sport-cmd" class="btn btn-sport">Send Sport VCU Cmd</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <span>Module Port &amp; Thermal Snapshot</span>
+        <span class="subtitle">can_pt + 4 Ports</span>
+      </div>
+      <div class="port-grid">
+        <div class="port-item">
+          <div class="port-name">vehicle_speed (OUT)</div>
+          <div id="port-speed" class="port-val">--</div>
+        </div>
+        <div class="port-item">
+          <div class="port-name">health_event (OUT)</div>
+          <div id="port-health" class="port-val">None</div>
+        </div>
+        <div class="port-item">
+          <div class="port-name">Pack / Inv Temp</div>
+          <div id="temps-val" class="port-val">-- / -- °C</div>
+        </div>
+        <div class="port-item">
+          <div class="port-name">FaultLevel</div>
+          <div id="fault-val" class="port-val">0</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <span>Live Telemetry &amp; Event Log</span>
+      <button id="btn-clear-log" class="btn" style="padding:2px 8px;">Clear</button>
+    </div>
+    <pre id="event-log">Waiting for CanX live frames / Python UI state...</pre>
+  </div>
+
+  <script>
+    const logs = [];
+    let currentState = {};
+    let currentMode = "Normal";
+    let sliderDragging = false;
+
+    function appendLog(line) {
+      const ts = new Date().toLocaleTimeString();
+      logs.push(`[${ts}] ${line}`);
+      if (logs.length > 60) logs.shift();
+      const el = document.getElementById("event-log");
+      el.textContent = logs.join("\n");
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function fmt(val, digits) {
+      if (val === undefined || val === null || Number.isNaN(Number(val))) return "--";
+      return Number(val).toFixed(digits);
+    }
+
+    function renderSnapshot() {
+      const sigs = window.canx.getCanSignals() || {};
+      const ports = window.canx.getAllPorts() || {};
+      const st = currentState || {};
+
+      const rpm = st.motor_speed ?? sigs["bus_pt_live::MCU_Status.MotorSpeed"];
+      const torque = st.motor_torque ?? sigs["bus_pt_live::MCU_Status.MotorTorque"];
+      const invTemp = st.inverter_temp ?? sigs["bus_pt_live::MCU_Status.InverterTemp"];
+      const driveReady = st.drive_ready ?? Boolean(sigs["bus_pt_live::MCU_Status.DriveReady"]);
+
+      const soc = st.pack_soc ?? sigs["bus_pt_live::BMS_Status.PackSOC"];
+      const volt = st.pack_voltage ?? sigs["bus_pt_live::BMS_Status.PackVoltage"];
+      const curr = st.pack_current ?? sigs["bus_pt_live::BMS_Status.PackCurrent"];
+      const packTemp = st.pack_temp ?? sigs["bus_pt_live::BMS_Status.PackTemp"];
+      const fault = st.fault_level ?? sigs["bus_pt_live::BMS_Status.FaultLevel"] ?? 0;
+
+      const speed = st.vehicle_speed ?? ports.vehicle_speed ?? (rpm !== undefined ? Math.abs(rpm) * 0.0185 : undefined);
+      const powerKw = st.power_kw ?? (volt !== undefined && curr !== undefined ? -(volt * curr) / 1000.0 : undefined);
+      const health = st.health_status ?? (fault >= 3 ? "EMERGENCY" : fault === 2 ? "CRITICAL" : fault === 1 ? "WARNING" : "OK");
+
+      document.getElementById("kpi-speed").textContent = fmt(speed, 1);
+      document.getElementById("kpi-rpm").textContent = fmt(rpm, 0);
+      document.getElementById("kpi-soc").textContent = fmt(soc, 1);
+      document.getElementById("kpi-volt").textContent = fmt(volt, 1);
+      document.getElementById("kpi-power").textContent = fmt(powerKw, 1);
+      document.getElementById("kpi-torque").textContent = fmt(torque, 1);
+
+      document.getElementById("bar-speed").style.width = `${Math.min(100, Math.max(0, ((Number(speed) || 0) / 180) * 100))}%`;
+      document.getElementById("bar-rpm").style.width = `${Math.min(100, Math.max(0, ((Math.abs(Number(rpm) || 0)) / 10000) * 100))}%`;
+      document.getElementById("bar-soc").style.width = `${Math.min(100, Math.max(0, Number(soc) || 0))}%`;
+
+      const readyEl = document.getElementById("ready-pill");
+      readyEl.textContent = driveReady ? "MCU: READY" : "MCU: IDLE";
+      readyEl.className = "badge " + (driveReady ? "badge-ok" : "badge-muted");
+
+      currentMode = st.drive_mode || currentMode;
+      document.getElementById("mode-pill").textContent = `MODE: ${currentMode}`;
+      document.querySelectorAll("#mode-buttons .btn").forEach((btn) => {
+        btn.classList.toggle("btn-active", btn.dataset.mode === currentMode);
+      });
+
+      const healthEl = document.getElementById("health-pill");
+      healthEl.textContent = `HEALTH: ${health}`;
+      healthEl.className = "badge " + (fault >= 2 ? "badge-crit" : fault === 1 || health === "WARNING" ? "badge-warn" : "badge-ok");
+
+      const throttle = window.canx.getSysVar("Vehicle::ThrottlePct");
+      if (throttle !== undefined && !sliderDragging) {
+        document.getElementById("throttle-slider").value = String(throttle);
+        document.getElementById("throttle-val").textContent = `${Number(throttle).toFixed(0)} %`;
+      }
+
+      const charging = Boolean(window.canx.getSysVar("Vehicle::Charging"));
+      const chargeBtn = document.getElementById("btn-charge");
+      chargeBtn.textContent = charging ? "Charge Enable: ON" : "Charge Enable: OFF";
+      chargeBtn.classList.toggle("btn-charge-on", charging);
+
+      document.getElementById("port-speed").textContent = speed !== undefined ? `${fmt(speed, 2)} km/h` : "--";
+      document.getElementById("port-health").textContent = ports.health_event ? JSON.stringify(ports.health_event) : "None";
+      document.getElementById("temps-val").textContent = `${fmt(packTemp, 0)} / ${fmt(invTemp, 0)} °C`;
+      document.getElementById("fault-val").textContent = String(fault);
+      if (st.last_command) {
+        document.getElementById("last-cmd").textContent = st.last_command;
+      }
+    }
+
+    document.querySelectorAll("#mode-buttons .btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.mode;
+        currentMode = mode;
+        window.canx.sendAction("set_drive_mode", { mode });
+        appendLog(`Action -> set_drive_mode(${mode})`);
+        renderSnapshot();
+      });
+    });
+
+    const throttleEl = document.getElementById("throttle-slider");
+    throttleEl.addEventListener("pointerdown", () => { sliderDragging = true; });
+    window.addEventListener("pointerup", () => { sliderDragging = false; });
+    throttleEl.addEventListener("input", () => {
+      const val = Number(throttleEl.value);
+      document.getElementById("throttle-val").textContent = `${val} %`;
+      window.canx.setSysVar("Vehicle::ThrottlePct", val);
+    });
+
+    document.getElementById("btn-charge").addEventListener("click", () => {
+      const cur = Boolean(window.canx.getSysVar("Vehicle::Charging"));
+      const next = !cur;
+      window.canx.setSysVar("Vehicle::Charging", next);
+      window.canx.sendAction("toggle_charging", { enabled: next });
+      appendLog(`Action -> toggle_charging(${next})`);
+    });
+
+    document.getElementById("btn-sport-cmd").addEventListener("click", () => {
+      window.canx.sendAction("Send Sport VCU Cmd", 1);
+      appendLog("Action -> Send Sport VCU Cmd");
+    });
+
+    document.getElementById("btn-clear-log").addEventListener("click", () => {
+      logs.length = 0;
+      document.getElementById("event-log").textContent = "";
+    });
+
+    window.canx.onReady((meta) => {
+      const buses = (meta.connected_buses || []).join(", ") || "None";
+      const portCount = (meta.ports || []).length;
+      document.getElementById("meta-line").textContent = `Bus: ${buses} · Ports: ${portCount}`;
+      appendLog(`SDK ready (id=${meta.id}, bus=${buses})`);
+      renderSnapshot();
+    });
+
+    window.canx.onPort("*", (port, val) => {
+      if (port === "health_event") {
+        appendLog(`CRITICAL HEALTH EVENT: ${JSON.stringify(val)}`);
+      }
+      renderSnapshot();
+    });
+
+    window.canx.onState((st) => {
+      currentState = st || {};
+      if (st && st.status === "command_sent" && st.last_command) {
+        appendLog(`TX ${st.last_command}`);
+      }
+      renderSnapshot();
+    });
+
+    window.canx.onSysVar(() => {
+      renderSnapshot();
+    });
+  </script>
+</body>
+</html>

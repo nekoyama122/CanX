@@ -618,6 +618,10 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
   },
 
   runAutomationNode: async (nodeId) => {
+    if (get().measurementState !== "running") {
+      get().pushToast("error", "仿真测量未运行，请先点击「开始测量」启动仿真后再运行测试模块");
+      return;
+    }
     get().pushToast("info", `正在运行自动化脚本 (${nodeId})...`);
     try {
       const res = await api.runAutomation(nodeId);

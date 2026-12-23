@@ -59,6 +59,10 @@ pub struct ChannelRuntimeStats {
     pub channel_index: u8,
     pub active: bool,
     pub bus_off: bool,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub self_ack: bool,
     pub tx_count: u64,
     pub rx_count: u64,
     pub error_count: u64,

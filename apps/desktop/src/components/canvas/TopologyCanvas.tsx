@@ -63,12 +63,47 @@ type BusEdgeData = {
   onTapCommit: (edgeId: string, ratio: number | null) => void;
 };
 
-const PORT_KIND_COLOR: Record<string, string> = {
-  can_bus: "#005fb8",
-  signal: "#0f7b3e",
-  event: "#c26a00",
-  json: "#6d28d9",
+const PORT_KIND_META: Record<
+  string,
+  { tag: string; color: string; bg: string; border: string }
+> = {
+  can_bus: { tag: "CAN", color: "#005fb8", bg: "#e3f0fc", border: "#a6c9ee" },
+  signal: { tag: "SIG", color: "#13612b", bg: "#e3f4e8", border: "#a3d4b2" },
+  event: { tag: "EVT", color: "#995300", bg: "#fdf2dc", border: "#e6c486" },
+  json: { tag: "JSON", color: "#4c2894", bg: "#eee7fa", border: "#c8b5ec" },
 };
+
+const PORT_KIND_COLOR: Record<string, string> = {
+  can_bus: PORT_KIND_META.can_bus.color,
+  signal: PORT_KIND_META.signal.color,
+  event: PORT_KIND_META.event.color,
+  json: PORT_KIND_META.json.color,
+};
+
+function portDirArrow(side: string, direction: string): string {
+  if (direction === "in_out") {
+    return side === "top" || side === "bottom" ? "↕" : "↔";
+  }
+  const isInput = direction === "input";
+  switch (side) {
+    case "left":
+      return isInput ? "→" : "←";
+    case "right":
+      return isInput ? "←" : "→";
+    case "top":
+      return isInput ? "↓" : "↑";
+    case "bottom":
+      return isInput ? "↑" : "↓";
+    default:
+      return "•";
+  }
+}
+
+function portDirectionLabel(direction: string): string {
+  if (direction === "input") return "输入 Input";
+  if (direction === "output") return "输出 Output";
+  return "双向 InOut";
+}
 
 function getHandleCenter(
   node: ReturnType<typeof useInternalNode>,
@@ -244,6 +279,7 @@ const CanBusPerpendicularEdge: React.FC<EdgeProps> = ({
 
   const busNode = isSrcBus ? srcNode : dstNode;
   const modNode = isSrcBus ? dstNode : srcNode;
+  const modHandleId = isSrcBus ? targetHandleId : sourceHandleId;
   const busData = busNode.data as unknown as CanxFlowData | undefined;
 
   const busLeft = busNode.internals.positionAbsolute.x;
@@ -261,6 +297,11 @@ const CanBusPerpendicularEdge: React.FC<EdgeProps> = ({
   const modCenterX = modLeft + modW / 2;
   const modCenterY = modTop + modH / 2;
 
+  const customPortPt =
+    modNode.type === "customModule" && modHandleId
+      ? getHandleCenter(modNode, modHandleId)
+      : null;
+
   const effectiveRatio = dragRatio ?? edgeData.busTapRatio;
   const isInlineLeft = modRight <= busLeft + 24 && modTop < busY + 14 && modBottom > busY - 14;
   const isInlineRight = modLeft >= busRight - 24 && modTop < busY + 14 && modBottom > busY - 14;
@@ -269,7 +310,27 @@ const CanBusPerpendicularEdge: React.FC<EdgeProps> = ({
   let tapX = busLeft + busW / 2;
   let tapMovable = true;
 
-  if (isInlineLeft) {
+  if (customPortPt && (customPortPt.side === Position.Left || customPortPt.side === Position.Right)) {
+    const stepX = customPortPt.side === Position.Left ? customPortPt.x - 20 : customPortPt.x + 20;
+    const desiredX = effectiveRatio != null ? busLeft + effectiveRatio * busW : stepX;
+    tapX = Math.max(busLeft + 14, Math.min(busRight - 14, desiredX));
+    if (Math.abs(customPortPt.y - busY) < 6 && (isInlineLeft || isInlineRight)) {
+      tapX = isInlineLeft ? busLeft + 3 : busRight - 3;
+      tapMovable = false;
+      path = buildRoundedOrthogonalPath([
+        { x: customPortPt.x, y: customPortPt.y },
+        { x: tapX, y: busY },
+      ]);
+    } else {
+      path = buildRoundedOrthogonalPath([
+        { x: customPortPt.x, y: customPortPt.y },
+        { x: stepX, y: customPortPt.y },
+        { x: stepX, y: (customPortPt.y + busY) / 2 },
+        { x: tapX, y: (customPortPt.y + busY) / 2 },
+        { x: tapX, y: busY },
+      ]);
+    }
+  } else if (isInlineLeft) {
     tapX = busLeft + 3;
     tapMovable = false;
     if (busY >= modTop + 8 && busY <= modBottom - 8) {
@@ -305,14 +366,16 @@ const CanBusPerpendicularEdge: React.FC<EdgeProps> = ({
     }
   } else {
     const isAbove = modCenterY < busY;
-    const modEdgeY = isAbove ? modBottom : modTop;
-    const desiredX = effectiveRatio != null ? busLeft + effectiveRatio * busW : modCenterX;
+    const modEdgeY = customPortPt ? customPortPt.y : isAbove ? modBottom : modTop;
+    const defaultAnchorX = customPortPt ? customPortPt.x : modCenterX;
+    const desiredX = effectiveRatio != null ? busLeft + effectiveRatio * busW : defaultAnchorX;
     tapX = Math.max(busLeft + 14, Math.min(busRight - 14, desiredX));
 
-    const modAnchorX =
-      tapX >= modLeft + 14 && tapX <= modRight - 14
-        ? tapX
-        : Math.max(modLeft + 14, Math.min(modRight - 14, modCenterX));
+    const modAnchorX = customPortPt
+      ? customPortPt.x
+      : tapX >= modLeft + 14 && tapX <= modRight - 14
+      ? tapX
+      : Math.max(modLeft + 14, Math.min(modRight - 14, modCenterX));
 
     if (Math.abs(modAnchorX - tapX) < 1.5) {
       path = `M ${tapX} ${modEdgeY} L ${tapX} ${busY}`;
@@ -608,10 +671,24 @@ const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
             <div style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-primary)" }}>
               {topo.config.mapping.device_serial} · CH{topo.config.mapping.hardware_channel}
             </div>
-            {topo.config.fault_bus_off && (
-              <span className="pill pill-rose" style={{ width: "fit-content" }}>
-                Bus-Off
-              </span>
+            {(topo.config.silent || topo.config.self_ack || topo.config.fault_bus_off) && (
+              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+                {topo.config.silent && (
+                  <span className="pill pill-amber" title="只听模式 (Silent Mode)：禁止发包与总线应答">
+                    Silent
+                  </span>
+                )}
+                {!topo.config.silent && topo.config.self_ack && (
+                  <span className="pill pill-green" title="自应答模式 (Self-ACK) 已启用">
+                    Self-ACK
+                  </span>
+                )}
+                {topo.config.fault_bus_off && (
+                  <span className="pill pill-rose">
+                    Bus-Off
+                  </span>
+                )}
+              </div>
             )}
           </>
         )}
@@ -644,6 +721,8 @@ const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
                 {topo.kind === "automation_script" && (
                   <button
                     className="btn btn-sm btn-run nodrag"
+                    disabled={!running}
+                    title={running ? "运行此测试模块" : "请先启动仿真测量后再运行测试模块"}
                     onClick={(e) => {
                       e.stopPropagation();
                       onRunAuto(topo.id);
@@ -686,15 +765,16 @@ const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
 
 /**
  * Custom Multi-Port Module Node:
- * Renders user-defined named ports on Left / Right / Top / Bottom edges with type color coding.
- * Supports both CAN Bus attachment and peer-to-peer CustomModule <-> CustomModule wiring!
+ * Unified CANoe-style industrial card matching standard CanxModuleNode aesthetics,
+ * with non-overlapping dedicated connector rails (Top / Bottom) and dual-column port rows (Left / Right),
+ * semantic protocol badges (CAN / SIG / EVT / JSON), physically oriented flow arrows, and unclipped pins.
  */
 const CustomModuleFlowNode: React.FC<NodeProps> = ({ id, data, selected }) => {
   const { topo, running, onDoubleClick } = data as unknown as CanxFlowData;
   const updateNodeInternals = useUpdateNodeInternals();
 
   const ports = topo.kind === "custom_module" ? topo.config.ports : [];
-  const portSig = ports.map((p) => `${p.id}:${p.side}:${p.kind}:${p.direction}`).join("|");
+  const portSig = ports.map((p) => `${p.id}:${p.side}:${p.kind}:${p.direction}:${p.name}`).join("|");
 
   useEffect(() => {
     updateNodeInternals(id);
@@ -707,232 +787,248 @@ const CustomModuleFlowNode: React.FC<NodeProps> = ({ id, data, selected }) => {
   const topPorts = ports.filter((p) => p.side === "top");
   const bottomPorts = ports.filter((p) => p.side === "bottom");
 
-  const sideRows = Math.max(leftPorts.length, rightPorts.length, 1);
-  const minH = Math.max(82, 46 + sideRows * 22);
-  const minW = Math.max(210, Math.max(topPorts.length, bottomPorts.length) * 78 + 44);
+  const maxLeftChars = leftPorts.reduce((m, p) => Math.max(m, p.name.length), 0);
+  const maxRightChars = rightPorts.reduce((m, p) => Math.max(m, p.name.length), 0);
+  const lrWidth =
+    leftPorts.length > 0 && rightPorts.length > 0
+      ? Math.min(368, Math.max(244, (maxLeftChars + maxRightChars) * 6.5 + 114))
+      : leftPorts.length > 0 || rightPorts.length > 0
+      ? Math.min(286, Math.max(212, Math.max(maxLeftChars, maxRightChars) * 6.8 + 104))
+      : 212;
+  const tbWidth = Math.max(topPorts.length, bottomPorts.length) * 116 + 24;
+  const minW = Math.max(212, lrWidth, tbWidth);
 
-  const dirGlyph = (d: string) => (d === "input" ? "▸" : d === "output" ? "◂" : "◆");
+  const buildPinStyle = (
+    side: "top" | "bottom" | "left" | "right",
+    kind: string,
+    direction: string
+  ): React.CSSProperties => {
+    const meta = PORT_KIND_META[kind] ?? PORT_KIND_META.can_bus;
+    const isBidirOrBus = kind === "can_bus" || direction === "in_out";
+    const isInput = direction === "input" && !isBidirOrBus;
+
+    const base: React.CSSProperties = {
+      width: 10,
+      height: 10,
+      borderRadius: isBidirOrBus ? 2 : "50%",
+      background: isInput ? "#ffffff" : meta.color,
+      border: isInput ? `2px solid ${meta.color}` : "2px solid #ffffff",
+      boxShadow: isInput ? "0 0 0 1px #ffffff" : `0 0 0 1.5px ${meta.color}`,
+      zIndex: 6,
+    };
+
+    if (side === "top") {
+      return { ...base, top: -1, left: "50%", transform: "translate(-50%, -50%)" };
+    }
+    if (side === "bottom") {
+      return { ...base, bottom: -1, left: "50%", transform: "translate(-50%, 50%)" };
+    }
+    if (side === "left") {
+      return { ...base, left: -1, top: "50%", transform: "translate(-50%, -50%)" };
+    }
+    return { ...base, right: -1, top: "50%", transform: "translate(50%, -50%)" };
+  };
+
+  const portTitle = (p: (typeof ports)[number]) => {
+    const meta = PORT_KIND_META[p.kind] ?? PORT_KIND_META.can_bus;
+    const unitPart = p.unit ? ` · 单位: ${p.unit}` : "";
+    const roPart = p.kind === "can_bus" && p.read_only ? " · 只读" : "";
+    return `${p.name} [${meta.tag}] · ${portDirectionLabel(p.direction)}${unitPart}${roPart}`;
+  };
 
   return (
     <div
       className={`canx-node canx-custom-node ${selected ? "selected" : ""}`}
-      style={{ minWidth: minW, minHeight: minH, position: "relative" }}
+      style={{ minWidth: minW }}
       onDoubleClick={(e) => {
         e.stopPropagation();
         onDoubleClick(topo);
       }}
-      title="双击打开自定义模组（拖拽 UI 设计器 / HTML 代码 / 自定义接口编辑器）"
+      title="双击打开自定义模组（运行视图 / 拖拽设计器 / HTML 源码 / 接口配置）"
     >
-      {/* Top Ports */}
-      {topPorts.map((p, idx) => {
-        const pct = ((idx + 1) / (topPorts.length + 1)) * 100;
-        const c = PORT_KIND_COLOR[p.kind] ?? "#005fb8";
-        return (
-          <React.Fragment key={p.id}>
-            <Handle
-              id={p.id}
-              type="source"
-              position={Position.Top}
-              style={{
-                left: `${pct}%`,
-                top: -5,
-                width: 10,
-                height: 10,
-                background: p.direction === "input" ? "#ffffff" : c,
-                border: `2px solid ${c}`,
-              }}
-              title={`${p.name} (${p.direction} / ${p.kind})`}
-            />
-            <span
-              style={{
-                position: "absolute",
-                left: `${pct}%`,
-                top: 4,
-                transform: "translateX(-50%)",
-                fontSize: 9,
-                fontFamily: "var(--font-mono)",
-                color: c,
-                pointerEvents: "none",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {p.name}
-            </span>
-          </React.Fragment>
-        );
-      })}
+      {/* Top Connector Rail */}
+      {topPorts.length > 0 && (
+        <div className="cm-port-rail cm-port-rail-top">
+          {topPorts.map((p) => {
+            const meta = PORT_KIND_META[p.kind] ?? PORT_KIND_META.can_bus;
+            return (
+              <div key={p.id} className="cm-port-rail-cell" title={portTitle(p)}>
+                <Handle
+                  id={p.id}
+                  type="source"
+                  position={Position.Top}
+                  className="cm-node-handle"
+                  style={buildPinStyle("top", p.kind, p.direction)}
+                  title={portTitle(p)}
+                />
+                <div className="cm-port-chip">
+                  <span
+                    className="cm-port-tag"
+                    style={{ background: meta.bg, color: meta.color, borderColor: meta.border }}
+                  >
+                    {meta.tag}
+                  </span>
+                  <span className="cm-port-name">{p.name}</span>
+                  <span className="cm-port-dir" style={{ color: meta.color }}>
+                    {portDirArrow("top", p.direction)}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
-      {/* Bottom Ports */}
-      {bottomPorts.map((p, idx) => {
-        const pct = ((idx + 1) / (bottomPorts.length + 1)) * 100;
-        const c = PORT_KIND_COLOR[p.kind] ?? "#005fb8";
-        return (
-          <React.Fragment key={p.id}>
-            <Handle
-              id={p.id}
-              type="source"
-              position={Position.Bottom}
-              style={{
-                left: `${pct}%`,
-                bottom: -5,
-                width: 10,
-                height: 10,
-                background: p.direction === "input" ? "#ffffff" : c,
-                border: `2px solid ${c}`,
-              }}
-              title={`${p.name} (${p.direction} / ${p.kind})`}
-            />
-            <span
-              style={{
-                position: "absolute",
-                left: `${pct}%`,
-                bottom: 4,
-                transform: "translateX(-50%)",
-                fontSize: 9,
-                fontFamily: "var(--font-mono)",
-                color: c,
-                pointerEvents: "none",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {p.name}
-            </span>
-          </React.Fragment>
-        );
-      })}
-
-      {/* Header */}
-      <div
-        className="canx-node-hdr"
-        style={{
-          marginTop: topPorts.length > 0 ? 12 : 0,
-          background: "#edf3fb",
-          borderBottomColor: "#c9d7ea",
-        }}
-      >
+      {/* Unified Industrial Header (matches CanxModuleNode exactly) */}
+      <div className="canx-node-hdr">
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <Blocks size={13} color="#005fb8" />
+          <Blocks size={14} color="#005fb8" style={{ flexShrink: 0 }} />
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {topo.name}
           </span>
         </div>
         <span className={`pill ${topo.config.ui_mode === "html" ? "pill-purple" : "pill-blue"}`}>
-          {topo.config.ui_mode === "html" ? "HTML" : "PANEL"}
+          Custom
         </span>
       </div>
 
-      {/* Body with Left & Right Port Rows */}
-      <div
-        className="canx-node-body"
-        style={{
-          paddingBottom: bottomPorts.length > 0 ? 16 : 8,
-          gap: 4,
-        }}
-      >
-        {ports.length === 0 ? (
-          <div style={{ fontSize: 11, color: "var(--text-muted)", textAlign: "center", padding: "6px 0" }}>
-            空模组 · 双击编辑接口与 UI
+      {/* Main Port Matrix (Left / Right) or Empty Hint */}
+      {ports.length === 0 ? (
+        <div className="canx-node-body" style={{ padding: "8px 10px" }}>
+          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+            空模组 · 双击配置端口与界面
           </div>
-        ) : (
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 14, minHeight: sideRows * 20 }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
-              {leftPorts.map((p) => {
-                const c = PORT_KIND_COLOR[p.kind] ?? "#005fb8";
-                return (
-                  <div
-                    key={p.id}
-                    style={{
-                      position: "relative",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 4,
-                      height: 18,
-                      fontSize: 10,
-                      fontFamily: "var(--font-mono)",
-                      color: "#1e293b",
-                    }}
+        </div>
+      ) : leftPorts.length > 0 || rightPorts.length > 0 ? (
+        <div className="cm-ports-grid">
+          <div className="cm-port-col cm-port-col-left">
+            {leftPorts.map((p) => {
+              const meta = PORT_KIND_META[p.kind] ?? PORT_KIND_META.can_bus;
+              return (
+                <div key={p.id} className="cm-port-row cm-port-row-left" title={portTitle(p)}>
+                  <Handle
+                    id={p.id}
+                    type="source"
+                    position={Position.Left}
+                    className="cm-node-handle"
+                    style={buildPinStyle("left", p.kind, p.direction)}
+                    title={portTitle(p)}
+                  />
+                  <span className="cm-port-dir" style={{ color: meta.color }}>
+                    {portDirArrow("left", p.direction)}
+                  </span>
+                  <span
+                    className="cm-port-tag"
+                    style={{ background: meta.bg, color: meta.color, borderColor: meta.border }}
                   >
-                    <Handle
-                      id={p.id}
-                      type="source"
-                      position={Position.Left}
-                      style={{
-                        left: -15,
-                        top: "50%",
-                        transform: "translateY(-50%)",
-                        width: 10,
-                        height: 10,
-                        background: p.direction === "input" ? "#ffffff" : c,
-                        border: `2px solid ${c}`,
-                      }}
-                      title={`${p.name} (${p.direction} / ${p.kind})`}
-                    />
-                    <span style={{ color: c, fontWeight: 700 }}>{dirGlyph(p.direction)}</span>
-                    <span>{p.name}</span>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-end" }}>
-              {rightPorts.map((p) => {
-                const c = PORT_KIND_COLOR[p.kind] ?? "#005fb8";
-                return (
-                  <div
-                    key={p.id}
-                    style={{
-                      position: "relative",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 4,
-                      height: 18,
-                      fontSize: 10,
-                      fontFamily: "var(--font-mono)",
-                      color: "#1e293b",
-                    }}
-                  >
-                    <span>{p.name}</span>
-                    <span style={{ color: c, fontWeight: 700 }}>{dirGlyph(p.direction)}</span>
-                    <Handle
-                      id={p.id}
-                      type="source"
-                      position={Position.Right}
-                      style={{
-                        right: -15,
-                        top: "50%",
-                        transform: "translateY(-50%)",
-                        width: 10,
-                        height: 10,
-                        background: p.direction === "input" ? "#ffffff" : c,
-                        border: `2px solid ${c}`,
-                      }}
-                      title={`${p.name} (${p.direction} / ${p.kind})`}
-                    />
-                  </div>
-                );
-              })}
-            </div>
+                    {meta.tag}
+                  </span>
+                  <span className="cm-port-name">{p.name}</span>
+                </div>
+              );
+            })}
           </div>
-        )}
 
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            fontSize: 10,
-            color: "var(--text-muted)",
-            borderTop: "1px solid #eceff4",
-            paddingTop: 4,
-            marginTop: 2,
-          }}
-        >
-          <span>{ports.length} 接口 · {topo.config.panel_widgets.length} 控件</span>
-          <span style={{ color: running && topo.config.enable_python ? "#0f7b3e" : "var(--text-muted)" }}>
-            {topo.config.enable_python ? (running ? "● PY运行" : "○ PY") : "纯UI"}
+          <div className="cm-port-col cm-port-col-right">
+            {rightPorts.map((p) => {
+              const meta = PORT_KIND_META[p.kind] ?? PORT_KIND_META.can_bus;
+              return (
+                <div key={p.id} className="cm-port-row cm-port-row-right" title={portTitle(p)}>
+                  <span className="cm-port-name">{p.name}</span>
+                  <span
+                    className="cm-port-tag"
+                    style={{ background: meta.bg, color: meta.color, borderColor: meta.border }}
+                  >
+                    {meta.tag}
+                  </span>
+                  <span className="cm-port-dir" style={{ color: meta.color }}>
+                    {portDirArrow("right", p.direction)}
+                  </span>
+                  <Handle
+                    id={p.id}
+                    type="source"
+                    position={Position.Right}
+                    className="cm-node-handle"
+                    style={buildPinStyle("right", p.kind, p.direction)}
+                    title={portTitle(p)}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Unified Footer Status & Action Row (matches ECU / Test Module style) */}
+      <div className="cm-node-footer">
+        <div className="cm-footer-status">
+          <span
+            style={{
+              color:
+                topo.config.enable_python && running
+                  ? "#188038"
+                  : "var(--text-muted)",
+              fontWeight: 500,
+            }}
+          >
+            ●{" "}
+            {topo.config.enable_python
+              ? running
+                ? "运行中"
+                : "空闲"
+              : "纯UI"}
+          </span>
+          <span className="cm-footer-sep">·</span>
+          <span className="cm-footer-meta">
+            {topo.config.ui_mode === "html"
+              ? "HTML"
+              : `Panel (${topo.config.panel_widgets.length})`}
           </span>
         </div>
+        <button
+          className="btn btn-sm nodrag"
+          style={{ height: 20, padding: "1px 6px", fontSize: 10.5 }}
+          onClick={(e) => {
+            e.stopPropagation();
+            onDoubleClick(topo);
+          }}
+        >
+          <ExternalLink size={10} /> 打开
+        </button>
       </div>
+
+      {/* Bottom Connector Rail */}
+      {bottomPorts.length > 0 && (
+        <div className="cm-port-rail cm-port-rail-bottom">
+          {bottomPorts.map((p) => {
+            const meta = PORT_KIND_META[p.kind] ?? PORT_KIND_META.can_bus;
+            return (
+              <div key={p.id} className="cm-port-rail-cell" title={portTitle(p)}>
+                <div className="cm-port-chip">
+                  <span
+                    className="cm-port-tag"
+                    style={{ background: meta.bg, color: meta.color, borderColor: meta.border }}
+                  >
+                    {meta.tag}
+                  </span>
+                  <span className="cm-port-name">{p.name}</span>
+                  <span className="cm-port-dir" style={{ color: meta.color }}>
+                    {portDirArrow("bottom", p.direction)}
+                  </span>
+                </div>
+                <Handle
+                  id={p.id}
+                  type="source"
+                  position={Position.Bottom}
+                  className="cm-node-handle"
+                  style={buildPinStyle("bottom", p.kind, p.direction)}
+                  title={portTitle(p)}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
@@ -1041,7 +1137,8 @@ function computeAutoLayout(project: CanxProject): CanxProject {
     );
 
     const maxCols = Math.max(topPeers.length, bottomPeers.length, 2);
-    const busLen = Math.max(540, maxCols * 225 + 60);
+    const hasCustomBottom = bottomPeers.some((p) => p.kind === "custom_module");
+    const busLen = Math.max(540, maxCols * (hasCustomBottom ? 265 : 225) + 60);
 
     bus.position = { x: BUS_START_X, y: currentY };
     bus.config.length = busLen;
@@ -1060,10 +1157,11 @@ function computeAutoLayout(project: CanxProject): CanxProject {
       placed.add(p.id);
     });
 
-    // Evenly spaced row below bus (Trace & Scope)
+    // Evenly spaced row below bus (Trace, Scope & Custom Modules)
     bottomPeers.forEach((p, idx) => {
       const spacing = busLen / (bottomPeers.length + 1);
-      p.position = { x: Math.round(BUS_START_X + spacing * (idx + 1) - 92), y: currentY + 115 };
+      const halfW = p.kind === "custom_module" ? 136 : 92;
+      p.position = { x: Math.round(BUS_START_X + spacing * (idx + 1) - halfW), y: currentY + 115 };
       placed.add(p.id);
     });
 

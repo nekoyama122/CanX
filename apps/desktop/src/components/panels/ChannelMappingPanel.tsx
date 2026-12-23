@@ -209,18 +209,45 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
             </select>
           </div>
         </div>
-        <div style={{ marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+        <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={cfg.silent}
+                onChange={(e) => updateCfg({ silent: e.target.checked })}
+              />
+              <span><b>只听模式 (Silent Mode)</b> — 仅监听总线报文，禁止向物理总线发包（实车联调推荐先开启）</span>
+            </label>
+            <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+              切换虚拟/真实硬件仅改此处映射，画布连线与脚本无需改动
+            </span>
+          </div>
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12,
+              cursor: cfg.silent ? "not-allowed" : "pointer",
+              opacity: cfg.silent ? 0.6 : 1,
+            }}
+            title={
+              cfg.silent
+                ? "Silent Mode 已启用，Self-ACK 在运行期会被抑制"
+                : "虚拟通道模拟单节点自应答并回显发送帧到 Trace RX；Vector XL 硬件开启 TX-ACK 回执 (TX_OK/TX_COMPLETED)，物理总线应答仍取决于硬件/收发器配置"
+            }
+          >
             <input
               type="checkbox"
-              checked={cfg.silent}
-              onChange={(e) => updateCfg({ silent: e.target.checked })}
+              checked={Boolean(cfg.self_ack)}
+              disabled={cfg.silent}
+              onChange={(e) => updateCfg({ self_ack: e.target.checked })}
             />
-            <span><b>只听模式 (Silent Mode)</b> — 仅监听总线报文，禁止向物理总线发包（实车联调推荐先开启）</span>
+            <span>
+              <b>自应答模式 (Self-ACK)</b> — 虚拟通道模拟单节点自应答并将 TX 帧回显至 Trace RX；Vector XL 硬件启用 TX-ACK 回执（<code>TX_OK</code>/<code>TX_COMPLETED</code>，物理单节点应答依赖硬件/收发器配置；Silent 模式下自动抑制）
+            </span>
           </label>
-          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-            切换虚拟/真实硬件仅改此处映射，画布连线与脚本无需改动
-          </span>
         </div>
       </div>
 

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   BarChart3,
@@ -43,6 +44,7 @@ interface FilterMsgItem {
   id: number;
   name?: string;
   isExtended?: boolean;
+  isError?: boolean;
 }
 
 type FilterListKind = "pass" | "stop";
@@ -61,6 +63,7 @@ interface RowContextPayload {
   id: number;
   name?: string;
   isExtended?: boolean;
+  isError?: boolean;
 }
 
 function computeStatsSig(rows: TraceStatRow[]): string {
@@ -68,27 +71,31 @@ function computeStatsSig(rows: TraceStatRow[]): string {
   let totalCnt = 0;
   let tsMix = 0;
   let sigCnt = 0;
+  let errCnt = 0;
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     totalCnt += r.count;
     tsMix = (tsMix + (r.last_timestamp_us % 1_000_000_007)) % 1_000_000_007;
     sigCnt += r.signals.length;
+    if (r.is_error) errCnt += 1;
   }
   const first = rows[0];
   const last = rows[rows.length - 1];
-  return `${rows.length}|${totalCnt}|${tsMix}|${sigCnt}|${first.bus_id}:${first.id}|${last.bus_id}:${last.id}`;
+  return `${rows.length}|${totalCnt}|${tsMix}|${sigCnt}|${errCnt}|${first.bus_id}:${first.id}:${first.is_error ? 1 : 0}|${last.bus_id}:${last.id}:${last.is_error ? 1 : 0}`;
 }
 
 function computeFixedSig(queryKey: string, rows: FixedTraceRow[]): string {
   if (rows.length === 0) return `${queryKey}|0`;
   let totalCnt = 0;
   let tsMix = 0;
+  let errCnt = 0;
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     totalCnt += r.count;
     tsMix = (tsMix + (r.entry.frame.timestamp_us % 1_000_000_007)) % 1_000_000_007;
+    if (r.entry.frame.is_error) errCnt += 1;
   }
-  return `${queryKey}|${rows.length}|${totalCnt}|${tsMix}`;
+  return `${queryKey}|${rows.length}|${totalCnt}|${tsMix}|${errCnt}`;
 }
 
 interface MemoChronoRowProps {
@@ -105,14 +112,16 @@ interface MemoChronoRowProps {
 
 const TraceChronoRow = React.memo<MemoChronoRowProps>(
   ({ entry: e, rowKey, displayTime, isOpen, isSel, onBeginDrag, onSelect, onToggleExpand, onContext }) => {
+    const isError = Boolean(e.frame.is_error);
     const dragItem: FilterMsgItem = {
       id: e.frame.id,
-      name: e.message_name ?? undefined,
+      name: e.message_name ?? (isError ? "Error Frame" : undefined),
       isExtended: e.frame.is_extended,
+      isError,
     };
     return (
       <tr
-        className={`trace-row-draggable ${isSel ? "row-selected" : ""}`}
+        className={`trace-row-draggable${isError ? " trace-row-error" : ""}${isSel ? " row-selected" : ""}`}
         style={{ height: TRACE_ROW_H }}
         onMouseDown={(ev) => onBeginDrag(ev, dragItem, "trace")}
         onClick={() => onSelect(rowKey)}
@@ -124,8 +133,9 @@ const TraceChronoRow = React.memo<MemoChronoRowProps>(
             x: ev.clientX,
             y: ev.clientY,
             id: e.frame.id,
-            name: e.message_name ?? undefined,
+            name: e.message_name ?? (isError ? "Error Frame" : undefined),
             isExtended: e.frame.is_extended,
+            isError,
           });
         }}
       >
@@ -145,14 +155,22 @@ const TraceChronoRow = React.memo<MemoChronoRowProps>(
             ) : (
               <span style={{ width: 12 }} />
             )}
-            <Mail size={12} color={isSel ? "#ffffff" : e.frame.is_error ? "#c62828" : "#4a5565"} />
+            {isError ? (
+              <AlertTriangle size={12} color={isSel ? "#ffffff" : "#c62828"} />
+            ) : (
+              <Mail size={12} color={isSel ? "#ffffff" : "#4a5565"} />
+            )}
           </div>
         </td>
         <td>{displayTime}</td>
         <td>CAN {e.frame.channel || 1}</td>
-        <td style={{ fontWeight: 600 }}>{e.frame.id.toString(16).toUpperCase().padStart(3, "0")}</td>
-        <td style={{ fontWeight: 600 }}>{e.message_name ?? ""}</td>
-        <td>{e.frame.is_error ? "Error Frame" : e.frame.is_fd ? "CAN FD Frame" : "CAN Frame"}</td>
+        <td style={{ fontWeight: 600 }}>
+          {isError && e.frame.id === 0
+            ? "ERR"
+            : e.frame.id.toString(16).toUpperCase().padStart(3, "0")}
+        </td>
+        <td style={{ fontWeight: 600 }}>{e.message_name ?? (isError ? "Error Frame" : "")}</td>
+        <td>{isError ? "Error Frame" : e.frame.is_fd ? "CAN FD Frame" : "CAN Frame"}</td>
         <td>{e.frame.direction === "replay" ? "Rpl" : e.frame.direction === "tx" ? "Tx" : "Rx"}</td>
         <td>{e.frame.dlc}</td>
         <td>{e.frame.data.length}</td>
@@ -181,15 +199,17 @@ interface MemoFixedRowProps {
 const TraceFixedRow = React.memo<MemoFixedRowProps>(
   ({ row: r, rowKey, displayTime, isOpen, isSel, onBeginDrag, onSelect, onToggleExpand, onContext }) => {
     const e = r.entry;
+    const isError = Boolean(e.frame.is_error);
     const changedSet = useMemo(() => new Set(r.changed_byte_indices), [r.changed_byte_indices]);
     const dragItem: FilterMsgItem = {
       id: e.frame.id,
-      name: e.message_name ?? undefined,
+      name: e.message_name ?? (isError ? "Error Frame" : undefined),
       isExtended: e.frame.is_extended,
+      isError,
     };
     return (
       <tr
-        className={`trace-row-draggable ${isSel ? "row-selected" : ""}`}
+        className={`trace-row-draggable${isError ? " trace-row-error" : ""}${isSel ? " row-selected" : ""}`}
         style={{ height: TRACE_ROW_H }}
         onMouseDown={(ev) => onBeginDrag(ev, dragItem, "trace")}
         onClick={() => onSelect(rowKey)}
@@ -201,8 +221,9 @@ const TraceFixedRow = React.memo<MemoFixedRowProps>(
             x: ev.clientX,
             y: ev.clientY,
             id: e.frame.id,
-            name: e.message_name ?? undefined,
+            name: e.message_name ?? (isError ? "Error Frame" : undefined),
             isExtended: e.frame.is_extended,
+            isError,
           });
         }}
       >
@@ -222,14 +243,22 @@ const TraceFixedRow = React.memo<MemoFixedRowProps>(
             ) : (
               <span style={{ width: 12 }} />
             )}
-            <Mail size={12} color={isSel ? "#ffffff" : "#4a5565"} />
+            {isError ? (
+              <AlertTriangle size={12} color={isSel ? "#ffffff" : "#c62828"} />
+            ) : (
+              <Mail size={12} color={isSel ? "#ffffff" : "#4a5565"} />
+            )}
           </div>
         </td>
         <td>{displayTime}</td>
         <td>CAN {e.frame.channel || 1}</td>
-        <td style={{ fontWeight: 600 }}>{e.frame.id.toString(16).toUpperCase().padStart(3, "0")}</td>
-        <td style={{ fontWeight: 600 }}>{e.message_name ?? ""}</td>
-        <td>{e.frame.is_fd ? "CAN FD Frame" : "CAN Frame"}</td>
+        <td style={{ fontWeight: 600 }}>
+          {isError && e.frame.id === 0
+            ? "ERR"
+            : e.frame.id.toString(16).toUpperCase().padStart(3, "0")}
+        </td>
+        <td style={{ fontWeight: 600 }}>{e.message_name ?? (isError ? "Error Frame" : "")}</td>
+        <td>{isError ? "Error Frame" : e.frame.is_fd ? "CAN FD Frame" : "CAN Frame"}</td>
         <td>{e.frame.direction === "replay" ? "Rpl" : e.frame.direction === "tx" ? "Tx" : "Rx"}</td>
         <td>{e.frame.dlc}</td>
         <td>{e.frame.data.length}</td>
@@ -277,8 +306,32 @@ function formatStatSignalVal(val: number): string {
   return val.toFixed(3);
 }
 
-function filterItemKey(list: FilterListKind, id: number): string {
-  return `${list}:${id}`;
+function filterMsgMatchKey(id: number, isError?: boolean): string {
+  return `${id}:${isError ? "err" : "ok"}`;
+}
+
+function filterItemKey(list: FilterListKind, id: number, isError?: boolean): string {
+  return `${list}:${id}:${isError ? "err" : "ok"}`;
+}
+
+function traceStatKey(busId: string, id: number, isError?: boolean): string {
+  return `${busId}_${id}_${isError ? "err" : "ok"}`;
+}
+
+function parseStatKeyMeta(statKey: string): { id: number; isError: boolean } | null {
+  const lastIdx = statKey.lastIndexOf("_");
+  if (lastIdx <= 0) return null;
+  const errFlag = statKey.slice(lastIdx + 1);
+  const prevIdx = statKey.lastIndexOf("_", lastIdx - 1);
+  if (prevIdx < 0) return null;
+  const id = Number(statKey.slice(prevIdx + 1, lastIdx));
+  if (Number.isNaN(id)) return null;
+  return { id, isError: errFlag === "err" };
+}
+
+function formatTraceIdDisplay(id: number, isExtended?: boolean, isError?: boolean): string {
+  if (isError && id === 0) return "ERR";
+  return formatCanIdHex(id, isExtended);
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -331,7 +384,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const [statsUnit, setStatsUnit] = useState<"ms" | "s">("ms");
   const [statRows, setStatRows] = useState<TraceStatRow[]>([]);
   const [pinnedStatItems, setPinnedStatItems] = useState<FilterMsgItem[]>([]);
-  const [selectedStatIds, setSelectedStatIds] = useState<Set<number>>(() => new Set());
+  const [selectedStatIds, setSelectedStatIds] = useState<Set<string>>(() => new Set());
   const [expandedStats, setExpandedStats] = useState<Record<string, boolean>>({});
   const [showTxBar, setShowTxBar] = useState(false);
 
@@ -374,13 +427,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const [total, setTotal] = useState(0);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
-  const [rowMenu, setRowMenu] = useState<{
-    x: number;
-    y: number;
-    id: number;
-    name?: string;
-    isExtended?: boolean;
-  } | null>(null);
+  const [rowMenu, setRowMenu] = useState<RowContextPayload | null>(null);
 
   // Refs for race-free auto-pause, scroll tracking and snapshot polling
   const pausedRef = useRef(paused);
@@ -450,7 +497,9 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
 
   const upsertFilterItem = useCallback((list: FilterListKind, item: FilterMsgItem) => {
     const updater = (prev: FilterMsgItem[]) => {
-      const idx = prev.findIndex((x) => x.id === item.id);
+      const idx = prev.findIndex(
+        (x) => x.id === item.id && Boolean(x.isError) === Boolean(item.isError)
+      );
       if (idx >= 0) {
         if (!prev[idx].name && item.name) {
           const next = [...prev];
@@ -472,13 +521,17 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     setFilterActive(true);
   }, []);
 
-  const removeFilterItem = useCallback((list: FilterListKind, id: number) => {
+  const removeFilterItem = useCallback((list: FilterListKind, id: number, isError?: boolean) => {
     if (list === "pass") {
-      setPassItems((prev) => prev.filter((x) => x.id !== id));
+      setPassItems((prev) =>
+        prev.filter((x) => !(x.id === id && Boolean(x.isError) === Boolean(isError)))
+      );
     } else {
-      setStopItems((prev) => prev.filter((x) => x.id !== id));
+      setStopItems((prev) =>
+        prev.filter((x) => !(x.id === id && Boolean(x.isError) === Boolean(isError)))
+      );
     }
-    const key = filterItemKey(list, id);
+    const key = filterItemKey(list, id, isError);
     setSelectedFilterKeys((prev) => {
       if (!prev.has(key)) return prev;
       const next = new Set(prev);
@@ -490,19 +543,20 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const removeSelectedFilterItems = useCallback(() => {
     setSelectedFilterKeys((sel) => {
       if (sel.size === 0) return sel;
-      const passDel = new Set<number>();
-      const stopDel = new Set<number>();
+      const passDel = new Set<string>();
+      const stopDel = new Set<string>();
       for (const k of sel) {
-        const [list, rawId] = k.split(":");
+        const [list, rawId, errFlag] = k.split(":");
         const id = Number(rawId);
-        if (list === "pass") passDel.add(id);
-        else if (list === "stop") stopDel.add(id);
+        const matchKey = filterMsgMatchKey(id, errFlag === "err");
+        if (list === "pass") passDel.add(matchKey);
+        else if (list === "stop") stopDel.add(matchKey);
       }
       if (passDel.size > 0) {
-        setPassItems((prev) => prev.filter((x) => !passDel.has(x.id)));
+        setPassItems((prev) => prev.filter((x) => !passDel.has(filterMsgMatchKey(x.id, x.isError))));
       }
       if (stopDel.size > 0) {
-        setStopItems((prev) => prev.filter((x) => !stopDel.has(x.id)));
+        setStopItems((prev) => prev.filter((x) => !stopDel.has(filterMsgMatchKey(x.id, x.isError))));
       }
       return new Set();
     });
@@ -510,7 +564,9 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
 
   const addPinnedStatItem = useCallback((item: FilterMsgItem) => {
     setPinnedStatItems((prev) => {
-      const idx = prev.findIndex((x) => x.id === item.id);
+      const idx = prev.findIndex(
+        (x) => x.id === item.id && Boolean(x.isError) === Boolean(item.isError)
+      );
       if (idx >= 0) {
         if (!prev[idx].name && item.name) {
           const next = [...prev];
@@ -525,20 +581,41 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     setStatsMode("custom");
   }, []);
 
-  const removePinnedStatItem = useCallback((id: number) => {
-    setPinnedStatItems((prev) => prev.filter((x) => x.id !== id));
+  const removePinnedStatItem = useCallback((id: number, isError?: boolean) => {
+    setPinnedStatItems((prev) =>
+      prev.filter((x) => !(x.id === id && Boolean(x.isError) === Boolean(isError)))
+    );
     setSelectedStatIds((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const k of prev) {
+        const meta = parseStatKeyMeta(k);
+        if (meta && meta.id === id && meta.isError === Boolean(isError)) {
+          changed = true;
+        } else {
+          next.add(k);
+        }
+      }
+      return changed ? next : prev;
     });
   }, []);
 
   const removeSelectedStatItems = useCallback(() => {
     setSelectedStatIds((sel) => {
       if (sel.size === 0) return sel;
-      setPinnedStatItems((prev) => prev.filter((x) => !sel.has(x.id)));
+      const delSet = new Set<string>();
+      for (const k of sel) {
+        const meta = parseStatKeyMeta(k);
+        if (meta) {
+          delSet.add(filterMsgMatchKey(meta.id, meta.isError));
+        }
+      }
+      if (delSet.size > 0) {
+        setPinnedStatItems((prev) =>
+          prev.filter((x) => !delSet.has(filterMsgMatchKey(x.id, x.isError)))
+        );
+      }
       return new Set();
     });
   }, []);
@@ -670,6 +747,19 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       ),
     [replays, connectedBusIds]
   );
+
+  // Refresh immediately on discrete backend trace mutations (error injection, Quick TX, clear) even when idle
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen("trace-updated", () => {
+      setManualRefreshTick((n) => n + 1);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   const hasActiveSource = measurementState === "running" || connectedReplayPlaying;
 
@@ -815,18 +905,18 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     let list = entries;
     if (filterActive) {
       if (stopFilterEnabled && stopItems.length > 0) {
-        const stopSet = new Set(stopItems.map((x) => x.id));
-        list = list.filter((e) => !stopSet.has(e.frame.id));
+        const stopSet = new Set(stopItems.map((x) => filterMsgMatchKey(x.id, x.isError)));
+        list = list.filter((e) => !stopSet.has(filterMsgMatchKey(e.frame.id, e.frame.is_error)));
       }
       if (passFilterEnabled && passItems.length > 0) {
-        const passSet = new Set(passItems.map((x) => x.id));
-        list = list.filter((e) => passSet.has(e.frame.id));
+        const passSet = new Set(passItems.map((x) => filterMsgMatchKey(x.id, x.isError)));
+        list = list.filter((e) => passSet.has(filterMsgMatchKey(e.frame.id, e.frame.is_error)));
       }
       if (changedOnly) {
         const lastPayload = new Map<string, string>();
         const out: TraceEntry[] = [];
         for (const e of list) {
-          const k = `${e.frame.bus_id}:${e.frame.id}`;
+          const k = `${e.frame.bus_id}:${e.frame.id}:${e.frame.is_error ? "err" : "ok"}`;
           const sig = e.frame.data.join(",");
           if (lastPayload.get(k) !== sig) {
             lastPayload.set(k, sig);
@@ -847,17 +937,18 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         (r) =>
           (r.entry.message_name ?? "").toLowerCase().includes(q) ||
           r.entry.frame.id.toString(16).includes(q) ||
+          (r.entry.frame.is_error && ("error frame".includes(q) || q === "err")) ||
           r.entry.signals.some((s) => s.name.toLowerCase().includes(q))
       );
     }
     if (filterActive) {
       if (stopFilterEnabled && stopItems.length > 0) {
-        const stopSet = new Set(stopItems.map((x) => x.id));
-        list = list.filter((r) => !stopSet.has(r.entry.frame.id));
+        const stopSet = new Set(stopItems.map((x) => filterMsgMatchKey(x.id, x.isError)));
+        list = list.filter((r) => !stopSet.has(filterMsgMatchKey(r.entry.frame.id, r.entry.frame.is_error)));
       }
       if (passFilterEnabled && passItems.length > 0) {
-        const passSet = new Set(passItems.map((x) => x.id));
-        list = list.filter((r) => passSet.has(r.entry.frame.id));
+        const passSet = new Set(passItems.map((x) => filterMsgMatchKey(x.id, x.isError)));
+        list = list.filter((r) => passSet.has(filterMsgMatchKey(r.entry.frame.id, r.entry.frame.is_error)));
       }
     }
     return list;
@@ -867,7 +958,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     if (statsMode === "custom") {
       const rows: TraceStatRow[] = [];
       for (const pinned of pinnedStatItems) {
-        const matches = statRows.filter((r) => r.id === pinned.id);
+        const isErr = Boolean(pinned.isError);
+        const matches = statRows.filter(
+          (r) => r.id === pinned.id && Boolean(r.is_error) === isErr
+        );
         if (matches.length > 0) {
           rows.push(...matches);
         } else {
@@ -877,7 +971,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
             id: pinned.id,
             is_extended: !!pinned.isExtended,
             is_fd: false,
-            message_name: pinned.name ?? dbcNameById.get(pinned.id) ?? null,
+            is_error: isErr,
+            message_name: isErr
+              ? pinned.name ?? "Error Frame"
+              : pinned.name ?? dbcNameById.get(pinned.id) ?? null,
             count: 0,
             delta_count: 0,
             min_delta_us: null,
@@ -900,20 +997,26 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         (r) =>
           (r.message_name ?? "").toLowerCase().includes(q) ||
           r.id.toString(16).includes(q) ||
+          (Boolean(r.is_error) && ("error frame".includes(q) || q === "err")) ||
           r.signals.some((s) => s.name.toLowerCase().includes(q))
       );
     }
     if (filterActive) {
       if (stopFilterEnabled && stopItems.length > 0) {
-        const stopSet = new Set(stopItems.map((x) => x.id));
-        list = list.filter((r) => !stopSet.has(r.id));
+        const stopSet = new Set(stopItems.map((x) => filterMsgMatchKey(x.id, x.isError)));
+        list = list.filter((r) => !stopSet.has(filterMsgMatchKey(r.id, r.is_error)));
       }
       if (passFilterEnabled && passItems.length > 0) {
-        const passSet = new Set(passItems.map((x) => x.id));
-        list = list.filter((r) => passSet.has(r.id));
+        const passSet = new Set(passItems.map((x) => filterMsgMatchKey(x.id, x.isError)));
+        list = list.filter((r) => passSet.has(filterMsgMatchKey(r.id, r.is_error)));
       }
     }
-    return [...list].sort((a, b) => a.id - b.id || a.bus_id.localeCompare(b.bus_id));
+    return [...list].sort(
+      (a, b) =>
+        a.id - b.id ||
+        Number(Boolean(a.is_error)) - Number(Boolean(b.is_error)) ||
+        a.bus_id.localeCompare(b.bus_id)
+    );
   }, [
     statsMode,
     pinnedStatItems,
@@ -1016,12 +1119,12 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         if (targetZone === "pass") {
           upsertFilterItem("pass", item);
           if (origin === "stop") {
-            removeFilterItem("stop", item.id);
+            removeFilterItem("stop", item.id, item.isError);
           }
         } else if (targetZone === "stop") {
           upsertFilterItem("stop", item);
           if (origin === "pass") {
-            removeFilterItem("pass", item.id);
+            removeFilterItem("pass", item.id, item.isError);
           }
         } else if (targetZone === "stats") {
           addPinnedStatItem(item);
@@ -1087,9 +1190,14 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     [filterWidth, statsWidth]
   );
 
-  const handleSelectFilterItem = (ev: React.MouseEvent, list: FilterListKind, id: number) => {
+  const handleSelectFilterItem = (
+    ev: React.MouseEvent,
+    list: FilterListKind,
+    id: number,
+    isError?: boolean
+  ) => {
     ev.stopPropagation();
-    const key = filterItemKey(list, id);
+    const key = filterItemKey(list, id, isError);
     setSelectedRowKey(null);
     setSelectedStatIds(new Set());
     setSelectedFilterKeys((prev) => {
@@ -1103,18 +1211,18 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     });
   };
 
-  const handleSelectStatRow = (ev: React.MouseEvent, id: number) => {
+  const handleSelectStatRow = (ev: React.MouseEvent, statKey: string) => {
     ev.stopPropagation();
     setSelectedRowKey(null);
     setSelectedFilterKeys(new Set());
     setSelectedStatIds((prev) => {
       if (ev.ctrlKey || ev.metaKey) {
         const next = new Set(prev);
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
+        if (next.has(statKey)) next.delete(statKey);
+        else next.add(statKey);
         return next;
       }
-      return new Set([id]);
+      return new Set([statKey]);
     });
   };
 
@@ -1215,7 +1323,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       for (let idx = 0; idx < filteredFixed.length; idx++) {
         const r = filteredFixed[idx];
         const e = r.entry;
-        const rowKey = `f_${e.frame.bus_id}_${e.frame.id}`;
+        const rowKey = `f_${e.frame.bus_id}_${e.frame.id}_${e.frame.is_error ? "err" : "ok"}`;
         const displayTime = relativeTime
           ? (r.delta_us / 1_000_000).toFixed(6)
           : (e.frame.timestamp_us / 1_000_000).toFixed(6);
@@ -1319,10 +1427,13 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
             </div>
           ) : (
             items.map((item) => {
-              const key = filterItemKey(list, item.id);
+              const isErr = Boolean(item.isError);
+              const key = filterItemKey(list, item.id, isErr);
               const isSelected = selectedFilterKeys.has(key);
-              const displayName = item.name || dbcNameById.get(item.id) || "";
-              const idLabel = formatCanIdHex(item.id, item.isExtended);
+              const displayName = isErr
+                ? item.name || "Error Frame"
+                : item.name || dbcNameById.get(item.id) || "";
+              const idLabel = formatTraceIdDisplay(item.id, item.isExtended, isErr);
 
               return (
                 <div
@@ -1330,10 +1441,22 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                   className={`filter-item ${isSelected ? "selected" : ""}`}
                   title={`${idLabel}${displayName ? ` ${displayName}` : ""} — 选中后按 Del 删除，或拖拽到另一过滤区`}
                   onMouseDown={(ev) => beginMessageDrag(ev, item, list)}
-                  onClick={(ev) => handleSelectFilterItem(ev, list, item.id)}
+                  onClick={(ev) => handleSelectFilterItem(ev, list, item.id, isErr)}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, overflow: "hidden" }}>
-                    <Mail size={11} color={isSelected ? "#ffffff" : isPass ? "#167936" : "#c62828"} style={{ flexShrink: 0 }} />
+                    {isErr ? (
+                      <AlertTriangle
+                        size={11}
+                        color={isSelected ? "#ffffff" : "#c62828"}
+                        style={{ flexShrink: 0 }}
+                      />
+                    ) : (
+                      <Mail
+                        size={11}
+                        color={isSelected ? "#ffffff" : isPass ? "#167936" : "#c62828"}
+                        style={{ flexShrink: 0 }}
+                      />
+                    )}
                     <span style={{ fontWeight: 600, flexShrink: 0 }}>{idLabel}</span>
                     {displayName && (
                       <span
@@ -1354,7 +1477,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                     title="移除该过滤项 (Del)"
                     onClick={(ev) => {
                       ev.stopPropagation();
-                      removeFilterItem(list, item.id);
+                      removeFilterItem(list, item.id, isErr);
                     }}
                   >
                     <X size={11} />
@@ -1721,21 +1844,26 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                   </thead>
                   <tbody>
                     {displayedStatRows.map((row) => {
-                      const statKey = `${row.bus_id}_${row.id}`;
+                      const isErr = Boolean(row.is_error);
+                      const statKey = traceStatKey(row.bus_id, row.id, isErr);
                       const isOpen = !!expandedStats[statKey];
-                      const isSel = selectedStatIds.has(row.id);
-                      const idLabel = formatCanIdHex(row.id, row.is_extended);
-                      const msgName = row.message_name || dbcNameById.get(row.id) || "";
+                      const isSel = selectedStatIds.has(statKey);
+                      const idLabel = formatTraceIdDisplay(row.id, row.is_extended, isErr);
+                      const msgName = isErr
+                        ? row.message_name || "Error Frame"
+                        : row.message_name || dbcNameById.get(row.id) || "";
                       const fullLabel = msgName ? `${idLabel} ${msgName}` : idLabel;
 
                       return (
                         <React.Fragment key={statKey}>
                           <tr
-                            className={isSel ? "row-selected" : ""}
+                            className={[isSel ? "row-selected" : "", isErr ? "stats-row-error" : ""]
+                              .filter(Boolean)
+                              .join(" ")}
                             title={`${fullLabel} — 周期单位: ${statsUnit}${
                               statsMode === "custom" ? "（选中按 Del 删除）" : ""
                             }`}
-                            onClick={(ev) => handleSelectStatRow(ev, row.id)}
+                            onClick={(ev) => handleSelectStatRow(ev, statKey)}
                             onDoubleClick={() =>
                               row.signals.length > 0 &&
                               setExpandedStats((prev) => ({ ...prev, [statKey]: !prev[statKey] }))
@@ -1756,11 +1884,19 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                                 ) : (
                                   <span style={{ width: 11, flexShrink: 0 }} />
                                 )}
-                                <Mail
-                                  size={11}
-                                  color={isSel ? "#ffffff" : "#4a5565"}
-                                  style={{ flexShrink: 0 }}
-                                />
+                                {isErr ? (
+                                  <AlertTriangle
+                                    size={11}
+                                    color={isSel ? "#ffffff" : "#c62828"}
+                                    style={{ flexShrink: 0 }}
+                                  />
+                                ) : (
+                                  <Mail
+                                    size={11}
+                                    color={isSel ? "#ffffff" : "#4a5565"}
+                                    style={{ flexShrink: 0 }}
+                                  />
+                                )}
                                 <span
                                   style={{
                                     overflow: "hidden",
@@ -1778,7 +1914,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                                     title="从统计列表移除 (Del)"
                                     onClick={(ev) => {
                                       ev.stopPropagation();
-                                      removePinnedStatItem(row.id);
+                                      removePinnedStatItem(row.id, isErr);
                                     }}
                                   >
                                     <X size={10} />
@@ -2115,11 +2251,15 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
           }}
         >
           <GripVertical size={12} color="#788292" />
-          <Mail size={12} color="#005fb8" />
+          {dragState.item.isError ? (
+            <AlertTriangle size={12} color="#c62828" />
+          ) : (
+            <Mail size={12} color="#005fb8" />
+          )}
           <span>
-            {formatCanIdHex(dragState.item.id, dragState.item.isExtended)}
-            {dragState.item.name || dbcNameById.get(dragState.item.id)
-              ? ` ${dragState.item.name || dbcNameById.get(dragState.item.id)}`
+            {formatTraceIdDisplay(dragState.item.id, dragState.item.isExtended, dragState.item.isError)}
+            {dragState.item.name || (!dragState.item.isError && dbcNameById.get(dragState.item.id))
+              ? ` ${dragState.item.name || (!dragState.item.isError ? dbcNameById.get(dragState.item.id) : "")}`
               : ""}
           </span>
           {dragState.overZone === "pass" ? (
@@ -2143,8 +2283,8 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         >
           <div style={{ padding: "3px 8px 5px", fontSize: 11, color: "var(--text-muted)", borderBottom: "1px solid var(--border)" }}>
             {rowMenu.name
-              ? `${rowMenu.name} (${formatCanIdHex(rowMenu.id, rowMenu.isExtended)})`
-              : formatCanIdHex(rowMenu.id, rowMenu.isExtended)}
+              ? `${rowMenu.name} (${formatTraceIdDisplay(rowMenu.id, rowMenu.isExtended, rowMenu.isError)})`
+              : formatTraceIdDisplay(rowMenu.id, rowMenu.isExtended, rowMenu.isError)}
           </div>
           <button
             className="context-menu-item"
@@ -2153,6 +2293,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                 id: rowMenu.id,
                 name: rowMenu.name,
                 isExtended: rowMenu.isExtended,
+                isError: rowMenu.isError,
               });
               setRowMenu(null);
             }}
@@ -2166,6 +2307,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                 id: rowMenu.id,
                 name: rowMenu.name,
                 isExtended: rowMenu.isExtended,
+                isError: rowMenu.isError,
               });
               setRowMenu(null);
             }}
@@ -2179,6 +2321,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                 id: rowMenu.id,
                 name: rowMenu.name,
                 isExtended: rowMenu.isExtended,
+                isError: rowMenu.isError,
               });
               setRowMenu(null);
             }}

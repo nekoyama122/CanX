@@ -6,7 +6,7 @@ use canx_core::{
 };
 use canx_hal::{
     scan_all_hardware, set_custom_vxlapi_path, CanDriver, ChannelBitTiming, ChannelRuntimeStats,
-    DetectedDevice, HardwareScanResult, VectorXlChannelSession, VirtualVn1630Driver,
+    DetectedDevice, HalError, HardwareScanResult, VectorXlChannelSession, VirtualVn1630Driver,
 };
 use canx_mcp::{BoxFuture, McpBackend};
 use canx_pybridge::{
@@ -100,6 +100,8 @@ pub struct CanxEngine {
     pub sysvar_events: broadcast::Sender<()>,
     pub workspace_events: broadcast::Sender<()>,
     pub replay_events: broadcast::Sender<()>,
+    pub trace_events: broadcast::Sender<()>,
+    pub measurement_events: broadcast::Sender<MeasurementState>,
     pub test_run_events: broadcast::Sender<TestRunSnapshot>,
     pub test_runs: RwLock<HashMap<String, TestRunSnapshot>>,
     pub port_values: RwLock<HashMap<(String, String), Value>>,
@@ -131,6 +133,8 @@ impl CanxEngine {
         let (sysvar_events, _) = broadcast::channel(128);
         let (workspace_events, _) = broadcast::channel(128);
         let (replay_events, _) = broadcast::channel(128);
+        let (trace_events, _) = broadcast::channel(128);
+        let (measurement_events, _) = broadcast::channel(64);
         let (test_run_events, _) = broadcast::channel(512);
 
         let engine = Arc::new(Self {
@@ -154,6 +158,8 @@ impl CanxEngine {
             sysvar_events,
             workspace_events,
             replay_events,
+            trace_events,
+            measurement_events,
             test_run_events,
             test_runs: RwLock::new(HashMap::new()),
             port_values: RwLock::new(HashMap::new()),
@@ -732,7 +738,7 @@ impl CanxEngine {
     }
 
     pub fn remove_node(&self, node_id: &str) -> Result<CanxProject, String> {
-        let (removed_was_bus, removed_was_replay, cloned) = {
+        let (removed_was_bus, removed_was_replay, removed_was_channel, cloned) = {
             let mut proj = self.project.write();
             let was_bus = proj
                 .nodes
@@ -742,11 +748,18 @@ impl CanxEngine {
                 .nodes
                 .iter()
                 .any(|n| n.id == node_id && matches!(n.kind, NodeKind::LogReplay(_)));
+            let was_channel = proj
+                .nodes
+                .iter()
+                .any(|n| n.id == node_id && matches!(n.kind, NodeKind::CanChannel(_)));
             proj.nodes.retain(|n| n.id != node_id);
             proj.edges.retain(|e| e.source != node_id && e.target != node_id);
-            (was_bus, was_replay, proj.clone())
+            (was_bus, was_replay, was_channel, proj.clone())
         };
         self.replays.write().remove(node_id);
+        if removed_was_channel {
+            self.apply_virtual_channel_settings();
+        }
         if removed_was_bus {
             self.reload_all_dbcs();
             self.sync_stubs();
@@ -1091,14 +1104,26 @@ impl CanxEngine {
     }
 
     pub fn apply_virtual_channel_settings(&self) {
+        for ch in 1..=4 {
+            let _ = self.virtual_vn1630.set_channel_mode(ch, false, false);
+            let _ = self.virtual_vn1630.set_loopback_partner(ch, None);
+        }
         let proj = self.project.read();
         for node in &proj.nodes {
             if let NodeKind::CanChannel(ch) = &node.kind {
+                if !ch.enabled {
+                    continue;
+                }
                 if ch.mapping.is_virtual {
                     self.virtual_vn1630.set_fault_params(
                         ch.fault_drop_rate_pct,
                         ch.fault_latency_us,
                         ch.fault_bus_off,
+                    );
+                    let _ = self.virtual_vn1630.set_channel_mode(
+                        ch.mapping.hardware_channel,
+                        ch.silent,
+                        ch.self_ack,
                     );
                     let _ = self
                         .virtual_vn1630
@@ -1146,6 +1171,7 @@ impl CanxEngine {
         }
         *self.start_instant.write() = Some(Instant::now());
         *self.state.write() = MeasurementState::Running;
+        let _ = self.measurement_events.send(MeasurementState::Running);
         self.apply_virtual_channel_settings();
 
         // Configure & start all mapped CAN channels (both Virtual VN1630 and Real Vector XL hardware)
@@ -1211,8 +1237,16 @@ impl CanxEngine {
                         ch_cfg.mapping.hardware_channel,
                         timing.clone(),
                         ch_cfg.silent,
+                        ch_cfg.self_ack,
                     ) {
                         Ok(sess) => {
+                            let mode_suffix = if sess.silent {
+                                ", 只听模式"
+                            } else if sess.self_ack {
+                                ", Self-ACK"
+                            } else {
+                                ""
+                            };
                             self.push_log(
                                 &node.id,
                                 "info",
@@ -1224,7 +1258,7 @@ impl CanxEngine {
                                     if sess.is_fd_mode { "CAN-FD" } else { "CAN 2.0" },
                                     timing.bitrate,
                                     timing.data_bitrate,
-                                    if sess.silent { ", 只听模式" } else { "" }
+                                    mode_suffix,
                                 ),
                             );
                             self.real_xl_sessions
@@ -1239,6 +1273,7 @@ impl CanxEngine {
                             self.close_all_real_xl_sessions();
                             *self.state.write() = MeasurementState::Idle;
                             *self.start_instant.write() = None;
+                            let _ = self.measurement_events.send(MeasurementState::Idle);
                             let err_msg = format!(
                                 "打开真实硬件通道 '{}' ({} CH{}) 失败: {}",
                                 node.name,
@@ -1368,6 +1403,7 @@ impl CanxEngine {
     pub async fn stop_measurement(&self) -> Result<(), String> {
         *self.state.write() = MeasurementState::Idle;
         *self.start_instant.write() = None;
+        let _ = self.measurement_events.send(MeasurementState::Idle);
         self.close_all_real_xl_sessions();
         if let Some(mut bridge) = self.py_bridge.lock().await.take() {
             bridge.shutdown().await;
@@ -1435,13 +1471,17 @@ impl CanxEngine {
     }
 
     async fn ingest_hardware_rx_frame(&self, frame: CanFrame) {
-        let (msg_name, sig_map) = self.record_decoded_frame(frame.clone());
-        if let Some(ref bridge) = *self.py_bridge.lock().await {
-            bridge.send(CoreToPyMessage::FrameRx {
-                frame,
-                message_name: msg_name,
-                signals: sig_map,
-            });
+        let is_self_ack = frame.source.starts_with("hw_self_ack:");
+        let (msg_name, sig_map) =
+            self.record_decoded_frame_with_scope(frame.clone(), !is_self_ack);
+        if !is_self_ack {
+            if let Some(ref bridge) = *self.py_bridge.lock().await {
+                bridge.send(CoreToPyMessage::FrameRx {
+                    frame,
+                    message_name: msg_name,
+                    signals: sig_map,
+                });
+            }
         }
     }
 
@@ -1968,7 +2008,7 @@ impl CanxEngine {
             let is_replay = matches!(&bus.kind, NodeKind::CanBus(c) if c.mode == BusMode::Replay);
 
             // Find any mapped CanChannel connected to this bus
-            let mut v_ch: Option<(u8, u8)> = None;
+            let mut v_ch: Option<(u8, u8, bool)> = None;
             for edge in &proj.edges {
                 let peer = if edge.source == frame.bus_id {
                     &edge.target
@@ -1980,7 +2020,7 @@ impl CanxEngine {
                 if let Some(p_node) = proj.nodes.iter().find(|n| n.id == *peer) {
                     if let NodeKind::CanChannel(ch) = &p_node.kind {
                         if ch.enabled && ch.mapping.is_virtual {
-                            v_ch = Some((ch.logical_channel, ch.mapping.hardware_channel));
+                            v_ch = Some((ch.logical_channel, ch.mapping.hardware_channel, ch.silent));
                             break;
                         }
                     }
@@ -1993,17 +2033,50 @@ impl CanxEngine {
             return Err("Cannot transmit live frames onto an Isolated Replay Bus".to_string());
         }
 
-        if let Some((logical_ch, hw_ch)) = mapped_virtual_ch {
+        if let Some((logical_ch, hw_ch, is_silent)) = mapped_virtual_ch {
             frame.channel = logical_ch;
-            match self.virtual_vn1630.transmit(hw_ch, frame.clone()) {
-                Ok(loopback_frames) => {
-                    for lf in loopback_frames {
-                        self.record_decoded_frame(lf);
+            if !is_silent {
+                match self.virtual_vn1630.transmit(hw_ch, frame.clone()) {
+                    Ok(loopback_frames) => {
+                        for mut lf in loopback_frames {
+                            if lf.source.ends_with("->self_ack") {
+                                lf.channel = logical_ch;
+                                self.record_decoded_frame_with_scope(lf, false);
+                            } else {
+                                self.record_decoded_frame(lf);
+                            }
+                        }
                     }
-                }
-                Err(e) => {
-                    self.push_log(&frame.bus_id, "error", format!("Virtual VN1630 TX error: {}", e));
-                    return Err(e.to_string());
+                    Err(HalError::BusOff) => {
+                        let err_frame = CanFrame {
+                            timestamp_us: frame.timestamp_us,
+                            bus_id: frame.bus_id.clone(),
+                            channel: logical_ch,
+                            id: 0,
+                            is_extended: false,
+                            is_fd: false,
+                            brs: false,
+                            esi: false,
+                            is_rtr: false,
+                            is_error: true,
+                            dlc: 0,
+                            data: Vec::new(),
+                            direction: FrameDirection::Tx,
+                            source: format!("VN1630-VIRT-0001:ch{}:bus_off", hw_ch),
+                        };
+                        self.record_decoded_frame(err_frame);
+                        let _ = self.trace_events.send(());
+                        self.push_log(
+                            &frame.bus_id,
+                            "error",
+                            "Virtual VN1630 TX error: Hardware channel is Bus-Off",
+                        );
+                        return Err(HalError::BusOff.to_string());
+                    }
+                    Err(e) => {
+                        self.push_log(&frame.bus_id, "error", format!("Virtual VN1630 TX error: {}", e));
+                        return Err(e.to_string());
+                    }
                 }
             }
         }
@@ -2050,7 +2123,17 @@ impl CanxEngine {
     }
 
     fn record_decoded_frame(&self, frame: CanFrame) -> (Option<String>, HashMap<String, f64>) {
-        let decoded = {
+        self.record_decoded_frame_with_scope(frame, true)
+    }
+
+    fn record_decoded_frame_with_scope(
+        &self,
+        frame: CanFrame,
+        push_scope: bool,
+    ) -> (Option<String>, HashMap<String, f64>) {
+        let decoded = if frame.is_error {
+            None
+        } else {
             let dbcs = self.bus_dbcs.read();
             dbcs.get(&frame.bus_id)
                 .and_then(|db| db.decode_frame(frame.id, &frame.data))
@@ -2058,12 +2141,14 @@ impl CanxEngine {
 
         let mut sig_map = HashMap::new();
         let (msg_name, signals) = if let Some(d) = decoded {
-            let mut latest = self.latest_signals.write();
-            for s in &d.signals {
-                let scope_key = format!("{}::{}.{}", frame.bus_id, d.message_name, s.name);
-                self.scope.push(&scope_key, frame.timestamp_us, s.physical_value);
-                latest.insert(scope_key, s.physical_value);
-                sig_map.insert(s.name.clone(), s.physical_value);
+            if push_scope {
+                let mut latest = self.latest_signals.write();
+                for s in &d.signals {
+                    let scope_key = format!("{}::{}.{}", frame.bus_id, d.message_name, s.name);
+                    self.scope.push(&scope_key, frame.timestamp_us, s.physical_value);
+                    latest.insert(scope_key, s.physical_value);
+                    sig_map.insert(s.name.clone(), s.physical_value);
+                }
             }
             (Some(d.message_name), d.signals)
         } else {
@@ -2074,12 +2159,36 @@ impl CanxEngine {
         (msg_name, sig_map)
     }
 
+    fn resolve_virtual_logical_channel(&self, bus_id: &str, hw_channel: u8) -> u8 {
+        let proj = self.project.read();
+        for edge in &proj.edges {
+            let peer = if edge.source == bus_id {
+                &edge.target
+            } else if edge.target == bus_id {
+                &edge.source
+            } else {
+                continue;
+            };
+            if let Some(p_node) = proj.nodes.iter().find(|n| n.id == *peer) {
+                if let NodeKind::CanChannel(ch) = &p_node.kind {
+                    if ch.enabled && ch.mapping.is_virtual && ch.mapping.hardware_channel == hw_channel {
+                        return ch.logical_channel;
+                    }
+                }
+            }
+        }
+        hw_channel
+    }
+
     pub fn inject_virtual_error(&self, hw_channel: u8, bus_id: &str) -> Result<(), String> {
-        let err_frame = self
+        let logical_ch = self.resolve_virtual_logical_channel(bus_id, hw_channel);
+        let mut err_frame = self
             .virtual_vn1630
             .inject_error_frame(hw_channel, bus_id, self.now_us())
             .map_err(|e| e.to_string())?;
+        err_frame.channel = logical_ch;
         self.record_decoded_frame(err_frame);
+        let _ = self.trace_events.send(());
         Ok(())
     }
 
@@ -2268,10 +2377,8 @@ impl CanxEngine {
             return Err(format!("Test module '{}' is already running", node_id));
         }
 
-        // Ensure Python worker is running (auto-start measurement if idle)
-        // TCP JSON-Lines channel is strictly FIFO: `StartNodes` completes in Python before `RunAutomation` runs.
         if *self.state.read() != MeasurementState::Running {
-            self.start_measurement().await?;
+            return Err("仿真测量未运行，请先点击「开始测量」启动仿真后再运行 Test Module".to_string());
         }
 
         let (node_name, script_path, buses, disabled_ids, cfg_stop_on_fail) = {
@@ -2315,6 +2422,11 @@ impl CanxEngine {
         } else {
             None
         };
+
+        // Re-check after async suite discovery to close concurrent stop_measurement() race
+        if *self.state.read() != MeasurementState::Running {
+            return Err("仿真测量未运行，请先点击「开始测量」启动仿真后再运行 Test Module".to_string());
+        }
 
         let run_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
@@ -2415,6 +2527,9 @@ impl CanxEngine {
     }
 
     pub async fn pause_automation(&self, node_id: &str) -> Result<(), String> {
+        if *self.state.read() != MeasurementState::Running {
+            return Err("仿真测量未运行，无法暂停测试任务".to_string());
+        }
         let run_id = self
             .active_run_by_node
             .read()
@@ -2430,6 +2545,9 @@ impl CanxEngine {
     }
 
     pub async fn resume_automation(&self, node_id: &str) -> Result<(), String> {
+        if *self.state.read() != MeasurementState::Running {
+            return Err("仿真测量未运行，无法恢复测试任务".to_string());
+        }
         let run_id = self
             .active_run_by_node
             .read()
@@ -3151,6 +3269,7 @@ impl McpBackend for CanxEngine {
             }
         }
         self.record_decoded_frame(frame.clone());
+        let _ = self.trace_events.send(());
         Ok(json!({ "sent": true, "bus_id": bus_id, "id_hex": format!("0x{:X}", id), "dlc": frame.dlc }))
     }
 
@@ -3188,6 +3307,7 @@ impl McpBackend for CanxEngine {
             }
         }
         self.record_decoded_frame(frame);
+        let _ = self.trace_events.send(());
         Ok(json!({ "sent": true, "bus_id": bus_id, "message": message, "id_hex": format!("0x{:X}", id) }))
     }
 
@@ -4218,9 +4338,21 @@ mod tests {
 
         let engine = CanxEngine::new(demo_dir, sdk_dir);
 
-        // 1. Verify demo topology & DBC & Replay ASC loaded
+        // 1. Verify demo topology & DBC & Replay ASC & VCU_Cockpit custom module loaded
         assert!(engine.project.read().nodes.len() >= 8);
         assert!(engine.project.read().edges.len() >= 6);
+        assert!(engine
+            .project
+            .read()
+            .nodes
+            .iter()
+            .any(|n| n.id == "cm_vcu_cockpit"));
+        assert!(engine
+            .project
+            .read()
+            .edges
+            .iter()
+            .any(|e| e.id == "e_bus_vcu_cockpit"));
         assert!(engine.bus_dbcs.read().contains_key("bus_pt_live"));
         assert!(engine.bus_dbcs.read().contains_key("bus_pt_replay"));
 
@@ -4228,9 +4360,9 @@ mod tests {
         assert!(replay_st.total_frames >= 40, "expected >= 40 ASC frames");
         assert_eq!(replay_st.bus_id, "bus_pt_replay");
 
-        // 2. Start measurement -> launches Python Worker with BMS_Sim & MCU_Sim
+        // 2. Start measurement -> launches Python Worker with BMS_Sim, MCU_Sim & cm_vcu_cockpit
         engine.start_measurement().await.expect("start measurement");
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
 
         let live_trace = engine.query_trace(&TraceQuery {
             bus_ids: vec!["bus_pt_live".to_string()],
@@ -4248,6 +4380,47 @@ mod tests {
                 .iter()
                 .any(|e| e.message_name.as_deref() == Some("BMS_Status")),
             "Expected DBC-decoded BMS_Status frame"
+        );
+
+        // 2b. Verify cm_vcu_cockpit custom module is running in Python Worker, emitting ports & handling UI actions
+        let vcu_snap = engine.get_custom_runtime_snapshot("cm_vcu_cockpit");
+        assert!(
+            vcu_snap["ports"]["vehicle_speed"].is_number(),
+            "Expected cm_vcu_cockpit to emit vehicle_speed port, got: {:?}, logs: {:?}",
+            vcu_snap,
+            engine.recent_logs(25)
+        );
+        assert!(
+            vcu_snap["ports"]["telemetry_json"].is_object(),
+            "Expected cm_vcu_cockpit to emit telemetry_json port, got: {:?}",
+            vcu_snap
+        );
+        assert!(
+            vcu_snap["ui_state"]["status"].is_string(),
+            "Expected cm_vcu_cockpit ui_state populated, got: {:?}",
+            vcu_snap
+        );
+
+        engine
+            .dispatch_custom_ui_action("cm_vcu_cockpit", "Send Sport VCU Cmd", json!({}))
+            .await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let vcu_snap_after_cmd = engine.get_custom_runtime_snapshot("cm_vcu_cockpit");
+        assert_eq!(
+            vcu_snap_after_cmd["ui_state"]["drive_mode"],
+            json!("Sport"),
+            "Expected Send Sport VCU Cmd to update VCU_Cockpit drive_mode to Sport: {:?}",
+            vcu_snap_after_cmd
+        );
+        let cmd_trace = engine.query_trace(&TraceQuery {
+            bus_ids: vec!["bus_pt_live".to_string()],
+            text: Some("VCU_Command".to_string()),
+            limit: Some(10),
+            ..Default::default()
+        });
+        assert!(
+            cmd_trace.total > 0,
+            "Expected VCU_Command transmitted on bus_pt_live after custom UI action"
         );
 
         // 3. Test Isolated Replay seek -> pushes frames ONLY onto bus_pt_replay
@@ -4495,7 +4668,22 @@ async def run(ctx: Context) -> str:
             .expect("add testcase");
         assert!(tmp_dir.join("tests/tc_obc.py").exists());
 
-        // 5. Run the MCP-created automation testcase end-to-end!
+        // 5. Running automation while Idle MUST be rejected (no auto-start!)
+        let mut meas_rx = engine.measurement_events.subscribe();
+        let idle_err = engine
+            .run_automation_script("tc_obc")
+            .await
+            .expect_err("automation must fail while simulation is Idle");
+        assert!(!idle_err.is_empty());
+        assert_eq!(*engine.state.read(), MeasurementState::Idle);
+        assert!(engine.active_run_by_node.read().is_empty());
+        assert!(engine.pause_automation("tc_obc").await.is_err());
+        assert!(engine.resume_automation("tc_obc").await.is_err());
+
+        // 6. Start measurement explicitly, verify measurement_events, then run MCP testcase!
+        engine.start_measurement().await.expect("start measurement");
+        assert_eq!(meas_rx.try_recv(), Ok(MeasurementState::Running));
+
         let res = engine.run_automation_script("tc_obc").await.expect("run tc_obc");
         assert!(
             res.passed,
@@ -4509,6 +4697,7 @@ async def run(ctx: Context) -> str:
         );
 
         engine.stop_measurement().await.expect("stop");
+        assert_eq!(meas_rx.try_recv(), Ok(MeasurementState::Idle));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -4608,7 +4797,21 @@ async def run(ctx: Context) -> str:
         assert!(!disc.is_legacy_single);
         assert_eq!(disc.total_cases, 6, "Expected 6 cases in Powertrain HIL suite");
 
-        // 2. Run a specific subset of 2 cases via options and verify per-case verdicts
+        // 1b. Attempting to run automation while Idle MUST be rejected
+        let idle_err = demo_eng
+            .run_automation_script_with_options(
+                "auto_smoke",
+                Some(vec!["tc_begin".to_string()]),
+                Some(false),
+            )
+            .await
+            .expect_err("must reject automation when Idle");
+        assert!(!idle_err.is_empty());
+        assert_eq!(*demo_eng.state.read(), MeasurementState::Idle);
+        assert!(demo_eng.active_run_by_node.read().is_empty());
+
+        // 2. Start measurement, then run a specific subset of 2 cases via options and verify per-case verdicts
+        demo_eng.start_measurement().await.expect("start demo");
         let sub_res = demo_eng
             .run_automation_script_with_options(
                 "auto_smoke",
@@ -4685,7 +4888,16 @@ with suite.group("Sequence"):
         }))
         .expect("add suite node");
 
-        // 4a. Default continue-on-fail runs all 3 cases (2 passed, 1 failed)
+        // 4a. Must reject running when Idle, then start measurement
+        assert!(eng
+            .run_automation_script_with_options("tm_fail", None, Some(false))
+            .await
+            .is_err());
+        assert_eq!(*eng.state.read(), MeasurementState::Idle);
+
+        eng.start_measurement().await.expect("start eng");
+
+        // 4b. Default continue-on-fail runs all 3 cases (2 passed, 1 failed)
         let cont_res = eng
             .run_automation_script_with_options("tm_fail", None, Some(false))
             .await
@@ -4696,7 +4908,7 @@ with suite.group("Sequence"):
         assert_eq!(cont_res.cases.len(), 3);
         assert_eq!(eng.sysvars.get("Suite::Ran"), Some(SysVarValue::Int(3)));
 
-        // 4b. stop_on_fail = true halts right after Case 2 (Case 3 not executed)
+        // 4c. stop_on_fail = true halts right after Case 2 (Case 3 not executed)
         let sof_res = eng
             .run_automation_script_with_options("tm_fail", None, Some(true))
             .await
@@ -4708,5 +4920,303 @@ with suite.group("Sequence"):
 
         eng.stop_measurement().await.expect("stop eng");
         let _ = std::fs::remove_dir_all(&rep_tmp);
+    }
+
+    #[tokio::test]
+    async fn test_error_frame_ingestion_virtual_error_and_bus_off() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_err_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_dir.join("databases")).unwrap();
+
+        // Define a DBC that explicitly has message ID 0x000 so we prove error frames skip DBC decoding
+        std::fs::write(
+            tmp_dir.join("databases/zero_id.dbc"),
+            r#"VERSION ""
+NS_ :
+BS_:
+BU_: ECU
+BO_ 0 NMT_Zero: 2 ECU
+ SG_ Cmd : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+"#,
+        )
+        .unwrap();
+
+        let engine = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        engine
+            .add_topology_node(json!({
+                "id": "bus_live",
+                "kind": "can_bus",
+                "name": "Live_CAN",
+                "config": { "mode": "live", "bitrate": 500000, "dbc_files": ["databases/zero_id.dbc"] }
+            }))
+            .unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "ch_1",
+                "kind": "can_channel",
+                "name": "CH1",
+                "connect_to_bus": "bus_live",
+                "config": {
+                    "logical_channel": 2,
+                    "enabled": true,
+                    "silent": false,
+                    "self_ack": false,
+                    "mapping": {
+                        "driver_kind": "virtual_vn1630",
+                        "device_serial": "VN1630-VIRT-0001",
+                        "hardware_channel": 1,
+                        "is_virtual": true
+                    }
+                }
+            }))
+            .unwrap();
+
+        let mut trace_rx = engine.trace_events.subscribe();
+
+        // 1. Inject virtual error while Idle -> records error frame with resolved logical channel, skips DBC decode, emits trace_events
+        engine
+            .inject_virtual_error(1, "bus_live")
+            .expect("inject virtual error");
+        assert!(trace_rx.try_recv().is_ok(), "trace_events should fire on inject_virtual_error");
+
+        let page = engine.query_trace(&TraceQuery {
+            bus_ids: vec!["bus_live".into()],
+            ..Default::default()
+        });
+        assert_eq!(page.total, 1);
+        let entry = &page.entries[0];
+        assert!(entry.frame.is_error);
+        assert_eq!(entry.frame.id, 0);
+        assert_eq!(entry.frame.channel, 2, "should resolve logical_channel=2 for hw_channel=1");
+        assert!(entry.message_name.is_none(), "error frame must NOT decode via DBC 0x000");
+        assert!(entry.signals.is_empty());
+        assert!(engine.scope.list_keys().is_empty());
+        assert!(engine.latest_signals.read().is_empty());
+
+        // 2. Normal 0x000 data frame coexists cleanly without colliding in fixed / statistics
+        let mut normal = CanFrame::new_data("bus_live", 0x000, vec![0x55, 0x00], false, false, "test");
+        normal.timestamp_us = 10_000;
+        engine.route_live_frame(normal, None).await.expect("send normal 0x000");
+
+        let fixed = engine.query_trace_fixed(&["bus_live".into()]);
+        assert_eq!(fixed.len(), 2);
+        let stats = engine.query_trace_statistics(&["bus_live".into()]);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats.iter().filter(|s| s.is_error).count(), 1);
+        assert_eq!(stats.iter().filter(|s| !s.is_error).count(), 1);
+
+        // 3. Bus-Off in route_live_frame injects error frame and emits trace_events before returning Err
+        engine
+            .update_topology_node(json!({
+                "node_id": "ch_1",
+                "config": { "fault_bus_off": true }
+            }))
+            .unwrap();
+        let mut tx_fail = CanFrame::new_data("bus_live", 0x123, vec![1, 2], false, false, "test");
+        tx_fail.timestamp_us = 20_000;
+        let err = engine
+            .route_live_frame(tx_fail, None)
+            .await
+            .expect_err("Bus-Off must fail TX");
+        assert!(err.contains("Bus-Off"));
+        assert!(trace_rx.try_recv().is_ok(), "trace_events should fire on Bus-Off error frame");
+
+        let err_page = engine.query_trace(&TraceQuery {
+            bus_ids: vec!["bus_live".into()],
+            text: Some("error".into()),
+            ..Default::default()
+        });
+        assert_eq!(err_page.total, 2);
+        let bus_off_entry = &err_page.entries[1];
+        assert!(bus_off_entry.frame.is_error);
+        assert_eq!(bus_off_entry.frame.direction, FrameDirection::Tx);
+        assert_eq!(bus_off_entry.frame.channel, 2);
+        assert_eq!(bus_off_entry.frame.source, "VN1630-VIRT-0001:ch1:bus_off");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_channel_self_ack_and_silent_mode_wiring() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_selfack_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_dir.join("databases")).unwrap();
+
+        std::fs::write(
+            tmp_dir.join("databases/pt.dbc"),
+            r#"VERSION ""
+NS_ :
+BS_:
+BU_: BMS
+BO_ 256 BMS_Status: 8 BMS
+ SG_ PackSOC : 0|16@1+ (0.1,0) [0|100] "%" Vector__XXX
+"#,
+        )
+        .unwrap();
+
+        let engine = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        engine
+            .add_topology_node(json!({
+                "id": "bus_live",
+                "kind": "can_bus",
+                "name": "Live_CAN",
+                "config": { "mode": "live", "bitrate": 500000, "dbc_files": ["databases/pt.dbc"] }
+            }))
+            .unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "ch_1",
+                "kind": "can_channel",
+                "name": "CH1",
+                "connect_to_bus": "bus_live",
+                "config": {
+                    "logical_channel": 1,
+                    "enabled": true,
+                    "silent": false,
+                    "self_ack": false,
+                    "mapping": {
+                        "driver_kind": "virtual_vn1630",
+                        "device_serial": "VN1630-VIRT-0001",
+                        "hardware_channel": 1,
+                        "is_virtual": true
+                    }
+                }
+            }))
+            .unwrap();
+
+        // 1. self_ack = false -> 1 TX frame, 0 RX echo, 1 Scope sample
+        let mut f1 = CanFrame::new_data("bus_live", 0x100, vec![0xE8, 0x03, 0, 0, 0, 0, 0, 0], false, false, "test");
+        f1.timestamp_us = 10_000;
+        engine.route_live_frame(f1, None).await.expect("tx 1");
+
+        let st1 = engine.virtual_channel_stats().into_iter().find(|s| s.channel_index == 1).unwrap();
+        assert!(!st1.self_ack);
+        assert!(!st1.silent);
+        assert_eq!(st1.tx_count, 1);
+        assert_eq!(st1.rx_count, 0);
+        assert_eq!(engine.query_trace(&TraceQuery::default()).total, 1);
+        let scope1 = engine.query_scope(&["bus_live::BMS_Status.PackSOC".into()], None, None, 100);
+        assert_eq!(scope1[0].points.len(), 1);
+
+        // 2. Enable self_ack = true via update_topology_node -> records self_ack RX echo in Trace ONLY (no double Scope push!)
+        engine
+            .update_topology_node(json!({
+                "node_id": "ch_1",
+                "config": { "self_ack": true }
+            }))
+            .unwrap();
+
+        let mut f2 = CanFrame::new_data("bus_live", 0x100, vec![0xD0, 0x07, 0, 0, 0, 0, 0, 0], false, false, "test");
+        f2.timestamp_us = 20_000;
+        engine.route_live_frame(f2, None).await.expect("tx 2");
+
+        let st2 = engine.virtual_channel_stats().into_iter().find(|s| s.channel_index == 1).unwrap();
+        assert!(st2.self_ack);
+        assert_eq!(st2.tx_count, 2);
+        assert_eq!(st2.rx_count, 1);
+
+        let page2 = engine.query_trace(&TraceQuery::default());
+        assert_eq!(page2.total, 3, "Expected original TX + self_ack RX + second TX");
+        assert!(page2.entries.iter().any(|e| {
+            e.frame.direction == FrameDirection::Rx
+                && e.frame.source == "VN1630-VIRT-0001:ch1->self_ack"
+                && e.message_name.as_deref() == Some("BMS_Status")
+        }));
+        let scope2 = engine.query_scope(&["bus_live::BMS_Status.PackSOC".into()], None, None, 100);
+        assert_eq!(
+            scope2[0].points.len(),
+            2,
+            "Self-ACK RX echo must NOT double-sample ScopeBuffer"
+        );
+
+        // 3. Silent mode suppresses virtual TX and self_ack without returning error
+        engine
+            .update_topology_node(json!({
+                "node_id": "ch_1",
+                "config": { "silent": true }
+            }))
+            .unwrap();
+        let mut f3 = CanFrame::new_data("bus_live", 0x100, vec![0x64, 0, 0, 0, 0, 0, 0, 0], false, false, "test");
+        f3.timestamp_us = 30_000;
+        engine.route_live_frame(f3, None).await.expect("silent skips virtual tx cleanly");
+        let st3 = engine.virtual_channel_stats().into_iter().find(|s| s.channel_index == 1).unwrap();
+        assert!(st3.silent);
+        assert_eq!(st3.tx_count, 2);
+        assert_eq!(st3.rx_count, 1);
+
+        // 4. Disabled channel resets virtual mode when applied
+        engine
+            .update_topology_node(json!({
+                "node_id": "ch_1",
+                "config": { "enabled": false }
+            }))
+            .unwrap();
+        let st4 = engine.virtual_channel_stats().into_iter().find(|s| s.channel_index == 1).unwrap();
+        assert!(!st4.silent);
+        assert!(!st4.self_ack);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_automation_simulation_guard_all_entrypoints() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_guard_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let engine = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        engine
+            .add_topology_node(json!({
+                "id": "tm_guard",
+                "kind": "automation_script",
+                "name": "Guard_Suite"
+            }))
+            .unwrap();
+
+        // Discovery, snapshot, reset & MCP list remain usable while Idle
+        let disc = engine.discover_test_suite("tm_guard").await.expect("discover while Idle");
+        assert!(disc.error.is_none());
+        let reset_snap = engine.reset_test_run("tm_guard").expect("reset while Idle");
+        assert_eq!(reset_snap.status, TestRunStatus::Idle);
+        assert!(engine.get_test_run_snapshot("tm_guard").is_some());
+
+        let rep_path = tmp_dir.join("idle_report.json");
+        engine
+            .export_test_report("tm_guard", "json", &rep_path.to_string_lossy())
+            .expect("export while Idle");
+        assert!(rep_path.exists());
+
+        // Execution entrypoints must all reject while Idle
+        assert!(engine.start_automation_suite("tm_guard", None, None).await.is_err());
+        assert!(engine.run_automation_script_with_options("tm_guard", None, None).await.is_err());
+        assert!(engine.pause_automation("tm_guard").await.is_err());
+        assert!(engine.resume_automation("tm_guard").await.is_err());
+
+        let mcp = EngineMcpAdapter(engine.clone());
+        assert!(mcp.list_automation_cases("tm_guard").await.is_ok());
+        assert!(mcp.run_automation("tm_guard", None, None).await.is_err());
+        assert_eq!(*engine.state.read(), MeasurementState::Idle);
+        assert!(engine.active_run_by_node.read().is_empty());
+
+        // Starting via MCP emits measurement_events and unlocks execution
+        let mut meas_rx = engine.measurement_events.subscribe();
+        mcp.control_measurement("start").await.expect("mcp start");
+        assert_eq!(meas_rx.try_recv(), Ok(MeasurementState::Running));
+
+        let mcp_res = mcp
+            .run_automation("tm_guard", None, None)
+            .await
+            .expect("mcp automation_run while Running");
+        assert_eq!(mcp_res["passed"], json!(true));
+
+        mcp.control_measurement("stop").await.expect("mcp stop");
+        assert_eq!(meas_rx.try_recv(), Ok(MeasurementState::Idle));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

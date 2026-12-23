@@ -1,0 +1,43 @@
+description: Powertrain VCU Cockpit & Health Telemetry Monitor (CAN-FD + Ports + Panel/HTML Dual UI)
+enable_python: true
+html_path: modules/cm_vcu_cockpit/ui/index.html
+id: cm_vcu_cockpit
+name: VCU_Cockpit
+ports:
+- direction: in_out
+  id: p_can
+  kind: can_bus
+  name: can_pt
+  read_only: false
+  side: top
+  unit: ''
+- direction: input
+  id: p_mode_in
+  kind: signal
+  name: drive_mode_req
+  read_only: false
+  side: left
+  unit: ''
+- direction: output
+  id: p_speed_out
+  kind: signal
+  name: vehicle_speed
+  read_only: false
+  side: right
+  unit: km/h
+- direction: output
+  id: p_health_evt
+  kind: event
+  name: health_event
+  read_only: false
+  side: right
+  unit: ''
+- direction: output
+  id: p_telemetry
+  kind: json
+  name: telemetry_json
+  read_only: false
+  side: bottom
+  unit: ''
+script_path: modules/cm_vcu_cockpit/logic.py
+ui_mode: panel

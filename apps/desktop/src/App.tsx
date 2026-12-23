@@ -208,6 +208,7 @@ export const App: React.FC = () => {
             logical_channel: (project?.nodes.filter((n) => n.kind === "can_channel").length ?? 0) + 1,
             enabled: true,
             silent: false,
+            self_ack: false,
             mapping: {
               driver_kind: "virtual_vn1630",
               device_serial: "VN1630-VIRT-0001",

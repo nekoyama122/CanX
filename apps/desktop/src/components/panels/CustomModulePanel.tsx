@@ -1,6 +1,8 @@
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Blocks,
   Code2,
   Copy,
@@ -333,64 +335,364 @@ function exportPanelToHtml(moduleName: string, widgets: PanelWidget[]): string {
 `;
 }
 
-/** SVG precision industrial gauge used in both Run view and Panel Designer */
-const MiniGauge: React.FC<{ value: number; min: number; max: number; unit: string; color: string }> = ({
-  value,
-  min,
-  max,
-  unit,
-  color,
-}) => {
-  const span = max - min || 1;
-  const pct = Math.max(0, Math.min(1, (value - min) / span));
-  const startAngle = -210;
-  const endAngle = 30;
-  const angle = startAngle + pct * (endAngle - startAngle);
-  const rad = (angle * Math.PI) / 180;
-  const cx = 60;
-  const cy = 62;
-  const r = 44;
-  const nx = cx + Math.cos(rad) * (r - 6);
-  const ny = cy + Math.sin(rad) * (r - 6);
+const TAB_LABELS: Record<TabMode, string> = {
+  run: "运行视图",
+  designer: "可视化拖拽设计器",
+  html: "HTML/JS 源码",
+  ports: "接口与属性",
+};
 
-  const arcPt = (deg: number) => {
-    const a = (deg * Math.PI) / 180;
-    return `${(cx + Math.cos(a) * r).toFixed(1)},${(cy + Math.sin(a) * r).toFixed(1)}`;
+type PendingNavigation =
+  | { kind: "tab"; fromTab: TabMode; toTab: TabMode }
+  | { kind: "close" };
+
+/**
+ * SVG precision industrial gauge used in both Run view and Panel Designer.
+ * Uses concentric fixed <circle> elements with stroke-dasharray/stroke-dashoffset
+ * instead of endpoint-parameterized SVG arc paths (`A r r ...`), eliminating
+ * endpoint-rounding circle-center drift and large-arc-flag jumps around 75% (180 deg),
+ * while enabling silky GPU-friendly CSS transitions on both arc and needle.
+ */
+const GAUGE_CX = 60;
+const GAUGE_CY = 60;
+const GAUGE_R = 42;
+const GAUGE_START_DEG = 150; // -210 deg (7 o'clock)
+const GAUGE_SWEEP_DEG = 240; // clockwise 240 deg to +30 deg (5 o'clock)
+const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_R;
+const GAUGE_ARC_LEN = GAUGE_CIRCUMFERENCE * (GAUGE_SWEEP_DEG / 360);
+const GAUGE_TICKS = [0, 0.25, 0.5, 0.75, 1].map((t) => {
+  const rad = (((-210 + t * GAUGE_SWEEP_DEG) * Math.PI) / 180);
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return {
+    t,
+    x1: GAUGE_CX + cos * (GAUGE_R - 7.5),
+    y1: GAUGE_CY + sin * (GAUGE_R - 7.5),
+    x2: GAUGE_CX + cos * (GAUGE_R - 11),
+    y2: GAUGE_CY + sin * (GAUGE_R - 11),
   };
+});
+
+const MiniGauge: React.FC<{
+  value: number;
+  min: number;
+  max: number;
+  unit: string;
+  color: string;
+  animate?: boolean;
+}> = React.memo(({ value, min, max, unit, color, animate = true }) => {
+  const span = max - min || 1;
+  const clampedVal = Number.isFinite(value) ? value : min;
+  const pct = Math.max(0, Math.min(1, (clampedVal - min) / span));
+  const needleDeg = -210 + pct * GAUGE_SWEEP_DEG;
+  const dashOffset = GAUGE_ARC_LEN * (1 - pct);
 
   return (
-    <svg viewBox="0 0 120 98" style={{ width: "100%", height: "100%", display: "block" }}>
-      <path
-        d={`M ${arcPt(startAngle)} A ${r} ${r} 0 1 1 ${arcPt(endAngle)}`}
+    <svg
+      viewBox="0 0 120 100"
+      preserveAspectRatio="xMidYMid meet"
+      style={{ width: "100%", height: "100%", display: "block" }}
+    >
+      {/* Invariant Background Track Circle */}
+      <circle
+        cx={GAUGE_CX}
+        cy={GAUGE_CY}
+        r={GAUGE_R}
         fill="none"
         stroke="#dce2ea"
         strokeWidth={8}
         strokeLinecap="round"
+        strokeDasharray={`${GAUGE_ARC_LEN} ${GAUGE_CIRCUMFERENCE}`}
+        strokeDashoffset={0}
+        transform={`rotate(${GAUGE_START_DEG} ${GAUGE_CX} ${GAUGE_CY})`}
       />
-      {pct > 0.005 && (
-        <path
-          d={`M ${arcPt(startAngle)} A ${r} ${r} 0 ${pct > 0.75 ? 1 : 0} 1 ${arcPt(angle)}`}
-          fill="none"
-          stroke={color || "#005fb8"}
-          strokeWidth={8}
+      {/* Concentric Value Arc — zero endpoint re-fitting, zero center wobble */}
+      <circle
+        cx={GAUGE_CX}
+        cy={GAUGE_CY}
+        r={GAUGE_R}
+        fill="none"
+        stroke={color || "#005fb8"}
+        strokeWidth={8}
+        strokeLinecap="round"
+        strokeDasharray={`${GAUGE_ARC_LEN} ${GAUGE_CIRCUMFERENCE}`}
+        strokeDashoffset={dashOffset}
+        transform={`rotate(${GAUGE_START_DEG} ${GAUGE_CX} ${GAUGE_CY})`}
+        className={animate ? "cm-gauge-arc-live" : undefined}
+        style={{ opacity: pct > 0.002 ? 1 : 0 }}
+      />
+      {/* Precision Dial Ticks */}
+      {GAUGE_TICKS.map((tk) => (
+        <line
+          key={tk.t}
+          x1={tk.x1}
+          y1={tk.y1}
+          x2={tk.x2}
+          y2={tk.y2}
+          stroke="#94a3b8"
+          strokeWidth={1.3}
           strokeLinecap="round"
         />
-      )}
-      <line x1={cx} y1={cy} x2={nx} y2={ny} stroke="#161c24" strokeWidth={2.2} strokeLinecap="round" />
-      <circle cx={cx} cy={cy} r={4} fill="#161c24" />
-      <text x={cx} y={84} textAnchor="middle" fontSize={13} fontFamily="Consolas, monospace" fontWeight={700} fill="#161c24">
+      ))}
+      {/* Center-Anchored Tapered Needle */}
+      <g transform={`translate(${GAUGE_CX}, ${GAUGE_CY})`}>
+        <g
+          className={animate ? "cm-gauge-needle-live" : undefined}
+          style={{ transform: `rotate(${needleDeg}deg)`, transformOrigin: "0px 0px" }}
+        >
+          <polygon points={`-7,-1.7 ${GAUGE_R - 8},0 -7,1.7`} fill="#1e293b" />
+        </g>
+        <circle cx={0} cy={0} r={4.5} fill="#1e293b" />
+        <circle cx={0} cy={0} r={1.8} fill="#ffffff" />
+      </g>
+      <text
+        x={GAUGE_CX}
+        y={84}
+        textAnchor="middle"
+        fontSize={13}
+        fontFamily="Consolas, monospace"
+        fontWeight={700}
+        fill="#161c24"
+        style={{ fontVariantNumeric: "tabular-nums" }}
+      >
         {Number.isFinite(value) ? value.toFixed(1) : "--"}
       </text>
-      <text x={cx} y={95} textAnchor="middle" fontSize={9} fill="#64748b">
+      <text x={GAUGE_CX} y={96} textAnchor="middle" fontSize={9} fill="#64748b">
         {unit || `${min}..${max}`}
       </text>
     </svg>
+  );
+});
+
+/** Smooth optimistic range slider so dragging never fights async IPC / polling snapshots */
+const PanelSliderWidget: React.FC<{
+  widget: PanelWidget;
+  externalVal: number;
+  interactive: boolean;
+  onCommit: (val: number) => void;
+}> = ({ widget, externalVal, interactive, onCommit }) => {
+  const safeExternal = Number.isFinite(externalVal) ? externalVal : widget.min;
+  const [localVal, setLocalVal] = useState<number>(safeExternal);
+  const [isDragging, setIsDragging] = useState(false);
+  const holdUntilRef = useRef<number>(0);
+  const lastEmitRef = useRef<number>(0);
+  const pendingTimerRef = useRef<number | null>(null);
+  const latestValRef = useRef<number>(safeExternal);
+
+  useEffect(() => {
+    if (!isDragging && Date.now() >= holdUntilRef.current) {
+      setLocalVal(safeExternal);
+      latestValRef.current = safeExternal;
+    }
+  }, [safeExternal, isDragging]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingTimerRef.current !== null) window.clearTimeout(pendingTimerRef.current);
+    };
+  }, []);
+
+  const emitThrottled = (nextVal: number, immediate = false) => {
+    latestValRef.current = nextVal;
+    const now = Date.now();
+    if (immediate || now - lastEmitRef.current >= 45) {
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+      lastEmitRef.current = now;
+      onCommit(nextVal);
+      return;
+    }
+    if (pendingTimerRef.current === null) {
+      pendingTimerRef.current = window.setTimeout(() => {
+        pendingTimerRef.current = null;
+        lastEmitRef.current = Date.now();
+        onCommit(latestValRef.current);
+      }, 45);
+    }
+  };
+
+  const displayVal = interactive ? localVal : widget.min;
+  const span = widget.max - widget.min || 1;
+  const pct = Math.max(0, Math.min(100, ((displayVal - widget.min) / span) * 100));
+  const accent = widget.color || "#005fb8";
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 5, width: "100%", height: "100%", padding: "2px 8px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
+        <span style={{ fontWeight: 600 }}>{widget.label}</span>
+        <span className="cm-tabular" style={{ fontFamily: "var(--font-mono)", color: accent, fontWeight: 700 }}>
+          {displayVal} {widget.unit}
+        </span>
+      </div>
+      <div className="cm-slider-wrap">
+        <div className="cm-slider-track">
+          <div
+            className={`cm-slider-fill ${!isDragging && interactive ? "cm-slider-fill-smooth" : ""}`}
+            style={{ width: `${pct}%`, background: accent }}
+          />
+        </div>
+        <input
+          className="cm-slider-input"
+          type="range"
+          min={widget.min}
+          max={widget.max}
+          step={widget.step || 1}
+          value={displayVal}
+          disabled={!interactive}
+          style={{ ["--slider-accent" as string]: accent }}
+          onPointerDown={() => {
+            if (!interactive) return;
+            setIsDragging(true);
+            holdUntilRef.current = Date.now() + 600;
+          }}
+          onPointerUp={() => {
+            if (!interactive) return;
+            setIsDragging(false);
+            holdUntilRef.current = Date.now() + 260;
+            emitThrottled(latestValRef.current, true);
+          }}
+          onBlur={() => {
+            setIsDragging(false);
+          }}
+          onChange={(e) => {
+            if (!interactive) return;
+            const v = Number(e.target.value);
+            setLocalVal(v);
+            holdUntilRef.current = Date.now() + 300;
+            emitThrottled(v, false);
+          }}
+        />
+      </div>
+    </div>
+  );
+};
+
+/** Smooth optimistic sliding toggle switch */
+const PanelToggleWidget: React.FC<{
+  widget: PanelWidget;
+  externalBool: boolean;
+  interactive: boolean;
+  onToggle: (nextBool: boolean) => void;
+}> = ({ widget, externalBool, interactive, onToggle }) => {
+  const [optimistic, setOptimistic] = useState<boolean | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (optimistic !== null && externalBool === optimistic) {
+      setOptimistic(null);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    }
+  }, [externalBool, optimistic]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const active = interactive ? (optimistic ?? externalBool) : false;
+  const accent = widget.color || "#0f7b3e";
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", height: "100%", padding: "0 8px", gap: 6 }}>
+      <span style={{ fontWeight: 600, fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {widget.label}
+      </span>
+      <button
+        type="button"
+        className="cm-toggle-btn"
+        style={{ pointerEvents: interactive ? "auto" : "none" }}
+        onClick={() => {
+          if (!interactive) return;
+          const next = !active;
+          setOptimistic(next);
+          if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => {
+            setOptimistic(null);
+            timerRef.current = null;
+          }, 450);
+          onToggle(next);
+        }}
+      >
+        <span
+          className="cm-toggle-track"
+          style={{
+            backgroundColor: active ? accent : "#d5dce6",
+            borderColor: active ? accent : "#aeb8c6",
+          }}
+        >
+          <span
+            className="cm-toggle-thumb"
+            style={{ transform: `translateX(${active ? 18 : 0}px)` }}
+          />
+        </span>
+        <span className="cm-toggle-state" style={{ color: active ? accent : "#64748b" }}>
+          {active ? "ON" : "OFF"}
+        </span>
+      </button>
+    </div>
+  );
+};
+
+/** Controlled numeric input that syncs with live values when not focused */
+const PanelNumberInputWidget: React.FC<{
+  widget: PanelWidget;
+  externalVal: number;
+  interactive: boolean;
+  onCommit: (val: number) => void;
+}> = ({ widget, externalVal, interactive, onCommit }) => {
+  const safeExternal = Number.isFinite(externalVal) ? externalVal : 0;
+  const [text, setText] = useState<string>(String(safeExternal));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setText(String(safeExternal));
+    }
+  }, [safeExternal, focused]);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 3, width: "100%", height: "100%", padding: "2px 6px" }}>
+      <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
+        {widget.label} {widget.unit ? `(${widget.unit})` : ""}
+      </span>
+      <input
+        className="input cm-tabular"
+        type="number"
+        step={widget.step || 1}
+        value={interactive ? text : String(widget.min)}
+        disabled={!interactive}
+        onFocus={() => setFocused(true)}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (interactive && e.key === "Enter") {
+            const parsed = Number(text);
+            if (Number.isFinite(parsed)) onCommit(parsed);
+            (e.target as HTMLInputElement).blur();
+          }
+        }}
+        onBlur={() => {
+          setFocused(false);
+          if (!interactive) return;
+          const parsed = Number(text);
+          if (Number.isFinite(parsed)) onCommit(parsed);
+        }}
+        style={{ fontFamily: "var(--font-mono)", height: 24 }}
+      />
+    </div>
   );
 };
 
 export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
   const sysvars = useCanxStore((s) => s.sysvars);
+  const measurementState = useCanxStore((s) => s.measurementState);
+  const replays = useCanxStore((s) => s.replays);
   const upsertNode = useCanxStore((s) => s.upsertNode);
   const pushToast = useCanxStore((s) => s.pushToast);
 
@@ -402,23 +704,30 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     return found && found.kind === "custom_module" ? found : null;
   }, [project, nodeId]);
 
+  const anyReplayPlaying = useMemo(
+    () => replays.some((r) => r.state === "playing"),
+    [replays]
+  );
+
   const [tab, setTab] = useState<TabMode>("run");
+  const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
+  const [savingBeforeLeave, setSavingBeforeLeave] = useState(false);
   const [runtime, setRuntime] = useState<CustomRuntimeSnapshot | null>(null);
   const [eventLog, setEventLog] = useState<string[]>([]);
   const [availableSignals, setAvailableSignals] = useState<string[]>([]);
 
   // HTML Editor & Sandbox state
   const [htmlCode, setHtmlCode] = useState<string>("");
-  const [htmlDirty, setHtmlDirty] = useState(false);
+  const [savedHtmlCode, setSavedHtmlCode] = useState<string>("");
   const [iframeKey, setIframeKey] = useState(1);
   const [showSdkRef, setShowSdkRef] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const designerCanvasRef = useRef<HTMLDivElement | null>(null);
   const bridgeToken = useMemo(() => `canx_${nodeId ?? "cm"}_${Math.random().toString(36).slice(2, 8)}`, [nodeId]);
 
   // Panel Designer local editable draft
   const [draftWidgets, setDraftWidgets] = useState<PanelWidget[]>([]);
   const [selectedWidgetId, setSelectedWidgetId] = useState<string | null>(null);
-  const [designerDirty, setDesignerDirty] = useState(false);
 
   // Ports & Meta draft
   const [draftName, setDraftName] = useState("");
@@ -426,20 +735,107 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
   const [draftUiMode, setDraftUiMode] = useState<"panel" | "html">("panel");
   const [draftEnablePy, setDraftEnablePy] = useState(true);
   const [draftPorts, setDraftPorts] = useState<ModulePort[]>([]);
-  const [portsDirty, setPortsDirty] = useState(false);
 
-  // Sync drafts when node first loads or changes externally
+  // Exact baseline dirty comparisons (prevents false positives from 0px click-jitter)
+  const savedWidgetsJson = useMemo(
+    () => JSON.stringify(node?.config.panel_widgets ?? []),
+    [node?.config.panel_widgets]
+  );
+  const savedPortsBaselineJson = useMemo(
+    () =>
+      node
+        ? JSON.stringify({
+            name: node.name,
+            description: node.config.description ?? "",
+            ui_mode: node.config.ui_mode ?? "panel",
+            enable_python: node.config.enable_python ?? true,
+            ports: node.config.ports ?? [],
+          })
+        : "",
+    [node]
+  );
+
+  const designerDirty = useMemo(
+    () => Boolean(node) && JSON.stringify(draftWidgets) !== savedWidgetsJson,
+    [node, draftWidgets, savedWidgetsJson]
+  );
+  const htmlDirty = htmlCode !== savedHtmlCode;
+  const portsDirty = useMemo(
+    () =>
+      Boolean(node) &&
+      JSON.stringify({
+        name: draftName,
+        description: draftDesc,
+        ui_mode: draftUiMode,
+        enable_python: draftEnablePy,
+        ports: draftPorts,
+      }) !== savedPortsBaselineJson,
+    [node, draftName, draftDesc, draftUiMode, draftEnablePy, draftPorts, savedPortsBaselineJson]
+  );
+
+  const anyDirty = designerDirty || htmlDirty || portsDirty;
+  const anyDirtyRef = useRef(false);
+  anyDirtyRef.current = anyDirty;
+
+  // Sync drafts cleanly on initial load or when saved node changes while local draft matches previous baseline
+  const lastSyncedNodeIdRef = useRef<string | null>(null);
+  const prevSavedWidgetsRef = useRef<string>("");
+  const prevSavedPortsRef = useRef<string>("");
+
   useEffect(() => {
     if (!node) return;
-    if (!designerDirty) setDraftWidgets(node.config.panel_widgets ?? []);
-    if (!portsDirty) {
+    const isNewNode = lastSyncedNodeIdRef.current !== node.id;
+    if (isNewNode) {
+      lastSyncedNodeIdRef.current = node.id;
+      prevSavedWidgetsRef.current = savedWidgetsJson;
+      prevSavedPortsRef.current = savedPortsBaselineJson;
+      setDraftWidgets(node.config.panel_widgets ?? []);
+      setSelectedWidgetId(null);
       setDraftName(node.name);
       setDraftDesc(node.config.description ?? "");
       setDraftUiMode(node.config.ui_mode ?? "panel");
       setDraftEnablePy(node.config.enable_python ?? true);
       setDraftPorts(node.config.ports ?? []);
+      return;
     }
-  }, [node, designerDirty, portsDirty]);
+
+    if (prevSavedWidgetsRef.current !== savedWidgetsJson) {
+      const wasClean = JSON.stringify(draftWidgets) === prevSavedWidgetsRef.current;
+      prevSavedWidgetsRef.current = savedWidgetsJson;
+      if (wasClean) {
+        setDraftWidgets(node.config.panel_widgets ?? []);
+      }
+    }
+
+    if (prevSavedPortsRef.current !== savedPortsBaselineJson) {
+      const curPortsJson = JSON.stringify({
+        name: draftName,
+        description: draftDesc,
+        ui_mode: draftUiMode,
+        enable_python: draftEnablePy,
+        ports: draftPorts,
+      });
+      const wasClean = curPortsJson === prevSavedPortsRef.current;
+      prevSavedPortsRef.current = savedPortsBaselineJson;
+      if (wasClean) {
+        setDraftName(node.name);
+        setDraftDesc(node.config.description ?? "");
+        setDraftUiMode(node.config.ui_mode ?? "panel");
+        setDraftEnablePy(node.config.enable_python ?? true);
+        setDraftPorts(node.config.ports ?? []);
+      }
+    }
+  }, [
+    node,
+    savedWidgetsJson,
+    savedPortsBaselineJson,
+    draftWidgets,
+    draftName,
+    draftDesc,
+    draftUiMode,
+    draftEnablePy,
+    draftPorts,
+  ]);
 
   // Load HTML file content
   const reloadHtml = useCallback(async () => {
@@ -447,7 +843,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     try {
       const content = await api.readCustomHtml(node.id);
       setHtmlCode(content);
-      setHtmlDirty(false);
+      setSavedHtmlCode(content);
       setIframeKey((k) => k + 1);
     } catch (e) {
       pushToast("error", `加载 HTML 失败: ${String(e)}`);
@@ -460,16 +856,27 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     }
   }, [node?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Load runtime snapshot + available signals + subscribe to real-time CustomModuleEvent
-  const refreshSnapshot = useCallback(async () => {
+  // Fetch available DBC/SysVar signals only when needed (project change or entering Designer) — never in hot poll loop
+  useEffect(() => {
+    if (!node) return;
+    let cancelled = false;
+    api
+      .listAvailableSignals()
+      .then((sigs) => {
+        if (!cancelled) setAvailableSignals(sigs);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [node?.id, project, tab]);
+
+  // Fast, non-overlapping runtime snapshot fetch (66ms ~15Hz while active & visible, 0 polling while idle/hidden)
+  const refreshRuntimeSnapshot = useCallback(async () => {
     if (!node) return;
     try {
-      const [snap, sigs] = await Promise.all([
-        api.getCustomRuntime(node.id),
-        api.listAvailableSignals(),
-      ]);
+      const snap = await api.getCustomRuntime(node.id);
       setRuntime(snap);
-      setAvailableSignals(sigs);
     } catch {
       // ignore transient errors
     }
@@ -477,8 +884,47 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
 
   useEffect(() => {
     if (!node) return;
-    refreshSnapshot();
-    const timer = setInterval(refreshSnapshot, 350);
+    let cancelled = false;
+    let timerId: number | null = null;
+    const isLiveActive = measurementState === "running" || anyReplayPlaying;
+    const shouldPoll = isLiveActive && tab === "run";
+
+    const scheduleNext = () => {
+      if (cancelled || !shouldPoll) return;
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        if (document.visibilityState === "visible") {
+          await refreshRuntimeSnapshot();
+        }
+        scheduleNext();
+      }, 66);
+    };
+
+    if (document.visibilityState === "visible") {
+      refreshRuntimeSnapshot().then(() => {
+        scheduleNext();
+      });
+    } else {
+      scheduleNext();
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshRuntimeSnapshot();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [node, tab, measurementState, anyReplayPlaying, refreshRuntimeSnapshot]);
+
+  // Real-time CustomModuleEvent subscription (port_rx / port_tx / ui_state)
+  useEffect(() => {
+    if (!node) return;
     let unlisten: (() => void) | undefined;
     listen<CustomModuleEvent>("custom-module-event", (ev) => {
       const payload = ev.payload;
@@ -511,10 +957,42 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     });
 
     return () => {
-      clearInterval(timer);
       if (unlisten) unlisten();
     };
-  }, [node, refreshSnapshot, bridgeToken]);
+  }, [node, bridgeToken]);
+
+  // Intercept standalone window close when unsaved changes exist
+  useEffect(() => {
+    let unlistenClose: (() => void) | undefined;
+    try {
+      const win = getCurrentWindow();
+      win
+        .onCloseRequested((event) => {
+          if (anyDirtyRef.current) {
+            event.preventDefault();
+            setPendingNav({ kind: "close" });
+          }
+        })
+        .then((fn) => {
+          unlistenClose = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Non-Tauri browser preview fallback
+    }
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!anyDirtyRef.current) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+
+    return () => {
+      if (unlistenClose) unlistenClose();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, []);
 
   // Push latest snapshot into HTML sandbox iframe
   const pushSnapshotToIframe = useCallback(() => {
@@ -587,32 +1065,35 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     [htmlCode, bridgeToken]
   );
 
-  if (!node) {
-    return (
-      <div className="panel-shell" style={{ padding: 24, color: "var(--text-secondary)" }}>
-        未找到对应的自定义模组（请从主拓扑画布双击打开）。
-      </div>
-    );
-  }
+  // --- Save & Discard helpers ---
+  const commitNodeConfig = useCallback(
+    async (
+      nextName: string,
+      nextConfig: CustomModuleConfig,
+      toastMsg: string
+    ): Promise<boolean> => {
+      if (!node) return false;
+      const updated: TopologyNode = {
+        ...node,
+        name: nextName.trim() || node.name,
+        kind: "custom_module",
+        config: nextConfig,
+      };
+      try {
+        await upsertNode(updated);
+        pushToast("success", toastMsg);
+        return true;
+      } catch (e) {
+        pushToast("error", `保存失败: ${String(e)}`);
+        return false;
+      }
+    },
+    [node, upsertNode, pushToast]
+  );
 
-  // --- Save helpers ---
-  const commitNodeConfig = async (
-    nextName: string,
-    nextConfig: CustomModuleConfig,
-    toastMsg: string
-  ) => {
-    const updated: TopologyNode = {
-      ...node,
-      name: nextName.trim() || node.name,
-      kind: "custom_module",
-      config: nextConfig,
-    };
-    await upsertNode(updated);
-    pushToast("success", toastMsg);
-  };
-
-  const handleSavePorts = async () => {
-    await commitNodeConfig(
+  const handleSavePorts = useCallback(async (): Promise<boolean> => {
+    if (!node) return false;
+    return commitNodeConfig(
       draftName,
       {
         ...node.config,
@@ -623,28 +1104,226 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
       },
       "已保存接口与模组属性（画布接线柱已更新）"
     );
-    setPortsDirty(false);
-  };
+  }, [node, draftName, draftDesc, draftUiMode, draftEnablePy, draftPorts, commitNodeConfig]);
 
-  const handleSaveDesigner = async () => {
-    await commitNodeConfig(
+  const handleSaveDesigner = useCallback(async (): Promise<boolean> => {
+    if (!node) return false;
+    return commitNodeConfig(
       node.name,
       { ...node.config, panel_widgets: draftWidgets },
       "已保存可视化面板布局"
     );
-    setDesignerDirty(false);
-  };
+  }, [node, draftWidgets, commitNodeConfig]);
 
-  const handleSaveHtml = async () => {
+  const handleSaveHtml = useCallback(async (): Promise<boolean> => {
+    if (!node) return false;
     try {
       await api.writeCustomHtml(node.id, htmlCode);
-      setHtmlDirty(false);
+      setSavedHtmlCode(htmlCode);
       setIframeKey((k) => k + 1);
       pushToast("success", "已保存 HTML 并热重载");
+      return true;
     } catch (e) {
       pushToast("error", String(e));
+      return false;
+    }
+  }, [node, htmlCode, pushToast]);
+
+  const discardTabDraft = useCallback(
+    (which: TabMode | "all") => {
+      if (!node) return;
+      if (which === "designer" || which === "all") {
+        setDraftWidgets(node.config.panel_widgets ?? []);
+        setSelectedWidgetId(null);
+      }
+      if (which === "html" || which === "all") {
+        setHtmlCode(savedHtmlCode);
+      }
+      if (which === "ports" || which === "all") {
+        setDraftName(node.name);
+        setDraftDesc(node.config.description ?? "");
+        setDraftUiMode(node.config.ui_mode ?? "panel");
+        setDraftEnablePy(node.config.enable_python ?? true);
+        setDraftPorts(node.config.ports ?? []);
+      }
+    },
+    [node, savedHtmlCode]
+  );
+
+  const isTabDirty = (t: TabMode): boolean => {
+    if (t === "designer") return designerDirty;
+    if (t === "html") return htmlDirty;
+    if (t === "ports") return portsDirty;
+    return false;
+  };
+
+  const requestTabChange = useCallback(
+    (nextTab: TabMode) => {
+      if (nextTab === tab) return;
+      if (
+        (tab === "designer" && designerDirty) ||
+        (tab === "html" && htmlDirty) ||
+        (tab === "ports" && portsDirty)
+      ) {
+        setPendingNav({ kind: "tab", fromTab: tab, toTab: nextTab });
+        return;
+      }
+      setTab(nextTab);
+    },
+    [tab, designerDirty, htmlDirty, portsDirty]
+  );
+
+  const closeStandaloneWindowNow = async () => {
+    try {
+      await getCurrentWindow().destroy();
+    } catch {
+      window.close();
     }
   };
+
+  const handleConfirmSaveAndContinue = async () => {
+    if (!pendingNav || !node) return;
+    setSavingBeforeLeave(true);
+    try {
+      if (pendingNav.kind === "tab") {
+        let ok = true;
+        if (pendingNav.fromTab === "designer" && designerDirty) ok = await handleSaveDesigner();
+        else if (pendingNav.fromTab === "html" && htmlDirty) ok = await handleSaveHtml();
+        else if (pendingNav.fromTab === "ports" && portsDirty) ok = await handleSavePorts();
+        if (ok) {
+          const target = pendingNav.toTab;
+          setPendingNav(null);
+          setTab(target);
+        }
+      } else {
+        // Save all dirty tabs cleanly before closing the window
+        if (designerDirty || portsDirty) {
+          const ok = await commitNodeConfig(
+            portsDirty ? draftName : node.name,
+            {
+              ...node.config,
+              ...(portsDirty
+                ? {
+                    description: draftDesc,
+                    ui_mode: draftUiMode,
+                    enable_python: draftEnablePy,
+                    ports: draftPorts,
+                  }
+                : {}),
+              ...(designerDirty ? { panel_widgets: draftWidgets } : {}),
+            },
+            "已保存未提交修改"
+          );
+          if (!ok) return;
+        }
+        if (htmlDirty) {
+          const ok = await handleSaveHtml();
+          if (!ok) return;
+        }
+        anyDirtyRef.current = false;
+        setPendingNav(null);
+        await closeStandaloneWindowNow();
+      }
+    } finally {
+      setSavingBeforeLeave(false);
+    }
+  };
+
+  const handleConfirmDiscardAndContinue = async () => {
+    if (!pendingNav) return;
+    if (pendingNav.kind === "tab") {
+      discardTabDraft(pendingNav.fromTab);
+      const target = pendingNav.toTab;
+      setPendingNav(null);
+      setTab(target);
+    } else {
+      discardTabDraft("all");
+      anyDirtyRef.current = false;
+      setPendingNav(null);
+      await closeStandaloneWindowNow();
+    }
+  };
+
+  const deleteWidget = useCallback((id: string) => {
+    setDraftWidgets((prev) => prev.filter((w) => w.id !== id));
+    setSelectedWidgetId((cur) => (cur === id ? null : cur));
+  }, []);
+
+  // Keyboard shortcuts for Panel Designer (Delete/Backspace to delete selected widget, Esc to deselect, Ctrl+S to save)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (pendingNav) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setPendingNav(null);
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        if (tab === "designer" && designerDirty) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSaveDesigner();
+          return;
+        }
+        if (tab === "ports" && portsDirty) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSavePorts();
+          return;
+        }
+        if (tab === "html" && htmlDirty) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSaveHtml();
+          return;
+        }
+      }
+
+      if (tab !== "designer") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable ||
+          target.closest(".scope-modal-backdrop"))
+      ) {
+        return;
+      }
+
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedWidgetId) {
+        e.preventDefault();
+        deleteWidget(selectedWidgetId);
+      } else if (e.key === "Escape" && selectedWidgetId) {
+        setSelectedWidgetId(null);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [
+    tab,
+    pendingNav,
+    selectedWidgetId,
+    designerDirty,
+    portsDirty,
+    htmlDirty,
+    deleteWidget,
+    handleSaveDesigner,
+    handleSavePorts,
+    handleSaveHtml,
+  ]);
+
+  if (!node) {
+    return (
+      <div className="panel-shell" style={{ padding: 24, color: "var(--text-secondary)" }}>
+        未找到对应的自定义模组（请从主拓扑画布双击打开）。
+      </div>
+    );
+  }
 
   const handleSwitchUiMode = async (mode: "panel" | "html") => {
     setDraftUiMode(mode);
@@ -659,11 +1338,15 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     const generated = exportPanelToHtml(node.name, draftWidgets);
     setHtmlCode(generated);
     await api.writeCustomHtml(node.id, generated);
-    setHtmlDirty(false);
+    setSavedHtmlCode(generated);
     setIframeKey((k) => k + 1);
-    await handleSwitchUiMode("html");
+    setDraftUiMode("html");
+    await commitNodeConfig(
+      node.name,
+      { ...node.config, panel_widgets: draftWidgets, ui_mode: "html" },
+      "已保存面板并导出为 ui/index.html，可自由二次开发"
+    );
     setTab("html");
-    pushToast("success", "已将拖拽面板导出为 ui/index.html，可自由二次开发");
   };
 
   // --- Runtime widget binding read/write ---
@@ -724,41 +1407,53 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     };
     setDraftWidgets((prev) => [...prev, w]);
     setSelectedWidgetId(w.id);
-    setDesignerDirty(true);
+    designerCanvasRef.current?.focus({ preventScroll: true });
   };
 
   const updateWidget = (id: string, patch: Partial<PanelWidget>) => {
     setDraftWidgets((prev) => prev.map((w) => (w.id === id ? { ...w, ...patch } : w)));
-    setDesignerDirty(true);
-  };
-
-  const deleteWidget = (id: string) => {
-    setDraftWidgets((prev) => prev.filter((w) => w.id !== id));
-    if (selectedWidgetId === id) setSelectedWidgetId(null);
-    setDesignerDirty(true);
   };
 
   const startDragWidget = (w: PanelWidget, mode: "move" | "resize", e: React.PointerEvent) => {
     e.stopPropagation();
     e.preventDefault();
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== designerCanvasRef.current) {
+      active.blur();
+    }
+    designerCanvasRef.current?.focus({ preventScroll: true });
     setSelectedWidgetId(w.id);
+
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = w.x;
     const origY = w.y;
     const origW = w.w;
     const origH = w.h;
+    let lastX = origX;
+    let lastY = origY;
+    let lastW = origW;
+    let lastH = origH;
 
     const onMove = (ev: PointerEvent) => {
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (mode === "move") {
-        updateWidget(w.id, { x: snap8(origX + dx), y: snap8(origY + dy) });
+        const nx = snap8(origX + dx);
+        const ny = snap8(origY + dy);
+        if (nx !== lastX || ny !== lastY) {
+          lastX = nx;
+          lastY = ny;
+          updateWidget(w.id, { x: nx, y: ny });
+        }
       } else {
-        updateWidget(w.id, {
-          w: Math.max(72, snap8(origW + dx)),
-          h: Math.max(32, snap8(origH + dy)),
-        });
+        const nw = Math.max(72, snap8(origW + dx));
+        const nh = Math.max(32, snap8(origH + dy));
+        if (nw !== lastW || nh !== lastH) {
+          lastW = nw;
+          lastH = nh;
+          updateWidget(w.id, { w: nw, h: nh });
+        }
       }
     };
     const onUp = () => {
@@ -782,17 +1477,14 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
       read_only: preset?.read_only ?? false,
     };
     setDraftPorts((prev) => [...prev, p]);
-    setPortsDirty(true);
   };
 
   const updatePort = (id: string, patch: Partial<ModulePort>) => {
     setDraftPorts((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
-    setPortsDirty(true);
   };
 
   const removePort = (id: string) => {
     setDraftPorts((prev) => prev.filter((p) => p.id !== id));
-    setPortsDirty(true);
   };
 
   const selectedWidget = draftWidgets.find((w) => w.id === selectedWidgetId) ?? null;
@@ -809,7 +1501,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
       case "button":
         return (
           <button
-            className="btn"
+            className="btn cm-widget-btn"
             style={{
               width: "100%",
               height: "100%",
@@ -827,77 +1519,38 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
         );
       case "toggle":
         return (
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", height: "100%", padding: "0 6px" }}>
-            <span style={{ fontWeight: 600, fontSize: 11 }}>{w.label}</span>
-            <button
-              className="btn btn-sm"
-              style={{
-                minWidth: 52,
-                justifyContent: "center",
-                background: boolVal ? w.color || "#0f7b3e" : "#dce2ea",
-                borderColor: boolVal ? w.color || "#0f7b3e" : "#aeb8c6",
-                color: boolVal ? "#ffffff" : "#334155",
-                pointerEvents: interactive ? "auto" : "none",
-              }}
-              onClick={() =>
-                interactive &&
-                writeWidgetValue(w, parseScalarValue(boolVal ? w.off_value : w.on_value))
-              }
-            >
-              {boolVal ? "ON" : "OFF"}
-            </button>
-          </div>
+          <PanelToggleWidget
+            widget={w}
+            externalBool={boolVal}
+            interactive={interactive}
+            onToggle={(nextBool) =>
+              writeWidgetValue(w, parseScalarValue(nextBool ? w.on_value : w.off_value))
+            }
+          />
         );
-      case "slider": {
-        const cur = Number.isFinite(numVal) ? numVal : w.min;
+      case "slider":
         return (
-          <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 4, width: "100%", height: "100%", padding: "2px 6px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
-              <span style={{ fontWeight: 600 }}>{w.label}</span>
-              <span style={{ fontFamily: "var(--font-mono)", color: "#005fb8", fontWeight: 700 }}>
-                {cur} {w.unit}
-              </span>
-            </div>
-            <input
-              type="range"
-              min={w.min}
-              max={w.max}
-              step={w.step || 1}
-              value={cur}
-              disabled={!interactive}
-              onChange={(e) => interactive && writeWidgetValue(w, Number(e.target.value))}
-              style={{ width: "100%", accentColor: w.color || "#005fb8" }}
-            />
-          </div>
+          <PanelSliderWidget
+            widget={w}
+            externalVal={Number.isFinite(numVal) ? numVal : w.min}
+            interactive={interactive}
+            onCommit={(val) => writeWidgetValue(w, val)}
+          />
         );
-      }
       case "number_input":
         return (
-          <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 3, width: "100%", height: "100%", padding: "2px 6px" }}>
-            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
-              {w.label} {w.unit ? `(${w.unit})` : ""}
-            </span>
-            <input
-              className="input"
-              type="number"
-              step={w.step || 1}
-              defaultValue={Number.isFinite(numVal) ? numVal : 0}
-              disabled={!interactive}
-              onKeyDown={(e) => {
-                if (interactive && e.key === "Enter") {
-                  writeWidgetValue(w, Number((e.target as HTMLInputElement).value));
-                }
-              }}
-              onBlur={(e) => interactive && writeWidgetValue(w, Number(e.target.value))}
-              style={{ fontFamily: "var(--font-mono)", height: 24 }}
-            />
-          </div>
+          <PanelNumberInputWidget
+            widget={w}
+            externalVal={Number.isFinite(numVal) ? numVal : 0}
+            interactive={interactive}
+            onCommit={(val) => writeWidgetValue(w, val)}
+          />
         );
       case "value_display":
         return (
           <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", width: "100%", height: "100%", padding: "2px 8px" }}>
             <span style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 600 }}>{w.label}</span>
-            <div style={{ fontFamily: "var(--font-mono)", fontSize: 20, fontWeight: 700, color: w.color || "#005fb8", marginTop: 2 }}>
+            <div className="cm-tabular" style={{ fontFamily: "var(--font-mono)", fontSize: 20, fontWeight: 700, color: w.color || "#005fb8", marginTop: 2 }}>
               {rawVal === undefined ? "--" : typeof rawVal === "number" ? rawVal.toFixed(2).replace(/\.00$/, "") : String(rawVal)}
               {w.unit && <span style={{ fontSize: 11, fontWeight: 500, color: "var(--text-muted)", marginLeft: 4 }}>{w.unit}</span>}
             </div>
@@ -907,13 +1560,13 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
         return (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 5, width: "100%", height: "100%" }}>
             <div
+              className="cm-led-bulb"
               style={{
-                width: 22,
-                height: 22,
-                borderRadius: "50%",
-                background: boolVal ? w.color || "#16a34a" : "#cbd5e1",
-                border: "2px solid #475569",
-                boxShadow: boolVal ? `0 0 10px ${w.color || "#16a34a"}` : "inset 0 1px 2px rgba(0,0,0,0.2)",
+                backgroundColor: boolVal ? w.color || "#16a34a" : "#cbd5e1",
+                borderColor: boolVal ? "#1e293b" : "#64748b",
+                boxShadow: boolVal
+                  ? `0 0 12px ${w.color || "#16a34a"}, inset 0 -2px 4px rgba(0,0,0,0.22)`
+                  : "inset 0 2px 3px rgba(0,0,0,0.18)",
               }}
             />
             <span style={{ fontSize: 11, fontWeight: 600 }}>{w.label}</span>
@@ -930,6 +1583,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                 max={w.max}
                 unit={w.unit}
                 color={w.color}
+                animate={interactive}
               />
             </div>
           </div>
@@ -973,17 +1627,17 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
           <span style={{ fontWeight: 700 }}>{node.name}</span>
           <span className="pill pill-blue">{node.config.ports.length} Ports</span>
           <div className="divider-v" />
-          <button className={`btn btn-sm ${tab === "run" ? "btn-primary" : ""}`} onClick={() => setTab("run")}>
+          <button className={`btn btn-sm ${tab === "run" ? "btn-primary" : ""}`} onClick={() => requestTabChange("run")}>
             <Play size={12} /> 运行视图
           </button>
-          <button className={`btn btn-sm ${tab === "designer" ? "btn-primary" : ""}`} onClick={() => setTab("designer")}>
-            <LayoutGrid size={12} /> 可视化拖拽设计器
+          <button className={`btn btn-sm ${tab === "designer" ? "btn-primary" : ""}`} onClick={() => requestTabChange("designer")}>
+            <LayoutGrid size={12} /> 可视化拖拽设计器{isTabDirty("designer") ? " *" : ""}
           </button>
-          <button className={`btn btn-sm ${tab === "html" ? "btn-primary" : ""}`} onClick={() => setTab("html")}>
-            <Code2 size={12} /> HTML/JS 源码
+          <button className={`btn btn-sm ${tab === "html" ? "btn-primary" : ""}`} onClick={() => requestTabChange("html")}>
+            <Code2 size={12} /> HTML/JS 源码{isTabDirty("html") ? " *" : ""}
           </button>
-          <button className={`btn btn-sm ${tab === "ports" ? "btn-primary" : ""}`} onClick={() => setTab("ports")}>
-            <Settings2 size={12} /> 接口与属性
+          <button className={`btn btn-sm ${tab === "ports" ? "btn-primary" : ""}`} onClick={() => requestTabChange("ports")}>
+            <Settings2 size={12} /> 接口与属性{isTabDirty("ports") ? " *" : ""}
           </button>
         </div>
 
@@ -1031,10 +1685,10 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                     可先在「接口与属性」定义输入/输出端口，再到「可视化拖拽设计器」拖入按钮/滑块/仪表盘，或切到「自定义 HTML」模式编写界面。
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
-                    <button className="btn btn-primary" onClick={() => setTab("ports")}>
+                    <button className="btn btn-primary" onClick={() => requestTabChange("ports")}>
                       1. 编辑自定义接口
                     </button>
-                    <button className="btn" onClick={() => setTab("designer")}>
+                    <button className="btn" onClick={() => requestTabChange("designer")}>
                       2. 打开拖拽设计器
                     </button>
                     <button className="btn" onClick={() => handleSwitchUiMode("html")}>
@@ -1119,7 +1773,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
             }}
           >
             <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-              点击左侧添加控件 · 拖动移动位置 (8px 网格对齐) · 拖动右下角调整大小 · 右侧绑定端口/SysVar/CAN信号
+              点击左侧添加控件 · 拖动移动 (8px 网格) · 拖动右下角缩放 · 选中按 <b>Del</b> 删除 · <b>Ctrl+S</b> 保存
             </div>
             <div style={{ display: "flex", gap: 6 }}>
               <button className="btn btn-sm" onClick={handleExportPanelToHtml} title="将当前拖拽布局生成独立的 HTML/JS 源码">
@@ -1162,14 +1816,24 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
 
             {/* Center Grid Design Canvas */}
             <div
+              ref={designerCanvasRef}
+              tabIndex={-1}
               style={{
                 flex: 1,
                 position: "relative",
                 overflow: "auto",
+                outline: "none",
                 backgroundColor: "#fafbfd",
                 backgroundImage:
                   "linear-gradient(to right, #e5e9f0 1px, transparent 1px), linear-gradient(to bottom, #e5e9f0 1px, transparent 1px)",
                 backgroundSize: "16px 16px",
+              }}
+              onPointerDown={() => {
+                const active = document.activeElement as HTMLElement | null;
+                if (active && active !== designerCanvasRef.current) {
+                  active.blur();
+                }
+                designerCanvasRef.current?.focus({ preventScroll: true });
               }}
               onClick={() => setSelectedWidgetId(null)}
             >
@@ -1454,7 +2118,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                     style={{ marginTop: 8, justifyContent: "center" }}
                     onClick={() => deleteWidget(selectedWidget.id)}
                   >
-                    <Trash2 size={12} /> 删除此控件
+                    <Trash2 size={12} /> 删除此控件 (Del)
                   </button>
                 </>
               )}
@@ -1530,11 +2194,11 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
             value={htmlCode}
             onChange={(e) => {
               setHtmlCode(e.target.value);
-              setHtmlDirty(true);
             }}
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
                 e.preventDefault();
+                e.stopPropagation();
                 handleSaveHtml();
               }
             }}
@@ -1574,7 +2238,6 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                   value={draftName}
                   onChange={(e) => {
                     setDraftName(e.target.value);
-                    setPortsDirty(true);
                   }}
                 />
               </label>
@@ -1585,7 +2248,6 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                   value={draftUiMode}
                   onChange={(e) => {
                     setDraftUiMode(e.target.value as "panel" | "html");
-                    setPortsDirty(true);
                   }}
                 >
                   <option value="panel">可视化拖拽面板 (Panel Designer)</option>
@@ -1600,7 +2262,6 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                     checked={draftEnablePy}
                     onChange={(e) => {
                       setDraftEnablePy(e.target.checked);
-                      setPortsDirty(true);
                     }}
                   />
                   <span style={{ fontSize: 11 }}>测量时运行 {node.config.script_path}</span>
@@ -1614,7 +2275,6 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                 value={draftDesc}
                 onChange={(e) => {
                   setDraftDesc(e.target.value);
-                  setPortsDirty(true);
                 }}
                 placeholder="例如：电机台架目标转速控制器，输出 target_rpm 给下游仪表模组..."
               />
@@ -1751,6 +2411,71 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                 </tbody>
               </table>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Unsaved Changes Confirmation Dialog */}
+      {pendingNav && (
+        <div
+          className="scope-modal-backdrop"
+          onClick={() => !savingBeforeLeave && setPendingNav(null)}
+        >
+          <div className="cm-confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="scope-modal-hdr">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <AlertTriangle size={14} color="#b86200" />
+                未保存的变更
+              </span>
+            </div>
+            <div className="cm-confirm-body">
+              {pendingNav.kind === "tab" ? (
+                <>
+                  「<b>{TAB_LABELS[pendingNav.fromTab]}</b>」存在尚未保存的修改。切换到「
+                  <b>{TAB_LABELS[pendingNav.toTab]}</b>」前，是否保存当前变更？
+                </>
+              ) : (
+                <>
+                  当前自定义模组存在尚未保存的修改（
+                  {[
+                    designerDirty ? "可视化拖拽设计器" : null,
+                    htmlDirty ? "HTML/JS 源码" : null,
+                    portsDirty ? "接口与属性" : null,
+                  ]
+                    .filter(Boolean)
+                    .join("、")}
+                  ）。关闭窗口前是否保存？
+                </>
+              )}
+            </div>
+            <div className="cm-confirm-ftr">
+              <button
+                className="btn btn-sm"
+                disabled={savingBeforeLeave}
+                onClick={() => setPendingNav(null)}
+              >
+                取消
+              </button>
+              <button
+                className="btn btn-sm btn-stop"
+                disabled={savingBeforeLeave}
+                onClick={handleConfirmDiscardAndContinue}
+              >
+                {pendingNav.kind === "tab" ? "不保存，直接离开" : "不保存，直接关闭"}
+              </button>
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={savingBeforeLeave}
+                onClick={handleConfirmSaveAndContinue}
+              >
+                <Save size={12} />
+                {savingBeforeLeave
+                  ? "保存中..."
+                  : pendingNav.kind === "tab"
+                  ? "保存并切换"
+                  : "保存并关闭"}
+              </button>
+            </div>
           </div>
         </div>
       )}
