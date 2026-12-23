@@ -40,7 +40,9 @@ interface CanxStore {
   hardwareDiagnostics: VectorXlDiagnostics | null;
   virtualStats: ChannelRuntimeStats[];
   sysvars: SysVarDef[];
+  sysvarRevision: number;
   replays: ReplayStatusEvent[];
+  replayRevision: number;
   logs: NodeLogEvent[];
   toasts: ToastNotice[];
 
@@ -49,6 +51,7 @@ interface CanxStore {
   setVxlapiDllPath: (path: string | null) => Promise<HardwareScanResult | null>;
   refreshWorkspace: () => Promise<void>;
   refreshRuntime: () => Promise<void>;
+  refreshWindowData: (windowMode: string | null) => Promise<void>;
   createProject: (parentDir: string, name: string, description: string, template: string) => Promise<boolean>;
   openProject: (path: string) => Promise<boolean>;
   saveProjectToDisk: () => Promise<boolean>;
@@ -78,6 +81,7 @@ interface CanxStore {
 }
 
 let toastSeq = 1;
+const windowRefreshInFlight = new Set<string>();
 
 export const useCanxStore = create<CanxStore>((set, get) => ({
   projectRoot: "",
@@ -95,7 +99,9 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
   hardwareDiagnostics: null,
   virtualStats: [],
   sysvars: [],
+  sysvarRevision: 0,
   replays: [],
+  replayRevision: 0,
   logs: [],
   toasts: [],
 
@@ -155,8 +161,7 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
   init: async () => {
     try {
       const info = await api.getWorkspaceInfo();
-      const [hwScan, sysvars, replays] = await Promise.all([
-        api.scanHardwareDevices(),
+      const [sysvars, replays] = await Promise.all([
         api.listSysvars(),
         api.listReplayStatuses(),
       ]);
@@ -168,8 +173,6 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
         measurementState: info.state,
         mcpUrl: info.mcp_url,
         safeModeUnlocked: info.safe_mode_unlocked,
-        devices: hwScan.devices,
-        hardwareDiagnostics: hwScan.vector_xl,
         sysvars,
         replays,
       });
@@ -181,13 +184,21 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     const unlisteners = await Promise.all([
       listen<CanxProject>("project-updated", (ev) => {
         set({ project: ev.payload });
-        api.listReplayStatuses().then((replays) => set({ replays })).catch(() => {});
       }),
       listen<MeasurementState>("measurement-state", (ev) => {
         set({ measurementState: ev.payload });
       }),
       listen("sysvars-updated", () => {
-        api.listSysvars().then((sysvars) => set({ sysvars })).catch(() => {});
+        api
+          .listSysvars()
+          .then((sysvars) => set((s) => ({ sysvars, sysvarRevision: s.sysvarRevision + 1 })))
+          .catch(() => {});
+      }),
+      listen("replays-updated", () => {
+        api
+          .listReplayStatuses()
+          .then((replays) => set((s) => ({ replays, replayRevision: s.replayRevision + 1 })))
+          .catch(() => {});
       }),
       listen("workspace-changed", () => {
         get().refreshWorkspace();
@@ -260,6 +271,43 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
       set({ virtualStats, replays, logs, sysvars });
     } catch {
       // ignore transient poll errors
+    }
+  },
+
+  refreshWindowData: async (windowMode) => {
+    const key = windowMode ?? "main";
+    if (windowRefreshInFlight.has(key)) return;
+    windowRefreshInFlight.add(key);
+    try {
+      switch (windowMode) {
+        case "channel": {
+          const virtualStats = await api.getVirtualChannelStats();
+          set({ virtualStats });
+          break;
+        }
+        case "replay": {
+          const replays = await api.listReplayStatuses();
+          set({ replays });
+          break;
+        }
+        case "logs": {
+          const logs = await api.getNodeLogs(150);
+          set({ logs });
+          break;
+        }
+        case "sysvar":
+        case "custom": {
+          const sysvars = await api.listSysvars();
+          set({ sysvars });
+          break;
+        }
+        default:
+          break;
+      }
+    } catch {
+      // ignore transient poll errors
+    } finally {
+      windowRefreshInFlight.delete(key);
     }
   },
 

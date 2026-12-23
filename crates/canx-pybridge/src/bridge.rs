@@ -329,11 +329,33 @@ impl PythonBridge {
             .arg("--project")
             .arg(project_root)
             .env("PYTHONPATH", new_pypath)
+            .env("PYTHONIOENCODING", "utf-8")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        #[cfg(windows)]
+        {
+            // Prevent transient console window flashes in portable GUI builds
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+
         let mut child = cmd.spawn()?;
+
+        // Drain stdout continuously (forwarding as info logs) so heavy `print()` never fills the OS pipe and deadlocks the worker!
+        if let Some(stdout) = child.stdout.take() {
+            let out_log_tx = in_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let _ = out_log_tx.send(PyToCoreMessage::Log {
+                        node_id: "python_worker".to_string(),
+                        level: "info".to_string(),
+                        message: line,
+                    });
+                }
+            });
+        }
 
         // Forward stderr lines as error logs
         if let Some(stderr) = child.stderr.take() {

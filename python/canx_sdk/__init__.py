@@ -235,7 +235,7 @@ class Context:
         self.log = LoggerClient(self)
         self.port = PortClient(self)
         self.ui = UiClient(self)
-        self._frame_waiters: List[asyncio.Future[ReceivedFrame]] = []
+        self._frame_waiters: List[Tuple[Callable[[ReceivedFrame], Tuple[bool, Any]], asyncio.Future[Any]]] = []
 
     def bus(self, bus_id: Optional[str] = None) -> BusHandle:
         target = bus_id or (self.buses[0] if self.buses else "bus_live_1")
@@ -245,10 +245,22 @@ class Context:
         await asyncio.sleep(ms / 1000.0)
 
     def _notify_frame(self, frame: ReceivedFrame) -> None:
-        for fut in self._frame_waiters:
-            if not fut.done():
-                fut.set_result(frame)
-        self._frame_waiters = [f for f in self._frame_waiters if not f.done()]
+        if not self._frame_waiters:
+            return
+        remaining: List[Tuple[Callable[[ReceivedFrame], Tuple[bool, Any]], asyncio.Future[Any]]] = []
+        for matcher, fut in self._frame_waiters:
+            if fut.done():
+                continue
+            try:
+                matched, result = matcher(frame)
+            except Exception as exc:
+                fut.set_exception(exc)
+                continue
+            if matched:
+                fut.set_result(result)
+            else:
+                remaining.append((matcher, fut))
+        self._frame_waiters = remaining
 
     async def wait_for_signal(
         self,
@@ -259,20 +271,26 @@ class Context:
         bus_id: Optional[str] = None,
     ) -> float:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_sec
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise TimeoutError(f"Timed out waiting for {message}.{signal}")
-            fut: asyncio.Future[ReceivedFrame] = loop.create_future()
-            self._frame_waiters.append(fut)
-            frame = await asyncio.wait_for(fut, timeout=remaining)
+        fut: asyncio.Future[float] = loop.create_future()
+
+        def _matcher(frame: ReceivedFrame) -> Tuple[bool, Any]:
             if bus_id and frame.bus_id != bus_id:
-                continue
+                return False, None
             if frame.message_name == message and signal in frame.signals:
                 val = frame.signals[signal]
                 if predicate(val):
-                    return val
+                    return True, val
+            return False, None
+
+        entry = (_matcher, fut)
+        self._frame_waiters.append(entry)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"Timed out waiting for {message}.{signal}") from None
+        finally:
+            if entry in self._frame_waiters:
+                self._frame_waiters.remove(entry)
 
 
 # --- CANoe-style Test Suite & TestContext API ---

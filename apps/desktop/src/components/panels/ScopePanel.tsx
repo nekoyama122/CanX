@@ -217,8 +217,45 @@ function getWindowDataExtents(points: ScopePoint[], minT: number, maxT: number):
   return [minV, maxV];
 }
 
+function ensureCanvasSize(
+  canvas: HTMLCanvasElement,
+  cssW: number,
+  cssH: number,
+  dpr: number,
+  minH = 1
+): CanvasRenderingContext2D | null {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const targetW = Math.max(100, Math.floor(cssW * dpr));
+  const targetH = Math.max(minH, Math.floor(cssH * dpr));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+  return ctx;
+}
+
+function computeScopeResultSig(arr: ScopeSeriesWindow[]): string {
+  if (arr.length === 0) return "empty";
+  let sig = String(arr.length);
+  for (let i = 0; i < arr.length; i++) {
+    const s = arr[i];
+    const pts = s.points;
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    sig += `|${s.key}:${s.min_t_sec ?? ""}:${s.max_t_sec ?? ""}:${s.total_points ?? pts.length}:${pts.length}:${first ? `${first.t_sec},${first.value}` : ""}:${last ? `${last.t_sec},${last.value}` : ""}:${s.latest ?? ""}`;
+  }
+  return sig;
+}
+
 export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
+  const measurementState = useCanxStore((s) => s.measurementState);
+  const replays = useCanxStore((s) => s.replays);
+  const replayRevision = useCanxStore((s) => s.replayRevision);
+  const sysvarRevision = useCanxStore((s) => s.sysvarRevision);
   const upsertNode = useCanxStore((s) => s.upsertNode);
   const pushToast = useCanxStore((s) => s.pushToast);
 
@@ -286,7 +323,13 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
   const cursorBarCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const xAxisCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pollInFlightRef = useRef(false);
+  const fetchSeqRef = useRef(0);
+  const lastScopeSigRef = useRef("");
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverEvRef = useRef<{ clientX: number; clientY: number } | null>(null);
 
   const [plotViewport, setPlotViewport] = useState({ width: 640, height: 360 });
   const latestGlobalTRef = useRef<number>(0);
@@ -360,13 +403,17 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     return () => ro.disconnect();
   }, [visibleBindings.length, layoutMode]);
 
-  // Fetch waveform series (live polling OR one-shot high-resolution fetch when paused & panned/zoomed)
+  // Fetch waveform series with stale-response drop and result-signature deduplication
   const fetchSeries = useCallback(
     async (keys: string[], rangeOverride: { minT: number; maxT: number } | null, winSec: number) => {
       if (keys.length === 0) {
-        setSeries([]);
+        if (lastScopeSigRef.current !== "empty") {
+          lastScopeSigRef.current = "empty";
+          setSeries([]);
+        }
         return;
       }
+      const seq = ++fetchSeqRef.current;
       let tStart: number | undefined;
       let tEnd: number | undefined;
       if (rangeOverride) {
@@ -377,6 +424,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       }
 
       let res = await api.queryScope(keys, tStart, tEnd, 2000);
+      if (seq !== fetchSeqRef.current) return;
 
       const calcMaxT = (arr: ScopeSeriesWindow[]) => {
         let m = 0;
@@ -399,6 +447,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       // Detect actual measurement restart / replay wrap (global max timestamp jumped backwards)
       if (!rangeOverride && tStart != null && (!any || maxT < tStart)) {
         res = await api.queryScope(keys, undefined, undefined, 2000);
+        if (seq !== fetchSeqRef.current) return;
         ({ maxT, any } = calcMaxT(res));
       }
 
@@ -409,42 +458,107 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       }
 
       latestGlobalTRef.current = any ? maxT : 0;
-      setSeries(res);
+      const sig = computeScopeResultSig(res);
+      if (sig !== lastScopeSigRef.current) {
+        lastScopeSigRef.current = sig;
+        setSeries(res);
+      }
     },
     []
   );
 
+  const connectedReplayPlaying = useMemo(
+    () =>
+      replays.some(
+        (r) => connectedBusIdSet.has(r.bus_id) && r.state === "playing"
+      ),
+    [replays, connectedBusIdSet]
+  );
+
+  const hasSysvarBindings = useMemo(
+    () => visibleBindings.some((b) => b.key.startsWith("sysvar::")),
+    [visibleBindings]
+  );
+
+  const hasActiveSource = measurementState === "running" || connectedReplayPlaying;
+  const effectiveSysvarRev = hasSysvarBindings ? sysvarRevision : 0;
+
   useEffect(() => {
     const visibleKeys = visibleBindings.map((b) => b.key);
     if (visibleKeys.length === 0) {
+      lastScopeSigRef.current = "empty";
       setSeries([]);
       return;
     }
 
     let cancelled = false;
-    const run = async () => {
+    const run = async (ignoreVisibility = false) => {
+      if (cancelled || pollInFlightRef.current) return;
+      if (!ignoreVisibility && document.visibilityState !== "visible") return;
+      pollInFlightRef.current = true;
       try {
-        if (!cancelled) {
-          await fetchSeries(visibleKeys, manualViewRange, windowSec);
-        }
+        await fetchSeries(visibleKeys, manualViewRange, windowSec);
       } catch {
         // ignore transient polling error
+      } finally {
+        pollInFlightRef.current = false;
       }
     };
 
-    run();
-    if (paused || manualViewRange) {
+    // Debounce pan/zoom range fetches so dragging doesn't storm query_scope; stale seqs are dropped cleanly
+    if (manualViewRange) {
+      const debounceId = window.setTimeout(() => {
+        if (!cancelled) void run(true);
+      }, 50);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(debounceId);
+      };
+    }
+
+    if (paused) {
+      void run(true);
       return () => {
         cancelled = true;
       };
     }
 
-    const timer = setInterval(run, 100);
+    // Always pull 1 fresh snapshot immediately (covers open, stop, replay Seek/Stop, SysVar update)
+    void run(false);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void run(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    // Zero polling when measurement is idle AND no connected replay is actively playing!
+    const timer = hasActiveSource ? window.setInterval(() => void run(false), 150) : null;
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (timer !== null) window.clearInterval(timer);
     };
-  }, [visibleBindings, paused, manualViewRange, windowSec, fetchSeries]);
+  }, [
+    visibleBindings,
+    paused,
+    manualViewRange,
+    windowSec,
+    hasActiveSource,
+    replayRevision,
+    effectiveSysvarRev,
+    fetchSeries,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
+    };
+  }, []);
 
   const seriesMap = useMemo(() => {
     const m = new Map<string, ScopeSeriesWindow>();
@@ -719,15 +833,11 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   useEffect(() => {
     const canvas = cursorBarCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
     const dpr = window.devicePixelRatio || 1;
     const w = plotViewport.width;
     const h = CURSOR_BAR_H;
-    canvas.width = Math.max(100, Math.floor(w * dpr));
-    canvas.height = Math.floor(h * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const ctx = ensureCanvasSize(canvas, w, h, dpr, 1);
+    if (!ctx) return;
 
     ctx.fillStyle = "#f2f5f9";
     ctx.fillRect(0, 0, w, h);
@@ -854,15 +964,11 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   useEffect(() => {
     const canvas = mainCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
     const dpr = window.devicePixelRatio || 1;
     const w = plotViewport.width;
     const h = paneMetrics.totalHeight;
-    canvas.width = Math.max(100, Math.floor(w * dpr));
-    canvas.height = Math.max(100, Math.floor(h * dpr));
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const ctx = ensureCanvasSize(canvas, w, h, dpr, 100);
+    if (!ctx) return;
 
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, w, h);
@@ -1127,65 +1233,6 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       ctx.restore();
     }
 
-    // Hover crosshair & nearest sample highlight (when not dragging cursor)
-    if (hoverInfo && !draggingCursor && !isPanning) {
-      const hx = hoverInfo.x;
-      if (hx >= PAD_L && hx <= PAD_L + plotW) {
-        ctx.save();
-        ctx.strokeStyle = "rgba(100, 116, 139, 0.45)";
-        ctx.lineWidth = 1;
-        ctx.setLineDash([2, 3]);
-        ctx.beginPath();
-        ctx.moveTo(hx, 0);
-        ctx.lineTo(hx, h);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        if (hoverInfo.nearestPoint) {
-          const targetPane =
-            panes.find((p) => p.key === hoverInfo.paneKey) ?? panes[0];
-          if (targetPane) {
-            const dom = targetPane.domain;
-            const ySpan = Math.max(1e-12, dom.yMax - dom.yMin);
-            const px = PAD_L + ((hoverInfo.nearestPoint.t_sec - minT) / spanT) * plotW;
-            const py =
-              targetPane.plotTop +
-              (1 - (hoverInfo.nearestPoint.value - dom.yMin) / ySpan) * targetPane.plotHeight;
-
-            if (px >= PAD_L && px <= PAD_L + plotW && py >= targetPane.plotTop && py <= targetPane.plotTop + targetPane.plotHeight) {
-              ctx.beginPath();
-              ctx.arc(px, py, 5.2, 0, Math.PI * 2);
-              ctx.strokeStyle = targetPane.binding.color;
-              ctx.lineWidth = 1.8;
-              ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
-              ctx.fill();
-              ctx.stroke();
-
-              // Compact tooltip pill
-              const label = `t=${hoverInfo.nearestPoint.t_sec.toFixed(4)}s  y=${formatValue(hoverInfo.nearestPoint.value)}${targetPane.binding.unit ? " " + targetPane.binding.unit : ""}`;
-              ctx.font = "10.5px Consolas, monospace";
-              const tw = ctx.measureText(label).width + 12;
-              const th = 19;
-              const tx =
-                px + 10 + tw < PAD_L + plotW ? px + 10 : Math.max(PAD_L + 4, px - tw - 10);
-              const ty = Math.max(targetPane.plotTop + 2, py - th - 6);
-
-              ctx.fillStyle = "rgba(17, 24, 39, 0.88)";
-              ctx.beginPath();
-              ctx.roundRect(tx, ty, tw, th, 3);
-              ctx.fill();
-
-              ctx.fillStyle = "#ffffff";
-              ctx.textAlign = "left";
-              ctx.textBaseline = "middle";
-              ctx.fillText(label, tx + 6, ty + th / 2);
-            }
-          }
-        }
-        ctx.restore();
-      }
-    }
-
     // Draw Dual Interactive Measurement Cursors (C1 / C2) spanning ALL panes + intersection markers
     if (cursorMode) {
       // Shaded region between C1 & C2
@@ -1287,23 +1334,91 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     activeCursor,
     hoveredCursor,
     draggingCursor,
-    hoverInfo,
-    isPanning,
   ]);
+
+  // --- CANVAS 2B: Lightweight Hover Crosshair & Tooltip Overlay (NEVER redraws main waveform canvas!) ---
+  useEffect(() => {
+    const canvas = overlayCanvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = plotViewport.width;
+    const h = paneMetrics.totalHeight;
+    const ctx = ensureCanvasSize(canvas, w, h, dpr, 100);
+    if (!ctx) return;
+
+    if (!hoverInfo || draggingCursor || isPanning) return;
+    const { plotW, panes } = paneMetrics;
+    if (panes.length === 0) return;
+    const { minT, spanT } = timeDomain;
+    const hx = hoverInfo.x;
+    if (hx < PAD_L || hx > PAD_L + plotW) return;
+
+    ctx.save();
+    ctx.strokeStyle = "rgba(100, 116, 139, 0.45)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(hx, 0);
+    ctx.lineTo(hx, h);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (hoverInfo.nearestPoint) {
+      const targetPane = panes.find((p) => p.key === hoverInfo.paneKey) ?? panes[0];
+      if (targetPane) {
+        const dom = targetPane.domain;
+        const ySpan = Math.max(1e-12, dom.yMax - dom.yMin);
+        const px = PAD_L + ((hoverInfo.nearestPoint.t_sec - minT) / spanT) * plotW;
+        const py =
+          targetPane.plotTop +
+          (1 - (hoverInfo.nearestPoint.value - dom.yMin) / ySpan) * targetPane.plotHeight;
+
+        if (
+          px >= PAD_L &&
+          px <= PAD_L + plotW &&
+          py >= targetPane.plotTop &&
+          py <= targetPane.plotTop + targetPane.plotHeight
+        ) {
+          ctx.beginPath();
+          ctx.arc(px, py, 5.2, 0, Math.PI * 2);
+          ctx.strokeStyle = targetPane.binding.color;
+          ctx.lineWidth = 1.8;
+          ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+          ctx.fill();
+          ctx.stroke();
+
+          const label = `t=${hoverInfo.nearestPoint.t_sec.toFixed(4)}s  y=${formatValue(hoverInfo.nearestPoint.value)}${targetPane.binding.unit ? " " + targetPane.binding.unit : ""}`;
+          ctx.font = "10.5px Consolas, monospace";
+          const tw = ctx.measureText(label).width + 12;
+          const th = 19;
+          const tx =
+            px + 10 + tw < PAD_L + plotW ? px + 10 : Math.max(PAD_L + 4, px - tw - 10);
+          const ty = Math.max(targetPane.plotTop + 2, py - th - 6);
+
+          ctx.fillStyle = "rgba(17, 24, 39, 0.88)";
+          ctx.beginPath();
+          ctx.roundRect(tx, ty, tw, th, 3);
+          ctx.fill();
+
+          ctx.fillStyle = "#ffffff";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, tx + 6, ty + th / 2);
+        }
+      }
+    }
+    ctx.restore();
+  }, [plotViewport.width, paneMetrics, timeDomain, hoverInfo, draggingCursor, isPanning]);
 
   // --- CANVAS 3: Sticky Synchronized Bottom X-Axis Time Ruler ---
   useEffect(() => {
     const canvas = xAxisCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
     const dpr = window.devicePixelRatio || 1;
     const w = plotViewport.width;
     const h = X_AXIS_H;
-    canvas.width = Math.max(100, Math.floor(w * dpr));
-    canvas.height = Math.floor(h * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const ctx = ensureCanvasSize(canvas, w, h, dpr, 1);
+    if (!ctx) return;
 
     ctx.fillStyle = "#f7f9fc";
     ctx.fillRect(0, 0, w, h);
@@ -1522,27 +1637,34 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
 
   const handleMainCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!mainCanvasRef.current || draggingCursor || isPanning) return;
-    const rect = mainCanvasRef.current.getBoundingClientRect();
-    const localX = e.clientX - rect.left;
-    const localY = e.clientY - rect.top;
+    pendingHoverEvRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (hoverRafRef.current !== null) return;
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      const ev = pendingHoverEvRef.current;
+      if (!ev || !mainCanvasRef.current || draggingCursor || isPanning) return;
+      const rect = mainCanvasRef.current.getBoundingClientRect();
+      const localX = ev.clientX - rect.left;
+      const localY = ev.clientY - rect.top;
 
-    if (cursorMode) {
-      const hit = hitTestCursor(localX, 9);
-      setHoveredCursor(hit);
-    } else if (hoveredCursor) {
-      setHoveredCursor(null);
-    }
+      if (cursorMode) {
+        const hit = hitTestCursor(localX, 9);
+        setHoveredCursor((prev) => (prev === hit ? prev : hit));
+      } else {
+        setHoveredCursor((prev) => (prev !== null ? null : prev));
+      }
 
-    const { padL, plotW, minT, spanT } = plotGeomRef.current;
-    const pane = findPaneAtY(localY);
-    if (pane && localX >= padL && localX <= padL + plotW) {
-      const tSec = minT + ((localX - padL) / Math.max(1, plotW)) * spanT;
-      const s = seriesMap.get(pane.key);
-      const nearestPoint = s ? findNearestPoint(s.points, tSec) : null;
-      setHoverInfo({ x: localX, y: localY, tSec, paneKey: pane.key, nearestPoint });
-    } else if (hoverInfo) {
-      setHoverInfo(null);
-    }
+      const { padL, plotW, minT, spanT } = plotGeomRef.current;
+      const pane = findPaneAtY(localY);
+      if (pane && localX >= padL && localX <= padL + plotW) {
+        const tSec = minT + ((localX - padL) / Math.max(1, plotW)) * spanT;
+        const s = seriesMapRef.current.get(pane.key);
+        const nearestPoint = s ? findNearestPoint(s.points, tSec) : null;
+        setHoverInfo({ x: localX, y: localY, tSec, paneKey: pane.key, nearestPoint });
+      } else {
+        setHoverInfo((prev) => (prev !== null ? null : prev));
+      }
+    });
   };
 
   const handleMainCanvasDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -2214,6 +2336,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
               onMouseDown={handleMainCanvasMouseDown}
               onMouseMove={handleMainCanvasMouseMove}
               onMouseLeave={() => {
+                pendingHoverEvRef.current = null;
                 setHoverInfo(null);
                 if (!draggingCursor) setHoveredCursor(null);
               }}
@@ -2224,6 +2347,18 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
                 height: paneMetrics.totalHeight,
                 display: "block",
                 cursor: mainCanvasCursorStyle,
+              }}
+            />
+            <canvas
+              ref={overlayCanvasRef}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: plotViewport.width,
+                height: paneMetrics.totalHeight,
+                pointerEvents: "none",
+                display: "block",
               }}
             />
           </div>

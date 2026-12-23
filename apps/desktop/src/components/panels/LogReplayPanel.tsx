@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Disc3, FolderOpen, Pause, Play, Repeat, Square } from "lucide-react";
 import { api } from "../../api/client";
@@ -14,12 +14,20 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
   const projectRoot = useCanxStore((s) => s.projectRoot);
   const replays = useCanxStore((s) => s.replays);
   const upsertNode = useCanxStore((s) => s.upsertNode);
-  const refreshRuntime = useCanxStore((s) => s.refreshRuntime);
+  const refreshWindowData = useCanxStore((s) => s.refreshWindowData);
   const pushToast = useCanxStore((s) => s.pushToast);
 
   const replayNodes = (project?.nodes ?? []).filter((n) => n.kind === "log_replay");
   const activeNode =
     (nodeId ? replayNodes.find((n) => n.id === nodeId) : replayNodes[0]) ?? null;
+
+  const activeLogPath = activeNode && activeNode.kind === "log_replay" ? activeNode.config.log_path : "";
+  const [pathDraft, setPathDraft] = useState(activeLogPath);
+  const [scrubSec, setScrubSec] = useState<number | null>(null);
+
+  useEffect(() => {
+    setPathDraft(activeLogPath);
+  }, [activeLogPath, activeNode?.id]);
 
   if (!activeNode || activeNode.kind !== "log_replay") {
     return <div className="empty-state">未找到对应的 Log Replay 模块。</div>;
@@ -28,18 +36,26 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
   const cfg = activeNode.config;
   const status = replays.find((r) => r.node_id === activeNode.id);
 
-  const updateCfg = (patch: Partial<typeof cfg>) => {
+  const updateCfg = async (patch: Partial<typeof cfg>) => {
     const next: TopologyNode = {
       ...activeNode,
       config: { ...cfg, ...patch },
     };
-    upsertNode(next);
+    await upsertNode(next);
+  };
+
+  const commitPath = async () => {
+    const trimmed = pathDraft.trim();
+    if (trimmed !== cfg.log_path) {
+      await updateCfg({ log_path: trimmed });
+    }
   };
 
   const cmd = async (action: string, value?: number) => {
     try {
+      await commitPath();
       await api.controlReplay(activeNode.id, action, value);
-      await refreshRuntime();
+      await refreshWindowData("replay");
     } catch (e) {
       pushToast("error", String(e));
     }
@@ -47,6 +63,14 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
 
   const curSec = (status?.current_us ?? 0) / 1_000_000;
   const durSec = Math.max(0.01, (status?.duration_us ?? 1) / 1_000_000);
+  const displayedSec = Math.min(scrubSec ?? curSec, durSec);
+
+  const commitScrub = () => {
+    if (scrubSec === null) return;
+    const target = scrubSec;
+    setScrubSec(null);
+    cmd("seek_sec", target);
+  };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -72,8 +96,16 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
             <input
               className="input"
               style={{ flex: 1, fontFamily: "var(--font-mono)" }}
-              value={cfg.log_path}
-              onChange={(e) => updateCfg({ log_path: e.target.value })}
+              value={pathDraft}
+              onChange={(e) => setPathDraft(e.target.value)}
+              onBlur={() => {
+                void commitPath();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.currentTarget.blur();
+                }
+              }}
             />
             <button
               className="btn btn-sm"
@@ -88,7 +120,8 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
                 if (typeof picked === "string" && picked) {
                   try {
                     const rel = await api.importProjectAsset(picked, "log", true);
-                    updateCfg({ log_path: rel });
+                    setPathDraft(rel);
+                    await updateCfg({ log_path: rel });
                     pushToast("success", `已加载回放日志：${rel}`);
                   } catch (e) {
                     pushToast("error", String(e));
@@ -115,10 +148,11 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
           <select
             className="select"
             value={cfg.speed}
-            onChange={(e) => {
+            onChange={async (e) => {
               const spd = Number(e.target.value);
-              updateCfg({ speed: spd });
-              cmd("set_speed", spd);
+              await commitPath();
+              await updateCfg({ speed: spd });
+              await cmd("set_speed", spd);
             }}
           >
             <option value={0.25}>0.25x 倍速</option>
@@ -130,28 +164,32 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
 
           <button
             className={`btn btn-sm ${cfg.loop_playback ? "btn-primary" : ""}`}
-            onClick={() => {
+            onClick={async () => {
               const next = !cfg.loop_playback;
-              updateCfg({ loop_playback: next });
-              cmd("set_loop", next ? 1 : 0);
+              await commitPath();
+              await updateCfg({ loop_playback: next });
+              await cmd("set_loop", next ? 1 : 0);
             }}
           >
             <Repeat size={12} /> 循环：{cfg.loop_playback ? "开" : "关"}
           </button>
         </div>
 
-        {/* Timeline Scrubber */}
+        {/* Timeline Scrubber (local draft while dragging; commits seek_sec on release) */}
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, minWidth: 60 }}>
-            {curSec.toFixed(2)}s
+            {displayedSec.toFixed(2)}s
           </span>
           <input
             type="range"
             min={0}
             max={durSec}
             step={0.02}
-            value={Math.min(curSec, durSec)}
-            onChange={(e) => cmd("seek_sec", Number(e.target.value))}
+            value={displayedSec}
+            onChange={(e) => setScrubSec(Number(e.target.value))}
+            onPointerUp={commitScrub}
+            onKeyUp={commitScrub}
+            onBlur={commitScrub}
             style={{ flex: 1, accentColor: "#d97706" }}
           />
           <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, minWidth: 60 }}>

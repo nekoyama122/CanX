@@ -106,38 +106,28 @@ impl ScopeBuffer {
             let min_t_sec = dq.front().map(|p| p.t_sec);
             let max_t_sec = dq.back().map(|p| p.t_sec);
 
+            // Binary search start index since `dq` is strictly monotonic in `t_sec` (O(log N + K))!
             // Include 1 preceding boundary point before t_start_sec and 1 trailing point after t_end_sec
             // so step (ZOH) and linear interpolation connect seamlessly to the left/right plot edges.
-            let mut prev_before_start: Option<ScopePoint> = None;
-            let mut first_after_end: Option<ScopePoint> = None;
-            let mut filtered: Vec<ScopePoint> = Vec::new();
+            let start_idx = if let Some(s) = t_start_sec {
+                let first_ge = dq.partition_point(|p| p.t_sec < s);
+                first_ge.saturating_sub(1)
+            } else {
+                0
+            };
 
-            for &p in dq.iter() {
-                if let Some(s) = t_start_sec {
-                    if p.t_sec < s {
-                        prev_before_start = Some(p);
-                        continue;
-                    }
-                }
-                if let Some(e) = t_end_sec {
-                    if p.t_sec > e {
-                        if first_after_end.is_none() {
-                            first_after_end = Some(p);
-                        }
-                        break;
-                    }
-                }
-                filtered.push(p);
-            }
+            let end_idx = if let Some(e) = t_end_sec {
+                let first_gt = dq.partition_point(|p| p.t_sec <= e);
+                (first_gt + 1).min(dq.len())
+            } else {
+                dq.len()
+            };
 
-            let mut with_bounds = Vec::with_capacity(filtered.len() + 2);
-            if let Some(prev) = prev_before_start {
-                with_bounds.push(prev);
-            }
-            with_bounds.extend(filtered);
-            if let Some(next) = first_after_end {
-                with_bounds.push(next);
-            }
+            let with_bounds: Vec<ScopePoint> = if start_idx < end_idx {
+                dq.range(start_idx..end_idx).copied().collect()
+            } else {
+                Vec::new()
+            };
 
             let total_points = with_bounds.len();
             let (points, downsampled) = if total_points <= max_pts {

@@ -186,7 +186,11 @@ class CanxWorker:
             await self.writer.drain()
 
     async def run(self) -> None:
-        self.reader, self.writer = await asyncio.open_connection("127.0.0.1", self.port)
+        self.reader, self.writer = await asyncio.open_connection(
+            "127.0.0.1",
+            self.port,
+            limit=16 * 1024 * 1024,
+        )
         await self.send_rpc({"type": "ready"})
 
         assert self.reader is not None
@@ -315,11 +319,22 @@ class CanxWorker:
 
     async def _timer_loop(self, node_id: str, fn: Any, ctx: Context, period_sec: float) -> None:
         try:
+            loop = asyncio.get_running_loop()
+            next_due = loop.time()
             while True:
                 res = fn(ctx)
                 if inspect.isawaitable(res):
                     await res
-                await asyncio.sleep(period_sec)
+                next_due += period_sec
+                now = loop.time()
+                delay = next_due - now
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                else:
+                    # If fallen behind by more than 2 periods, snap forward to avoid catch-up burst storms
+                    if delay < -period_sec * 2.0:
+                        next_due = now
+                    await asyncio.sleep(0)
         except asyncio.CancelledError:
             pass
         except Exception:

@@ -1269,7 +1269,7 @@ const TopologyCanvasInner: React.FC = () => {
         selected: isSelected,
         focusable: true,
         selectable: true,
-        animated: measurementState === "running" && !isReplay,
+        animated: false,
         style: {
           stroke: isSelected
             ? "#005fb8"
@@ -1277,8 +1277,14 @@ const TopologyCanvasInner: React.FC = () => {
             ? peerColor ?? "#0f7b3e"
             : isReplay
             ? "#d97706"
+            : measurementState === "running"
+            ? "#005fb8"
             : "#64748b",
-          strokeWidth: isSelected ? 3.2 : 2,
+          strokeWidth: isSelected
+            ? 3.2
+            : measurementState === "running" && !isReplay && !isPeerCustom
+            ? 2.2
+            : 2,
         },
         data: {
           isReplay,

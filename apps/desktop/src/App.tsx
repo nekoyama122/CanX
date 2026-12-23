@@ -49,11 +49,12 @@ export const App: React.FC = () => {
   const windowDbcPath = params.get("dbcPath") ?? undefined;
 
   const init = useCanxStore((s) => s.init);
-  const refreshRuntime = useCanxStore((s) => s.refreshRuntime);
+  const refreshWindowData = useCanxStore((s) => s.refreshWindowData);
   const project = useCanxStore((s) => s.project);
   const projectRoot = useCanxStore((s) => s.projectRoot);
   const dirty = useCanxStore((s) => s.dirty);
   const recentProjects = useCanxStore((s) => s.recentProjects);
+  const replays = useCanxStore((s) => s.replays);
   const openProject = useCanxStore((s) => s.openProject);
   const saveProjectToDisk = useCanxStore((s) => s.saveProjectToDisk);
   const measurementState = useCanxStore((s) => s.measurementState);
@@ -82,12 +83,64 @@ export const App: React.FC = () => {
     init().then((fn) => {
       cleanup = fn;
     });
-    const timer = setInterval(() => refreshRuntime(), 600);
     return () => {
-      clearInterval(timer);
       if (cleanup) cleanup();
     };
-  }, [init, refreshRuntime]);
+  }, [init]);
+
+  // Scoped, visibility-gated per-window data refresh (replaces blanket 600ms×4 IPC heartbeat in every window)
+  const anyReplayPlaying = useMemo(
+    () => replays.some((r) => r.state === "playing"),
+    [replays]
+  );
+
+  useEffect(() => {
+    const needsInitial =
+      windowMode === "channel" ||
+      windowMode === "replay" ||
+      windowMode === "logs" ||
+      windowMode === "sysvar" ||
+      windowMode === "custom";
+    if (!needsInitial) return;
+
+    // Immediate first fetch on mount/state transition when visible
+    if (document.visibilityState === "visible") {
+      refreshWindowData(windowMode);
+    }
+
+    let intervalMs: number | null = null;
+    if (windowMode === "channel") {
+      intervalMs = measurementState === "running" ? 1500 : null;
+    } else if (windowMode === "replay") {
+      intervalMs = anyReplayPlaying ? 500 : null;
+    } else if (windowMode === "logs") {
+      intervalMs = 1500;
+    } else if (windowMode === "sysvar" || windowMode === "custom") {
+      // Primary updates are pushed via `sysvars-updated` event; keep a light 2s fallback only while visible
+      intervalMs = 2000;
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshWindowData(windowMode);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    const timer =
+      intervalMs !== null
+        ? window.setInterval(() => {
+            if (document.visibilityState === "visible") {
+              refreshWindowData(windowMode);
+            }
+          }, intervalMs)
+        : null;
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [windowMode, measurementState, anyReplayPlaying, refreshWindowData]);
 
   // Global Ctrl+S manual save shortcut on main workbench & standalone windows (unless inside HTML textarea)
   useEffect(() => {

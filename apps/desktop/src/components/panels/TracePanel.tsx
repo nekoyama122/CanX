@@ -23,7 +23,10 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
-import type { FixedTraceRow, TraceEntry, TraceStatRow } from "../../types/canx";
+import type { DecodedSignal, FixedTraceRow, TraceEntry, TraceStatRow } from "../../types/canx";
+
+const TRACE_ROW_H = 24;
+const TRACE_OVERSCAN = 12;
 
 interface TracePanelProps {
   nodeId?: string;
@@ -49,10 +52,212 @@ type DragOrigin = "trace" | FilterListKind;
 interface ActiveDragState {
   item: FilterMsgItem;
   origin: DragOrigin;
-  x: number;
-  y: number;
   overZone: DropZoneKind | null;
 }
+
+interface RowContextPayload {
+  x: number;
+  y: number;
+  id: number;
+  name?: string;
+  isExtended?: boolean;
+}
+
+function computeStatsSig(rows: TraceStatRow[]): string {
+  if (rows.length === 0) return "0";
+  let totalCnt = 0;
+  let tsMix = 0;
+  let sigCnt = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    totalCnt += r.count;
+    tsMix = (tsMix + (r.last_timestamp_us % 1_000_000_007)) % 1_000_000_007;
+    sigCnt += r.signals.length;
+  }
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+  return `${rows.length}|${totalCnt}|${tsMix}|${sigCnt}|${first.bus_id}:${first.id}|${last.bus_id}:${last.id}`;
+}
+
+function computeFixedSig(queryKey: string, rows: FixedTraceRow[]): string {
+  if (rows.length === 0) return `${queryKey}|0`;
+  let totalCnt = 0;
+  let tsMix = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    totalCnt += r.count;
+    tsMix = (tsMix + (r.entry.frame.timestamp_us % 1_000_000_007)) % 1_000_000_007;
+  }
+  return `${queryKey}|${rows.length}|${totalCnt}|${tsMix}`;
+}
+
+interface MemoChronoRowProps {
+  entry: TraceEntry;
+  rowKey: string;
+  displayTime: string;
+  isOpen: boolean;
+  isSel: boolean;
+  onBeginDrag: (ev: React.MouseEvent, item: FilterMsgItem, origin: DragOrigin) => void;
+  onSelect: (rowKey: string) => void;
+  onToggleExpand: (rowKey: string) => void;
+  onContext: (payload: RowContextPayload) => void;
+}
+
+const TraceChronoRow = React.memo<MemoChronoRowProps>(
+  ({ entry: e, rowKey, displayTime, isOpen, isSel, onBeginDrag, onSelect, onToggleExpand, onContext }) => {
+    const dragItem: FilterMsgItem = {
+      id: e.frame.id,
+      name: e.message_name ?? undefined,
+      isExtended: e.frame.is_extended,
+    };
+    return (
+      <tr
+        className={`trace-row-draggable ${isSel ? "row-selected" : ""}`}
+        style={{ height: TRACE_ROW_H }}
+        onMouseDown={(ev) => onBeginDrag(ev, dragItem, "trace")}
+        onClick={() => onSelect(rowKey)}
+        onDoubleClick={() => e.signals.length > 0 && onToggleExpand(rowKey)}
+        onContextMenu={(ev) => {
+          ev.preventDefault();
+          onSelect(rowKey);
+          onContext({
+            x: ev.clientX,
+            y: ev.clientY,
+            id: e.frame.id,
+            name: e.message_name ?? undefined,
+            isExtended: e.frame.is_extended,
+          });
+        }}
+      >
+        <td>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            {e.signals.length > 0 ? (
+              <span
+                data-no-drag="true"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onToggleExpand(rowKey);
+                }}
+                style={{ cursor: "pointer", display: "inline-flex" }}
+              >
+                {isOpen ? <MinusSquare size={12} /> : <PlusSquare size={12} />}
+              </span>
+            ) : (
+              <span style={{ width: 12 }} />
+            )}
+            <Mail size={12} color={isSel ? "#ffffff" : e.frame.is_error ? "#c62828" : "#4a5565"} />
+          </div>
+        </td>
+        <td>{displayTime}</td>
+        <td>CAN {e.frame.channel || 1}</td>
+        <td style={{ fontWeight: 600 }}>{e.frame.id.toString(16).toUpperCase().padStart(3, "0")}</td>
+        <td style={{ fontWeight: 600 }}>{e.message_name ?? ""}</td>
+        <td>{e.frame.is_error ? "Error Frame" : e.frame.is_fd ? "CAN FD Frame" : "CAN Frame"}</td>
+        <td>{e.frame.direction === "replay" ? "Rpl" : e.frame.direction === "tx" ? "Tx" : "Rx"}</td>
+        <td>{e.frame.dlc}</td>
+        <td>{e.frame.data.length}</td>
+        <td>
+          {e.frame.data.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ")}
+        </td>
+        <td>{e.frame.brs ? 1 : 0}</td>
+        <td>{e.frame.esi ? 1 : 0}</td>
+      </tr>
+    );
+  }
+);
+
+interface MemoFixedRowProps {
+  row: FixedTraceRow;
+  rowKey: string;
+  displayTime: string;
+  isOpen: boolean;
+  isSel: boolean;
+  onBeginDrag: (ev: React.MouseEvent, item: FilterMsgItem, origin: DragOrigin) => void;
+  onSelect: (rowKey: string) => void;
+  onToggleExpand: (rowKey: string) => void;
+  onContext: (payload: RowContextPayload) => void;
+}
+
+const TraceFixedRow = React.memo<MemoFixedRowProps>(
+  ({ row: r, rowKey, displayTime, isOpen, isSel, onBeginDrag, onSelect, onToggleExpand, onContext }) => {
+    const e = r.entry;
+    const changedSet = useMemo(() => new Set(r.changed_byte_indices), [r.changed_byte_indices]);
+    const dragItem: FilterMsgItem = {
+      id: e.frame.id,
+      name: e.message_name ?? undefined,
+      isExtended: e.frame.is_extended,
+    };
+    return (
+      <tr
+        className={`trace-row-draggable ${isSel ? "row-selected" : ""}`}
+        style={{ height: TRACE_ROW_H }}
+        onMouseDown={(ev) => onBeginDrag(ev, dragItem, "trace")}
+        onClick={() => onSelect(rowKey)}
+        onDoubleClick={() => e.signals.length > 0 && onToggleExpand(rowKey)}
+        onContextMenu={(ev) => {
+          ev.preventDefault();
+          onSelect(rowKey);
+          onContext({
+            x: ev.clientX,
+            y: ev.clientY,
+            id: e.frame.id,
+            name: e.message_name ?? undefined,
+            isExtended: e.frame.is_extended,
+          });
+        }}
+      >
+        <td>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            {e.signals.length > 0 ? (
+              <span
+                data-no-drag="true"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onToggleExpand(rowKey);
+                }}
+                style={{ cursor: "pointer", display: "inline-flex" }}
+              >
+                {isOpen ? <MinusSquare size={12} /> : <PlusSquare size={12} />}
+              </span>
+            ) : (
+              <span style={{ width: 12 }} />
+            )}
+            <Mail size={12} color={isSel ? "#ffffff" : "#4a5565"} />
+          </div>
+        </td>
+        <td>{displayTime}</td>
+        <td>CAN {e.frame.channel || 1}</td>
+        <td style={{ fontWeight: 600 }}>{e.frame.id.toString(16).toUpperCase().padStart(3, "0")}</td>
+        <td style={{ fontWeight: 600 }}>{e.message_name ?? ""}</td>
+        <td>{e.frame.is_fd ? "CAN FD Frame" : "CAN Frame"}</td>
+        <td>{e.frame.direction === "replay" ? "Rpl" : e.frame.direction === "tx" ? "Tx" : "Rx"}</td>
+        <td>{e.frame.dlc}</td>
+        <td>{e.frame.data.length}</td>
+        <td>
+          {e.frame.data.map((b, idx) => (
+            <span
+              key={idx}
+              className={!isSel && changedSet.has(idx) ? "byte-changed" : ""}
+              style={{ marginRight: 4 }}
+            >
+              {b.toString(16).toUpperCase().padStart(2, "0")}
+            </span>
+          ))}
+        </td>
+        <td>{e.frame.brs ? 1 : 0}</td>
+        <td>{e.frame.esi ? 1 : 0}</td>
+        <td>{(r.delta_us / 1000).toFixed(1)}</td>
+        <td>{r.count}</td>
+      </tr>
+    );
+  }
+);
+
+type VirtualTraceRowItem =
+  | { kind: "chrono"; key: string; entry: TraceEntry; displayTime: string }
+  | { kind: "chrono_sig"; key: string; signal: DecodedSignal }
+  | { kind: "fixed"; key: string; row: FixedTraceRow; displayTime: string }
+  | { kind: "fixed_sig"; key: string; signal: DecodedSignal };
 
 function formatCanIdHex(id: number, isExtended?: boolean): string {
   const pad = isExtended || id > 0x7ff ? 8 : 3;
@@ -84,6 +289,9 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
+  const measurementState = useCanxStore((s) => s.measurementState);
+  const replays = useCanxStore((s) => s.replays);
+  const replayRevision = useCanxStore((s) => s.replayRevision);
   const pushToast = useCanxStore((s) => s.pushToast);
 
   const traceNode = useMemo(
@@ -136,8 +344,11 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const [selectedFilterKeys, setSelectedFilterKeys] = useState<Set<string>>(() => new Set());
   const [changedOnly, setChangedOnly] = useState(false);
 
-  // Pointer-based Drag & Drop state (immune to Tauri v2 WebView2 HTML5 DnD interception)
+  // Pointer-based Drag & Drop state (ghost position updated via ref transform -> 0 table re-renders on mousemove!)
   const [dragState, setDragState] = useState<ActiveDragState | null>(null);
+  const dragGhostRef = useRef<HTMLDivElement | null>(null);
+  const dragPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const isDraggingTraceRef = useRef(false);
   const passSectionRef = useRef<HTMLDivElement | null>(null);
   const stopSectionRef = useRef<HTMLDivElement | null>(null);
   const statsPaneRef = useRef<HTMLDivElement | null>(null);
@@ -147,6 +358,12 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   showFilterPaneRef.current = showFilterPane;
   const showStatsPaneRef = useRef(showStatsPane);
   showStatsPaneRef.current = showStatsPane;
+
+  // Virtual table scroll viewport state
+  const [virtScrollTop, setVirtScrollTop] = useState(0);
+  const [virtViewportH, setVirtViewportH] = useState(520);
+  const scrollRafRef = useRef<number | null>(null);
+  const [manualRefreshTick, setManualRefreshTick] = useState(0);
 
   // Search, sheet tab & selection
   const [activeBusTab, setActiveBusTab] = useState<string>(""); // "" => All connected
@@ -168,9 +385,15 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   // Refs for race-free auto-pause, scroll tracking and snapshot polling
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const autoPausedRef = useRef(autoPaused);
+  autoPausedRef.current = autoPaused;
   const hasDataRef = useRef(false);
   hasDataRef.current = entries.length > 0 || fixedRows.length > 0;
   const lastQueryKeyRef = useRef<string>("");
+  const lastTraceSigRef = useRef<string>("");
+  const lastStatsSigRef = useRef<string>("");
+  const lastStatsFetchMsRef = useRef<number>(0);
+  const pollInFlightRef = useRef(false);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
   const lastScrollPosRef = useRef<{ top: number; left: number }>({ top: 0, left: 0 });
   const ignoreScrollUntilRef = useRef<number>(0);
@@ -327,15 +550,40 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     return () => window.removeEventListener("click", close);
   }, []);
 
-  // Clean up any active pointer drag or resize listeners on unmount
+  // Clean up any active pointer drag, resize listeners, or scroll rAF on unmount
   useEffect(() => {
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
     };
   }, []);
+
+  // Track visible Trace table viewport height for row virtualization
+  useEffect(() => {
+    const el = tableWrapRef.current;
+    if (!el) return;
+    const syncH = () => {
+      const h = Math.max(200, el.clientHeight);
+      setVirtViewportH((prev) => (prev === h ? prev : h));
+    };
+    syncH();
+    const ro = new ResizeObserver(syncH);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [connectedBusIds.length]);
+
+  // Apply initial drag ghost coordinates immediately when dragState mounts
+  useEffect(() => {
+    if (dragState && dragGhostRef.current) {
+      dragGhostRef.current.style.transform = `translate3d(${dragPosRef.current.x + 12}px, ${dragPosRef.current.y + 10}px, 0)`;
+    }
+  }, [dragState]);
 
   // Keyboard shortcuts: Delete selected filter/stat items, Escape to clear selection, Space to toggle pause
   useEffect(() => {
@@ -415,7 +663,22 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     }
   }, [connectedLiveBuses, txBus]);
 
-  // Poll Trace backend (when paused, freeze table unless user explicitly changes mode/tab/search/stats toggle)
+  const connectedReplayPlaying = useMemo(
+    () =>
+      replays.some(
+        (r) => connectedBusIds.includes(r.bus_id) && r.state === "playing"
+      ),
+    [replays, connectedBusIds]
+  );
+
+  const hasActiveSource = measurementState === "running" || connectedReplayPlaying;
+
+  // Poll Trace backend:
+  // - Strict in-flight guard + document.visibilityState gate (instant catch-up on visibilitychange)
+  // - 200ms Trace cadence; independent ~500ms Statistics cadence
+  // - Signature skip avoids React reconciliation when nothing changed
+  // - Zero background polling when measurement is idle AND no connected replay is playing
+  //   (still performs an immediate 1-shot refresh on open, stop, replay Seek/Stop, or Quick TX!)
   useEffect(() => {
     if (connectedBusIds.length === 0) {
       setEntries([]);
@@ -423,6 +686,8 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       setStatRows([]);
       setTotal(0);
       lastQueryKeyRef.current = "";
+      lastTraceSigRef.current = "";
+      lastStatsSigRef.current = "";
       return;
     }
 
@@ -431,10 +696,24 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     const queryKey = `${mode}|${targetBuses.join(",")}|${searchText}|${showStatsPane ? 1 : 0}`;
     const queryChanged = queryKey !== lastQueryKeyRef.current;
     lastQueryKeyRef.current = queryKey;
+    if (queryChanged) {
+      lastTraceSigRef.current = "";
+      lastStatsSigRef.current = "";
+      lastStatsFetchMsRef.current = 0;
+    }
 
-    const poll = async () => {
+    const poll = async (forceStats = false) => {
+      if (!active || pollInFlightRef.current || isDraggingTraceRef.current) return;
+      if (document.visibilityState !== "visible") return;
+      pollInFlightRef.current = true;
       try {
-        const statsPromise = showStatsPane
+        const nowMs = performance.now();
+        const shouldFetchStats =
+          showStatsPane && (forceStats || nowMs - lastStatsFetchMsRef.current >= 480);
+        if (shouldFetchStats) {
+          lastStatsFetchMsRef.current = nowMs;
+        }
+        const statsPromise = shouldFetchStats
           ? api.queryTraceStatistics(targetBuses)
           : Promise.resolve<TraceStatRow[] | null>(null);
 
@@ -448,9 +727,21 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
             statsPromise,
           ]);
           if (active) {
-            setEntries(page.entries);
-            setTotal(page.total);
-            if (stats !== null) setStatRows(stats);
+            const firstSeq = page.entries[0]?.seq ?? 0;
+            const lastSeq = page.entries[page.entries.length - 1]?.seq ?? 0;
+            const sig = `${queryKey}|${page.total}|${page.entries.length}|${firstSeq}|${lastSeq}`;
+            if (sig !== lastTraceSigRef.current) {
+              lastTraceSigRef.current = sig;
+              setEntries(page.entries);
+              setTotal(page.total);
+            }
+            if (stats !== null) {
+              const sSig = computeStatsSig(stats);
+              if (sSig !== lastStatsSigRef.current) {
+                lastStatsSigRef.current = sSig;
+                setStatRows(stats);
+              }
+            }
           }
         } else {
           const [rows, stats] = await Promise.all([
@@ -458,32 +749,66 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
             statsPromise,
           ]);
           if (active) {
-            setFixedRows(rows);
-            setTotal(rows.length);
-            if (stats !== null) setStatRows(stats);
+            const sig = computeFixedSig(queryKey, rows);
+            if (sig !== lastTraceSigRef.current) {
+              lastTraceSigRef.current = sig;
+              setFixedRows(rows);
+              setTotal(rows.length);
+            }
+            if (stats !== null) {
+              const sSig = computeStatsSig(stats);
+              if (sSig !== lastStatsSigRef.current) {
+                lastStatsSigRef.current = sSig;
+                setStatRows(stats);
+              }
+            }
           }
         }
       } catch {
         // ignore transient poll errors
+      } finally {
+        pollInFlightRef.current = false;
       }
     };
 
     if (paused) {
       if (queryChanged) {
-        poll();
+        void poll(true);
       }
       return () => {
         active = false;
       };
     }
 
-    poll();
-    const timer = setInterval(poll, 160);
+    // Always pull 1 fresh snapshot immediately (covers open, stop, replay seek, Quick TX, filter/tab changes)
+    void poll(true);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void poll(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    // Only keep an interval alive while a live measurement or connected replay is actively streaming
+    const timer = hasActiveSource ? window.setInterval(() => void poll(false), 200) : null;
+
     return () => {
       active = false;
-      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (timer !== null) window.clearInterval(timer);
     };
-  }, [mode, activeBusTab, searchText, connectedBusIds, paused, showStatsPane]);
+  }, [
+    mode,
+    activeBusTab,
+    searchText,
+    connectedBusIds,
+    paused,
+    showStatsPane,
+    hasActiveSource,
+    replayRevision,
+    manualRefreshTick,
+  ]);
 
   // Apply CANoe-style Analysis Filters (Stop Filter, Pass Filter, Changed Events Only)
   const filteredChrono = useMemo(() => {
@@ -636,6 +961,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       const startX = ev.clientX;
       const startY = ev.clientY;
       let dragging = false;
+      let lastZone: DropZoneKind | null = null;
       const prevCursor = document.body.style.cursor;
       const prevUserSelect = document.body.style.userSelect;
 
@@ -645,25 +971,33 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         window.removeEventListener("keydown", onEsc);
         document.body.style.cursor = prevCursor;
         document.body.style.userSelect = prevUserSelect;
+        isDraggingTraceRef.current = false;
         dragCleanupRef.current = null;
       };
 
       const onMove = (moveEv: MouseEvent) => {
         const dist = Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY);
         if (!dragging && dist < 5) return;
+        dragPosRef.current = { x: moveEv.clientX, y: moveEv.clientY };
+        const overZone = hitTestDropZone(moveEv.clientX, moveEv.clientY);
+
         if (!dragging) {
           dragging = true;
+          lastZone = overZone;
+          isDraggingTraceRef.current = origin === "trace";
           document.body.style.cursor = "grabbing";
           document.body.style.userSelect = "none";
+          setDragState({ item, origin, overZone });
+        } else {
+          // Move floating ghost directly via transform -> ZERO React re-renders of Trace rows!
+          if (dragGhostRef.current) {
+            dragGhostRef.current.style.transform = `translate3d(${moveEv.clientX + 12}px, ${moveEv.clientY + 10}px, 0)`;
+          }
+          if (overZone !== lastZone) {
+            lastZone = overZone;
+            setDragState({ item, origin, overZone });
+          }
         }
-        const overZone = hitTestDropZone(moveEv.clientX, moveEv.clientY);
-        setDragState({
-          item,
-          origin,
-          x: moveEv.clientX,
-          y: moveEv.clientY,
-          overZone,
-        });
       };
 
       const onEsc = (keyEv: KeyboardEvent) => {
@@ -710,12 +1044,18 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       const startW = which === "filter" ? filterWidth : statsWidth;
       const prevCursor = document.body.style.cursor;
       const prevUserSelect = document.body.style.userSelect;
+      let pendingWidth: number | null = null;
+      let rafId: number | null = null;
       document.body.style.cursor = "ew-resize";
       document.body.style.userSelect = "none";
 
       const cleanup = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         document.body.style.cursor = prevCursor;
         document.body.style.userSelect = prevUserSelect;
         resizeCleanupRef.current = null;
@@ -723,10 +1063,17 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
 
       const onMove = (moveEv: MouseEvent) => {
         const delta = moveEv.clientX - startX;
-        if (which === "filter") {
-          setFilterWidth(Math.max(170, Math.min(360, startW + delta)));
-        } else {
-          setStatsWidth(Math.max(240, Math.min(660, startW + delta)));
+        pendingWidth =
+          which === "filter"
+            ? Math.max(170, Math.min(360, startW + delta))
+            : Math.max(240, Math.min(660, startW + delta));
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            if (pendingWidth === null) return;
+            if (which === "filter") setFilterWidth(pendingWidth);
+            else setStatsWidth(pendingWidth);
+          });
         }
       };
 
@@ -814,6 +1161,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       .filter((n) => !Number.isNaN(n));
     try {
       await api.sendManualFrame(txBus, id, bytes, id > 0x7ff, bytes.length > 8);
+      setManualRefreshTick((n) => n + 1);
     } catch (e) {
       pushToast("error", String(e));
     }
@@ -831,8 +1179,66 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     }
   };
 
-  const toggleExpand = (key: string) =>
-    setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
+  const toggleExpand = useCallback(
+    (key: string) => setExpanded((prev) => ({ ...prev, [key]: !prev[key] })),
+    []
+  );
+
+  const handleSelectTraceRow = useCallback((rowKey: string) => {
+    setSelectedRowKey(rowKey);
+    setSelectedFilterKeys(new Set());
+  }, []);
+
+  const handleRowContext = useCallback((payload: RowContextPayload) => {
+    setRowMenu(payload);
+  }, []);
+
+  // Flatten visible rows (including expanded signal sub-rows) for lightweight DOM virtualization
+  const virtualRows = useMemo<VirtualTraceRowItem[]>(() => {
+    const out: VirtualTraceRowItem[] = [];
+    if (mode === "chronological") {
+      for (let idx = 0; idx < filteredChrono.length; idx++) {
+        const e = filteredChrono[idx];
+        const rowKey = `c_${e.seq}`;
+        const prevTs = filteredChrono[idx + 1]?.frame.timestamp_us ?? e.frame.timestamp_us;
+        const displayTime = relativeTime
+          ? ((e.frame.timestamp_us - prevTs) / 1_000_000).toFixed(6)
+          : (e.frame.timestamp_us / 1_000_000).toFixed(6);
+        out.push({ kind: "chrono", key: rowKey, entry: e, displayTime });
+        if (expanded[rowKey]) {
+          for (const s of e.signals) {
+            out.push({ kind: "chrono_sig", key: `${rowKey}_${s.name}`, signal: s });
+          }
+        }
+      }
+    } else {
+      for (let idx = 0; idx < filteredFixed.length; idx++) {
+        const r = filteredFixed[idx];
+        const e = r.entry;
+        const rowKey = `f_${e.frame.bus_id}_${e.frame.id}`;
+        const displayTime = relativeTime
+          ? (r.delta_us / 1_000_000).toFixed(6)
+          : (e.frame.timestamp_us / 1_000_000).toFixed(6);
+        out.push({ kind: "fixed", key: rowKey, row: r, displayTime });
+        if (expanded[rowKey]) {
+          for (const s of e.signals) {
+            out.push({ kind: "fixed_sig", key: `${rowKey}_${s.name}`, signal: s });
+          }
+        }
+      }
+    }
+    return out;
+  }, [mode, filteredChrono, filteredFixed, relativeTime, expanded]);
+
+  const virtStart = Math.max(0, Math.floor(virtScrollTop / TRACE_ROW_H) - TRACE_OVERSCAN);
+  const virtEnd = Math.min(
+    virtualRows.length,
+    Math.ceil((virtScrollTop + virtViewportH) / TRACE_ROW_H) + TRACE_OVERSCAN
+  );
+  const visibleVirtualRows = virtualRows.slice(virtStart, virtEnd);
+  const virtTopPad = virtStart * TRACE_ROW_H;
+  const virtBottomPad = Math.max(0, (virtualRows.length - virtEnd) * TRACE_ROW_H);
+  const traceColCount = mode === "fixed" ? 14 : 12;
 
   const renderFilterDropZone = (
     list: FilterListKind,
@@ -1452,23 +1858,45 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
               className="table-wrap"
               tabIndex={-1}
               style={{ border: "none", outline: "none" }}
-              onWheel={() => triggerAutoPause()}
-              onMouseDown={() => triggerAutoPause()}
+              onWheel={(ev) => {
+                // Only auto-pause when user scrolls away from top; scrolling back to top resumes live view
+                if (ev.deltaY > 0) {
+                  triggerAutoPause();
+                } else if (
+                  ev.deltaY < 0 &&
+                  autoPausedRef.current &&
+                  (tableWrapRef.current?.scrollTop ?? 0) <= 2
+                ) {
+                  resumeTrace();
+                }
+              }}
               onScroll={(ev) => {
                 const curTop = ev.currentTarget.scrollTop;
                 const curLeft = ev.currentTarget.scrollLeft;
-                const moved =
-                  Math.abs(curTop - lastScrollPosRef.current.top) > 1 ||
-                  Math.abs(curLeft - lastScrollPosRef.current.left) > 1;
                 lastScrollPosRef.current = { top: curTop, left: curLeft };
-                if (moved && performance.now() > ignoreScrollUntilRef.current) {
-                  triggerAutoPause();
+
+                if (scrollRafRef.current === null) {
+                  scrollRafRef.current = requestAnimationFrame(() => {
+                    scrollRafRef.current = null;
+                    if (tableWrapRef.current) {
+                      setVirtScrollTop(tableWrapRef.current.scrollTop);
+                    }
+                  });
+                }
+
+                if (performance.now() > ignoreScrollUntilRef.current) {
+                  if (curTop > 2) {
+                    triggerAutoPause();
+                  } else if (curTop <= 2 && autoPausedRef.current) {
+                    resumeTrace();
+                  }
                 }
               }}
-              onContextMenu={() => triggerAutoPause()}
               onKeyDown={(ev) => {
-                if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(ev.key)) {
+                if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "End"].includes(ev.key)) {
                   triggerAutoPause();
+                } else if (ev.key === "Home" && autoPausedRef.current) {
+                  resumeTrace();
                 }
               }}
               onClick={() => {
@@ -1496,233 +1924,98 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                   </tr>
                 </thead>
                 <tbody>
-                  {mode === "chronological"
-                    ? filteredChrono.map((e, idx) => {
-                        const rowKey = `c_${e.seq}`;
-                        const isOpen = !!expanded[rowKey];
-                        const isSel = selectedRowKey === rowKey;
-                        const prevTs = filteredChrono[idx + 1]?.frame.timestamp_us ?? e.frame.timestamp_us;
-                        const displayTime = relativeTime
-                          ? ((e.frame.timestamp_us - prevTs) / 1_000_000).toFixed(6)
-                          : (e.frame.timestamp_us / 1_000_000).toFixed(6);
-                        const dragItem: FilterMsgItem = {
-                          id: e.frame.id,
-                          name: e.message_name ?? undefined,
-                          isExtended: e.frame.is_extended,
-                        };
-
-                        return (
-                          <React.Fragment key={e.seq}>
-                            <tr
-                              className={`trace-row-draggable ${isSel ? "row-selected" : ""}`}
-                              onMouseDown={(ev) => beginMessageDrag(ev, dragItem, "trace")}
-                              onClick={() => {
-                                setSelectedRowKey(rowKey);
-                                setSelectedFilterKeys(new Set());
-                              }}
-                              onDoubleClick={() => e.signals.length > 0 && toggleExpand(rowKey)}
-                              onContextMenu={(ev) => {
-                                ev.preventDefault();
-                                setSelectedRowKey(rowKey);
-                                setRowMenu({
-                                  x: ev.clientX,
-                                  y: ev.clientY,
-                                  id: e.frame.id,
-                                  name: e.message_name ?? undefined,
-                                  isExtended: e.frame.is_extended,
-                                });
-                              }}
-                            >
-                              <td>
-                                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                                  {e.signals.length > 0 ? (
-                                    <span
-                                      data-no-drag="true"
-                                      onClick={(ev) => {
-                                        ev.stopPropagation();
-                                        toggleExpand(rowKey);
-                                      }}
-                                      style={{ cursor: "pointer", display: "inline-flex" }}
-                                    >
-                                      {isOpen ? <MinusSquare size={12} /> : <PlusSquare size={12} />}
-                                    </span>
-                                  ) : (
-                                    <span style={{ width: 12 }} />
-                                  )}
-                                  <Mail size={12} color={isSel ? "#ffffff" : e.frame.is_error ? "#c62828" : "#4a5565"} />
-                                </div>
-                              </td>
-                              <td>{displayTime}</td>
-                              <td>CAN {e.frame.channel || 1}</td>
-                              <td style={{ fontWeight: 600 }}>
-                                {e.frame.id.toString(16).toUpperCase().padStart(3, "0")}
-                              </td>
-                              <td style={{ fontWeight: 600 }}>{e.message_name ?? ""}</td>
-                              <td>
-                                {e.frame.is_error
-                                  ? "Error Frame"
-                                  : e.frame.is_fd
-                                  ? "CAN FD Frame"
-                                  : "CAN Frame"}
-                              </td>
-                              <td>
-                                {e.frame.direction === "replay"
-                                  ? "Rpl"
-                                  : e.frame.direction === "tx"
-                                  ? "Tx"
-                                  : "Rx"}
-                              </td>
-                              <td>{e.frame.dlc}</td>
-                              <td>{e.frame.data.length}</td>
-                              <td>
-                                {e.frame.data
-                                  .map((b) => b.toString(16).toUpperCase().padStart(2, "0"))
-                                  .join(" ")}
-                              </td>
-                              <td>{e.frame.brs ? 1 : 0}</td>
-                              <td>{e.frame.esi ? 1 : 0}</td>
-                            </tr>
-                            {/* Inline CANoe Signal Tree Rows */}
-                            {isOpen &&
-                              e.signals.map((s) => (
-                                <tr key={`${rowKey}_${s.name}`} style={{ background: "#fafbfd" }}>
-                                  <td></td>
-                                  <td></td>
-                                  <td></td>
-                                  <td colSpan={2} style={{ paddingLeft: 20, color: "#1f2937" }}>
-                                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                                      <Waves size={11} color="#005fb8" />
-                                      <span>{s.name}</span>
-                                    </span>
-                                  </td>
-                                  <td style={{ textAlign: "right", fontWeight: 600, color: "#004c94" }}>
-                                    {s.physical_value.toFixed(4)} {s.unit}
-                                  </td>
-                                  <td colSpan={3} style={{ color: "#4a5565" }}>
-                                    Raw: {s.raw_value} (0x{(s.raw_value >>> 0).toString(16).toUpperCase()})
-                                  </td>
-                                  <td colSpan={3} style={{ color: "#167936" }}>
-                                    {s.value_label ?? ""}
-                                  </td>
-                                </tr>
-                              ))}
-                          </React.Fragment>
-                        );
-                      })
-                    : filteredFixed.map((r) => {
-                        const e = r.entry;
-                        const rowKey = `f_${e.frame.bus_id}_${e.frame.id}`;
-                        const isOpen = !!expanded[rowKey];
-                        const isSel = selectedRowKey === rowKey;
-                        const changedSet = new Set(r.changed_byte_indices);
-                        const displayTime = relativeTime
-                          ? (r.delta_us / 1_000_000).toFixed(6)
-                          : (e.frame.timestamp_us / 1_000_000).toFixed(6);
-                        const dragItem: FilterMsgItem = {
-                          id: e.frame.id,
-                          name: e.message_name ?? undefined,
-                          isExtended: e.frame.is_extended,
-                        };
-
-                        return (
-                          <React.Fragment key={rowKey}>
-                            <tr
-                              className={`trace-row-draggable ${isSel ? "row-selected" : ""}`}
-                              onMouseDown={(ev) => beginMessageDrag(ev, dragItem, "trace")}
-                              onClick={() => {
-                                setSelectedRowKey(rowKey);
-                                setSelectedFilterKeys(new Set());
-                              }}
-                              onDoubleClick={() => e.signals.length > 0 && toggleExpand(rowKey)}
-                              onContextMenu={(ev) => {
-                                ev.preventDefault();
-                                setSelectedRowKey(rowKey);
-                                setRowMenu({
-                                  x: ev.clientX,
-                                  y: ev.clientY,
-                                  id: e.frame.id,
-                                  name: e.message_name ?? undefined,
-                                  isExtended: e.frame.is_extended,
-                                });
-                              }}
-                            >
-                              <td>
-                                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                                  {e.signals.length > 0 ? (
-                                    <span
-                                      data-no-drag="true"
-                                      onClick={(ev) => {
-                                        ev.stopPropagation();
-                                        toggleExpand(rowKey);
-                                      }}
-                                      style={{ cursor: "pointer", display: "inline-flex" }}
-                                    >
-                                      {isOpen ? <MinusSquare size={12} /> : <PlusSquare size={12} />}
-                                    </span>
-                                  ) : (
-                                    <span style={{ width: 12 }} />
-                                  )}
-                                  <Mail size={12} color={isSel ? "#ffffff" : "#4a5565"} />
-                                </div>
-                              </td>
-                              <td>{displayTime}</td>
-                              <td>CAN {e.frame.channel || 1}</td>
-                              <td style={{ fontWeight: 600 }}>
-                                {e.frame.id.toString(16).toUpperCase().padStart(3, "0")}
-                              </td>
-                              <td style={{ fontWeight: 600 }}>{e.message_name ?? ""}</td>
-                              <td>{e.frame.is_fd ? "CAN FD Frame" : "CAN Frame"}</td>
-                              <td>
-                                {e.frame.direction === "replay"
-                                  ? "Rpl"
-                                  : e.frame.direction === "tx"
-                                  ? "Tx"
-                                  : "Rx"}
-                              </td>
-                              <td>{e.frame.dlc}</td>
-                              <td>{e.frame.data.length}</td>
-                              <td>
-                                {e.frame.data.map((b, idx) => (
-                                  <span
-                                    key={idx}
-                                    className={!isSel && changedSet.has(idx) ? "byte-changed" : ""}
-                                    style={{ marginRight: 4 }}
-                                  >
-                                    {b.toString(16).toUpperCase().padStart(2, "0")}
-                                  </span>
-                                ))}
-                              </td>
-                              <td>{e.frame.brs ? 1 : 0}</td>
-                              <td>{e.frame.esi ? 1 : 0}</td>
-                              <td>{(r.delta_us / 1000).toFixed(1)}</td>
-                              <td>{r.count}</td>
-                            </tr>
-                            {isOpen &&
-                              e.signals.map((s) => (
-                                <tr key={`${rowKey}_${s.name}`} style={{ background: "#fafbfd" }}>
-                                  <td></td>
-                                  <td></td>
-                                  <td></td>
-                                  <td colSpan={2} style={{ paddingLeft: 20 }}>
-                                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                                      <Waves size={11} color="#005fb8" />
-                                      <span>{s.name}</span>
-                                    </span>
-                                  </td>
-                                  <td style={{ textAlign: "right", fontWeight: 600, color: "#004c94" }}>
-                                    {s.physical_value.toFixed(4)} {s.unit}
-                                  </td>
-                                  <td colSpan={4} style={{ color: "#4a5565" }}>
-                                    Raw: {s.raw_value}
-                                  </td>
-                                  <td colSpan={4} style={{ color: "#167936" }}>
-                                    {s.value_label ?? ""}
-                                  </td>
-                                </tr>
-                              ))}
-                          </React.Fragment>
-                        );
-                      })}
+                  {virtTopPad > 0 && (
+                    <tr aria-hidden="true" style={{ height: virtTopPad }}>
+                      <td colSpan={traceColCount} style={{ padding: 0, border: 0 }} />
+                    </tr>
+                  )}
+                  {visibleVirtualRows.map((item) => {
+                    if (item.kind === "chrono") {
+                      return (
+                        <TraceChronoRow
+                          key={item.key}
+                          entry={item.entry}
+                          rowKey={item.key}
+                          displayTime={item.displayTime}
+                          isOpen={!!expanded[item.key]}
+                          isSel={selectedRowKey === item.key}
+                          onBeginDrag={beginMessageDrag}
+                          onSelect={handleSelectTraceRow}
+                          onToggleExpand={toggleExpand}
+                          onContext={handleRowContext}
+                        />
+                      );
+                    }
+                    if (item.kind === "chrono_sig") {
+                      const s = item.signal;
+                      return (
+                        <tr key={item.key} style={{ background: "#fafbfd", height: TRACE_ROW_H }}>
+                          <td></td>
+                          <td></td>
+                          <td></td>
+                          <td colSpan={2} style={{ paddingLeft: 20, color: "#1f2937" }}>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                              <Waves size={11} color="#005fb8" />
+                              <span>{s.name}</span>
+                            </span>
+                          </td>
+                          <td style={{ textAlign: "right", fontWeight: 600, color: "#004c94" }}>
+                            {s.physical_value.toFixed(4)} {s.unit}
+                          </td>
+                          <td colSpan={3} style={{ color: "#4a5565" }}>
+                            Raw: {s.raw_value} (0x{(s.raw_value >>> 0).toString(16).toUpperCase()})
+                          </td>
+                          <td colSpan={3} style={{ color: "#167936" }}>
+                            {s.value_label ?? ""}
+                          </td>
+                        </tr>
+                      );
+                    }
+                    if (item.kind === "fixed") {
+                      return (
+                        <TraceFixedRow
+                          key={item.key}
+                          row={item.row}
+                          rowKey={item.key}
+                          displayTime={item.displayTime}
+                          isOpen={!!expanded[item.key]}
+                          isSel={selectedRowKey === item.key}
+                          onBeginDrag={beginMessageDrag}
+                          onSelect={handleSelectTraceRow}
+                          onToggleExpand={toggleExpand}
+                          onContext={handleRowContext}
+                        />
+                      );
+                    }
+                    const s = item.signal;
+                    return (
+                      <tr key={item.key} style={{ background: "#fafbfd", height: TRACE_ROW_H }}>
+                        <td></td>
+                        <td></td>
+                        <td></td>
+                        <td colSpan={2} style={{ paddingLeft: 20 }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            <Waves size={11} color="#005fb8" />
+                            <span>{s.name}</span>
+                          </span>
+                        </td>
+                        <td style={{ textAlign: "right", fontWeight: 600, color: "#004c94" }}>
+                          {s.physical_value.toFixed(4)} {s.unit}
+                        </td>
+                        <td colSpan={4} style={{ color: "#4a5565" }}>
+                          Raw: {s.raw_value}
+                        </td>
+                        <td colSpan={4} style={{ color: "#167936" }}>
+                          {s.value_label ?? ""}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {virtBottomPad > 0 && (
+                    <tr aria-hidden="true" style={{ height: virtBottomPad }}>
+                      <td colSpan={traceColCount} style={{ padding: 0, border: 0 }} />
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
@@ -1802,9 +2095,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         </div>
       </div>
 
-      {/* Floating Drag Ghost Preview */}
+      {/* Floating Drag Ghost Preview (positioned via DOM transform -> 0 React re-renders on mousemove!) */}
       {dragState && (
         <div
+          ref={dragGhostRef}
           className={`trace-drag-ghost ${
             dragState.overZone === "pass"
               ? "over-pass"
@@ -1814,7 +2108,11 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
               ? "over-stats"
               : ""
           }`}
-          style={{ left: dragState.x + 12, top: dragState.y + 10 }}
+          style={{
+            left: 0,
+            top: 0,
+            transform: `translate3d(${dragPosRef.current.x + 12}px, ${dragPosRef.current.y + 10}px, 0)`,
+          }}
         >
           <GripVertical size={12} color="#788292" />
           <Mail size={12} color="#005fb8" />

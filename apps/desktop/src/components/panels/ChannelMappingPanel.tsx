@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, Cable, CheckCircle2, FolderOpen, RefreshCw, RotateCcw, XCircle } from "lucide-react";
 import { api } from "../../api/client";
@@ -19,6 +19,15 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
   const setVxlapiDllPath = useCanxStore((s) => s.setVxlapiDllPath);
   const pushToast = useCanxStore((s) => s.pushToast);
   const [scanning, setScanning] = useState(false);
+  const didAutoScanRef = useRef(false);
+
+  // Scan hardware lazily on first ChannelMappingPanel mount (never blocks startup or Trace/Scope windows!)
+  useEffect(() => {
+    if (didAutoScanRef.current || hardwareDiagnostics !== null) return;
+    didAutoScanRef.current = true;
+    setScanning(true);
+    scanHardware().finally(() => setScanning(false));
+  }, [hardwareDiagnostics, scanHardware]);
 
   const channelNodes = (project?.nodes ?? []).filter((n) => n.kind === "can_channel");
   const activeNode =

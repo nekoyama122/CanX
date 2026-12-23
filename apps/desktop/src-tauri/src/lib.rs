@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::broadcast::error::RecvError;
 
 struct AppState {
     engine: Arc<CanxEngine>,
@@ -118,11 +120,10 @@ async fn load_project_dir(
 }
 
 /// Update in-memory project topology (e.g. Auto-Layout or IDE preference) and mark dirty until manual Save.
+/// Broadcast is already handled by `engine.project_events`.
 #[tauri::command]
-fn save_project(app: AppHandle, state: State<AppState>, project: CanxProject) -> Result<(), String> {
-    state.engine.update_project(project.clone())?;
-    let _ = app.emit("project-updated", &project);
-    Ok(())
+fn save_project(state: State<AppState>, project: CanxProject) -> Result<(), String> {
+    state.engine.update_project(project)
 }
 
 /// Explicit manual save (`Ctrl+S` / Save button): persists `project.canx.yaml` and `sysvars.yaml` to disk.
@@ -164,31 +165,23 @@ fn import_project_asset(
 }
 
 #[tauri::command]
-fn upsert_node(app: AppHandle, state: State<AppState>, node: TopologyNode) -> Result<CanxProject, String> {
-    let proj = state.engine.update_node(node)?;
-    let _ = app.emit("project-updated", &proj);
-    Ok(proj)
+fn upsert_node(state: State<AppState>, node: TopologyNode) -> Result<CanxProject, String> {
+    state.engine.update_node(node)
 }
 
 #[tauri::command]
-fn delete_node(app: AppHandle, state: State<AppState>, node_id: String) -> Result<CanxProject, String> {
-    let proj = state.engine.remove_node(&node_id)?;
-    let _ = app.emit("project-updated", &proj);
-    Ok(proj)
+fn delete_node(state: State<AppState>, node_id: String) -> Result<CanxProject, String> {
+    state.engine.remove_node(&node_id)
 }
 
 #[tauri::command]
-fn connect_nodes(app: AppHandle, state: State<AppState>, edge: TopologyEdge) -> Result<CanxProject, String> {
-    let proj = state.engine.add_edge(edge)?;
-    let _ = app.emit("project-updated", &proj);
-    Ok(proj)
+fn connect_nodes(state: State<AppState>, edge: TopologyEdge) -> Result<CanxProject, String> {
+    state.engine.add_edge(edge)
 }
 
 #[tauri::command]
-fn disconnect_edge(app: AppHandle, state: State<AppState>, edge_id: String) -> Result<CanxProject, String> {
-    let proj = state.engine.remove_edge(&edge_id)?;
-    let _ = app.emit("project-updated", &proj);
-    Ok(proj)
+fn disconnect_edge(state: State<AppState>, edge_id: String) -> Result<CanxProject, String> {
+    state.engine.remove_edge(&edge_id)
 }
 
 #[tauri::command]
@@ -246,21 +239,30 @@ async fn stop_measurement(app: AppHandle, state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
-fn list_hardware_devices(state: State<AppState>) -> Vec<DetectedDevice> {
-    state.engine.list_hardware_devices()
+async fn list_hardware_devices(state: State<'_, AppState>) -> Result<Vec<DetectedDevice>, String> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.list_hardware_devices())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn scan_hardware_devices(state: State<AppState>) -> HardwareScanResult {
-    state.engine.scan_hardware_devices()
+async fn scan_hardware_devices(state: State<'_, AppState>) -> Result<HardwareScanResult, String> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.scan_hardware_devices())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn set_vxlapi_dll_path(
-    state: State<AppState>,
+async fn set_vxlapi_dll_path(
+    state: State<'_, AppState>,
     path: Option<String>,
 ) -> Result<HardwareScanResult, String> {
-    state.engine.set_vxlapi_dll_path(path)
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.set_vxlapi_dll_path(path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -307,18 +309,18 @@ async fn send_manual_signal(
 }
 
 #[tauri::command]
-fn query_trace(state: State<AppState>, query: TraceQuery) -> TracePage {
-    state.engine.query_trace(&query)
+async fn query_trace(state: State<'_, AppState>, query: TraceQuery) -> Result<TracePage, String> {
+    Ok(state.engine.query_trace(&query))
 }
 
 #[tauri::command]
-fn query_trace_fixed(state: State<AppState>, bus_ids: Vec<String>) -> Vec<FixedTraceRow> {
-    state.engine.query_trace_fixed(&bus_ids)
+async fn query_trace_fixed(state: State<'_, AppState>, bus_ids: Vec<String>) -> Result<Vec<FixedTraceRow>, String> {
+    Ok(state.engine.query_trace_fixed(&bus_ids))
 }
 
 #[tauri::command]
-fn query_trace_statistics(state: State<AppState>, bus_ids: Vec<String>) -> Vec<TraceStatRow> {
-    state.engine.query_trace_statistics(&bus_ids)
+async fn query_trace_statistics(state: State<'_, AppState>, bus_ids: Vec<String>) -> Result<Vec<TraceStatRow>, String> {
+    Ok(state.engine.query_trace_statistics(&bus_ids))
 }
 
 #[tauri::command]
@@ -341,16 +343,16 @@ fn export_trace_asc(state: State<AppState>, path: String, bus_id: Option<String>
 }
 
 #[tauri::command]
-fn query_scope(
-    state: State<AppState>,
+async fn query_scope(
+    state: State<'_, AppState>,
     keys: Vec<String>,
     t_start: Option<f64>,
     t_end: Option<f64>,
     max_points: Option<usize>,
-) -> Vec<ScopeSeriesWindow> {
-    state
+) -> Result<Vec<ScopeSeriesWindow>, String> {
+    Ok(state
         .engine
-        .query_scope(&keys, t_start, t_end, max_points.unwrap_or(800))
+        .query_scope(&keys, t_start, t_end, max_points.unwrap_or(800)))
 }
 
 #[tauri::command]
@@ -420,12 +422,11 @@ fn reset_sysvars(app: AppHandle, state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_sysvar(app: AppHandle, state: State<AppState>, name: String, value: SysVarValue) -> Result<(), String> {
+fn set_sysvar(state: State<AppState>, name: String, value: SysVarValue) -> Result<(), String> {
     state
         .engine
         .sysvars
         .set(&name, value, state.engine.now_us(), "ui");
-    let _ = app.emit("sysvars-updated", ());
     Ok(())
 }
 
@@ -723,44 +724,126 @@ pub fn run() {
             };
             app.manage(state);
 
-            // Forward CustomModule port/UI events, Topology updates, SysVar updates, and Workspace changes to all native windows
+            // Forward CustomModule port/UI events, Topology updates, SysVar updates, Replay updates,
+            // Workspace changes, and TestRun snapshots to all native windows.
+            // Every loop explicitly recovers from `RecvError::Lagged(n)` so high-frequency bursts never kill event delivery!
             let app_handle = app.handle().clone();
             let mut rx = engine.custom_events.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let _ = app_handle.emit("custom-module-event", &ev);
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_handle.emit("custom-module-event", &ev);
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("custom-module-event broadcast lagged by {} msg(s); continuing", n);
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
                 }
             });
 
             let app_handle_proj = app.handle().clone();
+            let eng_proj = engine.clone();
             let mut rx_proj = engine.project_events.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(proj) = rx_proj.recv().await {
-                    let _ = app_handle_proj.emit("project-updated", &proj);
+                loop {
+                    match rx_proj.recv().await {
+                        Ok(proj) => {
+                            let _ = app_handle_proj.emit("project-updated", &proj);
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("project-updated broadcast lagged by {} msg(s); re-emitting latest snapshot", n);
+                            let latest = eng_proj.project.read().clone();
+                            let _ = app_handle_proj.emit("project-updated", &latest);
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
                 }
             });
 
+            // Coalesce bursty SysVar updates (80ms trailing window) so high-rate Python SysVar writes don't flood all windows
             let app_handle_sv = app.handle().clone();
             let mut rx_sv = engine.sysvar_events.subscribe();
             tauri::async_runtime::spawn(async move {
-                while rx_sv.recv().await.is_ok() {
-                    let _ = app_handle_sv.emit("sysvars-updated", ());
+                loop {
+                    match rx_sv.recv().await {
+                        Ok(()) => {
+                            let _ = app_handle_sv.emit("sysvars-updated", ());
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let mut drained = false;
+                            loop {
+                                match rx_sv.try_recv() {
+                                    Ok(()) => drained = true,
+                                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => drained = true,
+                                    Err(_) => break,
+                                }
+                            }
+                            if drained {
+                                let _ = app_handle_sv.emit("sysvars-updated", ());
+                            }
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("sysvars-updated broadcast lagged by {} msg(s); emitting catch-up", n);
+                            let _ = app_handle_sv.emit("sysvars-updated", ());
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
                 }
             });
 
             let app_handle_ws = app.handle().clone();
             let mut rx_ws = engine.workspace_events.subscribe();
             tauri::async_runtime::spawn(async move {
-                while rx_ws.recv().await.is_ok() {
-                    let _ = app_handle_ws.emit("workspace-changed", ());
+                loop {
+                    match rx_ws.recv().await {
+                        Ok(()) => {
+                            let _ = app_handle_ws.emit("workspace-changed", ());
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("workspace-changed broadcast lagged by {} msg(s); emitting catch-up", n);
+                            let _ = app_handle_ws.emit("workspace-changed", ());
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            let app_handle_rep = app.handle().clone();
+            let mut rx_rep = engine.replay_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx_rep.recv().await {
+                        Ok(()) => {
+                            let _ = app_handle_rep.emit("replays-updated", ());
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("replays-updated broadcast lagged by {} msg(s); emitting catch-up", n);
+                            let _ = app_handle_rep.emit("replays-updated", ());
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
                 }
             });
 
             let app_handle_test = app.handle().clone();
+            let eng_test = engine.clone();
             let mut rx_test = engine.test_run_events.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(snap) = rx_test.recv().await {
-                    let _ = app_handle_test.emit("test-run-updated", &snap);
+                loop {
+                    match rx_test.recv().await {
+                        Ok(snap) => {
+                            let _ = app_handle_test.emit("test-run-updated", &snap);
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("test-run-updated broadcast lagged by {} msg(s); re-emitting latest snapshots", n);
+                            let snaps: Vec<_> = eng_test.test_runs.read().values().cloned().collect();
+                            for snap in snaps {
+                                let _ = app_handle_test.emit("test-run-updated", &snap);
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
                 }
             });
             Ok(())

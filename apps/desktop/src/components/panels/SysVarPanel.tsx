@@ -107,7 +107,6 @@ const emptyDraft = (defaultGroup = "General", defaultType: VarTypeTag = "float")
 
 export const SysVarPanel: React.FC = () => {
   const sysvars = useCanxStore((s) => s.sysvars);
-  const refreshRuntime = useCanxStore((s) => s.refreshRuntime);
   const pushToast = useCanxStore((s) => s.pushToast);
 
   const [selectedGroup, setSelectedGroup] = useState<string>("__ALL__");
@@ -255,7 +254,6 @@ export const SysVarPanel: React.FC = () => {
         setExpandedStructs((prev) => ({ ...prev, [def.name]: true }));
       }
       setDraft(null);
-      await refreshRuntime();
     } catch (e) {
       pushToast("error", String(e));
     }
@@ -263,7 +261,6 @@ export const SysVarPanel: React.FC = () => {
 
   const updateLiveVal = async (path: string, next: SysVarValue) => {
     await api.setSysvar(path, next);
-    await refreshRuntime();
   };
 
   const renderScalarControl = (
@@ -352,7 +349,6 @@ export const SysVarPanel: React.FC = () => {
             className="btn btn-sm"
             onClick={async () => {
               await api.resetSysvars();
-              await refreshRuntime();
               pushToast("info", "所有系统变量已重置为初始值");
             }}
           >
@@ -831,7 +827,6 @@ export const SysVarPanel: React.FC = () => {
                               title="删除变量"
                               onClick={async () => {
                                 await api.removeSysvar(sv.name);
-                                await refreshRuntime();
                               }}
                             >
                               <Trash2 size={12} />

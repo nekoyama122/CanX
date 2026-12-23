@@ -6,6 +6,8 @@ use parking_lot::RwLock;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const MAX_VIRTUAL_RX_QUEUE: usize = 4096;
+
 struct VirtualChannelState {
     active: bool,
     bus_off: bool,
@@ -107,6 +109,9 @@ impl VirtualVn1630Driver {
             direction: FrameDirection::Rx,
             source: format!("{}:ch{}", self.serial, channel),
         };
+        if chs[idx].rx_queue.len() >= MAX_VIRTUAL_RX_QUEUE {
+            chs[idx].rx_queue.pop_front();
+        }
         chs[idx].rx_queue.push_back(err.clone());
         Ok(err)
     }
@@ -212,6 +217,9 @@ impl CanDriver for VirtualVn1630Driver {
                 rx_frame.source = format!("{}:ch{}->ch{}", self.serial, channel, partner);
                 chs[p_idx].rx_count += 1;
                 chs[p_idx].bits_accum += bits;
+                if chs[p_idx].rx_queue.len() >= MAX_VIRTUAL_RX_QUEUE {
+                    chs[p_idx].rx_queue.pop_front();
+                }
                 chs[p_idx].rx_queue.push_back(rx_frame.clone());
                 emitted.push(rx_frame);
             }
@@ -264,5 +272,20 @@ mod tests {
 
         drv.set_fault_params(0.0, 0, true);
         assert!(matches!(drv.transmit(1, frame), Err(HalError::BusOff)));
+    }
+
+    #[test]
+    fn test_virtual_rx_queue_bounded_no_leak() {
+        let drv = VirtualVn1630Driver::new("VN1630-VIRT-BOUND");
+        drv.start_channel(1).unwrap();
+        drv.start_channel(2).unwrap();
+        drv.set_loopback_partner(1, Some(2)).unwrap();
+
+        let frame = CanFrame::new_data("bus_pt", 0x200, vec![0xAA; 8], false, false, "test");
+        for _ in 0..5000 {
+            let _ = drv.transmit(1, frame.clone()).unwrap();
+        }
+        let drained = drv.poll_rx(2).unwrap();
+        assert_eq!(drained.len(), MAX_VIRTUAL_RX_QUEUE);
     }
 }

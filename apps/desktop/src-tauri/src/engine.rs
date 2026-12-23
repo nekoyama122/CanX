@@ -5,9 +5,8 @@ use canx_core::{
     TopologyNode,
 };
 use canx_hal::{
-    enumerate_all_devices, scan_all_hardware, set_custom_vxlapi_path, CanDriver, ChannelBitTiming,
-    ChannelRuntimeStats, DetectedDevice, HardwareScanResult, VectorXlChannelSession,
-    VirtualVn1630Driver,
+    scan_all_hardware, set_custom_vxlapi_path, CanDriver, ChannelBitTiming, ChannelRuntimeStats,
+    DetectedDevice, HardwareScanResult, VectorXlChannelSession, VirtualVn1630Driver,
 };
 use canx_mcp::{BoxFuture, McpBackend};
 use canx_pybridge::{
@@ -28,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentProjectEntry {
@@ -99,11 +99,14 @@ pub struct CanxEngine {
     pub project_events: broadcast::Sender<CanxProject>,
     pub sysvar_events: broadcast::Sender<()>,
     pub workspace_events: broadcast::Sender<()>,
+    pub replay_events: broadcast::Sender<()>,
     pub test_run_events: broadcast::Sender<TestRunSnapshot>,
     pub test_runs: RwLock<HashMap<String, TestRunSnapshot>>,
     pub port_values: RwLock<HashMap<(String, String), Value>>,
     pub module_ui_states: RwLock<HashMap<String, Value>>,
     pub latest_signals: RwLock<HashMap<String, f64>>,
+    last_hardware_scan: RwLock<Option<HardwareScanResult>>,
+    discover_cache: RwLock<HashMap<String, (u128, TestSuiteDiscovery)>>,
     real_xl_sessions: RwLock<HashMap<String, Vec<Arc<VectorXlChannelSession>>>>,
     real_rx_stop: Arc<AtomicBool>,
     replays: RwLock<HashMap<String, ReplaySession>>,
@@ -127,6 +130,7 @@ impl CanxEngine {
         let (project_events, _) = broadcast::channel(128);
         let (sysvar_events, _) = broadcast::channel(128);
         let (workspace_events, _) = broadcast::channel(128);
+        let (replay_events, _) = broadcast::channel(128);
         let (test_run_events, _) = broadcast::channel(512);
 
         let engine = Arc::new(Self {
@@ -149,11 +153,14 @@ impl CanxEngine {
             project_events,
             sysvar_events,
             workspace_events,
+            replay_events,
             test_run_events,
             test_runs: RwLock::new(HashMap::new()),
             port_values: RwLock::new(HashMap::new()),
             module_ui_states: RwLock::new(HashMap::new()),
             latest_signals: RwLock::new(HashMap::new()),
+            last_hardware_scan: RwLock::new(None),
+            discover_cache: RwLock::new(HashMap::new()),
             real_xl_sessions: RwLock::new(HashMap::new()),
             real_rx_stop: Arc::new(AtomicBool::new(true)),
             replays: RwLock::new(HashMap::new()),
@@ -185,17 +192,29 @@ impl CanxEngine {
         let eng_sv = self.clone();
         tokio::spawn(async move {
             let mut rx = eng_sv.sysvars.subscribe();
-            while let Ok(ev) = rx.recv().await {
-                for (path, num) in ev.value.flatten_numeric(&ev.name) {
-                    let key = format!("sysvar::{}", path);
-                    eng_sv.scope.push(&key, ev.timestamp_us, num);
-                }
-                let _ = eng_sv.sysvar_events.send(());
-                if let Some(ref bridge) = *eng_sv.py_bridge.lock().await {
-                    bridge.send(CoreToPyMessage::SysVarChanged {
-                        name: ev.name,
-                        value: ev.value,
-                    });
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        for (path, num) in ev.value.flatten_numeric(&ev.name) {
+                            let key = format!("sysvar::{}", path);
+                            eng_sv.scope.push(&key, ev.timestamp_us, num);
+                        }
+                        let _ = eng_sv.sysvar_events.send(());
+                        if let Some(ref bridge) = *eng_sv.py_bridge.lock().await {
+                            bridge.send(CoreToPyMessage::SysVarChanged {
+                                name: ev.name,
+                                value: ev.value,
+                            });
+                        }
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            "SysVar broadcast consumer lagged by {} event(s); resyncing UI notification.",
+                            skipped
+                        );
+                        let _ = eng_sv.sysvar_events.send(());
+                    }
+                    Err(RecvError::Closed) => break,
                 }
             }
         });
@@ -208,6 +227,7 @@ impl CanxEngine {
                 ticker.tick().await;
                 let mut frames_to_emit: Vec<CanFrame> = Vec::new();
                 let mut buses_wrapped: Vec<String> = Vec::new();
+                let mut replay_state_changed = false;
                 {
                     let mut replays = eng_rep.replays.write();
                     for sess in replays.values_mut() {
@@ -238,6 +258,7 @@ impl CanxEngine {
                                 buses_wrapped.push(sess.bus_id.clone());
                             } else {
                                 sess.state = ReplayPlaybackState::Stopped;
+                                replay_state_changed = true;
                             }
                         }
                     }
@@ -247,6 +268,9 @@ impl CanxEngine {
                 }
                 for bid in buses_wrapped {
                     eng_rep.scope.clear_prefix(&format!("{}::", bid));
+                }
+                if replay_state_changed {
+                    let _ = eng_rep.replay_events.send(());
                 }
             }
         });
@@ -276,8 +300,9 @@ impl CanxEngine {
     }
 
     pub fn mark_dirty(&self) {
-        self.dirty.store(true, Ordering::Relaxed);
-        let _ = self.workspace_events.send(());
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            let _ = self.workspace_events.send(());
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -339,6 +364,7 @@ impl CanxEngine {
         self.latest_signals.write().clear();
         self.replays.write().clear();
         self.test_runs.write().clear();
+        self.discover_cache.write().clear();
         self.active_run_by_node.write().clear();
         self.run_case_orders.write().clear();
 
@@ -358,6 +384,7 @@ impl CanxEngine {
         self.record_recent_project(&proj.name, &dir);
         let _ = self.project_events.send(proj.clone());
         let _ = self.sysvar_events.send(());
+        let _ = self.replay_events.send(());
         let _ = self.workspace_events.send(());
         Ok(proj)
     }
@@ -640,14 +667,35 @@ impl CanxEngine {
             NodeKind::AutomationScript(sc) => Some((true, node.name.clone(), sc.script_path.clone())),
             _ => None,
         };
-        let mut proj = self.project.write();
-        if let Some(existing) = proj.nodes.iter_mut().find(|n| n.id == node.id) {
-            *existing = node;
-        } else {
-            proj.nodes.push(node);
-        }
-        let cloned = proj.clone();
-        drop(proj);
+
+        let (need_dbc_reload, need_channel_apply, need_replay_reload) = {
+            let mut proj = self.project.write();
+            let old_node = proj.nodes.iter().find(|n| n.id == node.id);
+            let old_dbcs = old_node.and_then(|n| match &n.kind {
+                NodeKind::CanBus(c) => Some(c.dbc_files.clone()),
+                _ => None,
+            });
+            let new_dbcs = match &node.kind {
+                NodeKind::CanBus(c) => Some(c.dbc_files.clone()),
+                _ => None,
+            };
+            let dbc_changed = old_dbcs != new_dbcs;
+            let ch_touched = matches!(old_node.map(|n| &n.kind), Some(NodeKind::CanChannel(_)))
+                || matches!(&node.kind, NodeKind::CanChannel(_));
+            let replay_touched = matches!(
+                old_node.map(|n| &n.kind),
+                Some(NodeKind::LogReplay(_)) | Some(NodeKind::CanBus(_))
+            ) || matches!(&node.kind, NodeKind::LogReplay(_) | NodeKind::CanBus(_));
+
+            if let Some(existing) = proj.nodes.iter_mut().find(|n| n.id == node.id) {
+                *existing = node;
+            } else {
+                proj.nodes.push(node);
+            }
+            (dbc_changed, ch_touched, replay_touched)
+        };
+
+        let cloned = self.project.read().clone();
         if let Some((nid, name, cfg)) = custom_scaffold_target {
             let _ = self.ensure_custom_module_scaffold(&nid, &name, &cfg);
         }
@@ -667,22 +715,46 @@ impl CanxEngine {
                 }
             }
         }
-        self.apply_virtual_channel_settings();
-        self.reload_all_dbcs();
-        self.reload_all_replays();
-        self.sync_stubs();
+        if need_channel_apply {
+            self.apply_virtual_channel_settings();
+        }
+        if need_dbc_reload {
+            self.reload_all_dbcs();
+            self.sync_stubs();
+        }
+        if need_replay_reload {
+            self.reload_all_replays();
+            let _ = self.replay_events.send(());
+        }
         self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
 
     pub fn remove_node(&self, node_id: &str) -> Result<CanxProject, String> {
-        let mut proj = self.project.write();
-        proj.nodes.retain(|n| n.id != node_id);
-        proj.edges.retain(|e| e.source != node_id && e.target != node_id);
-        let cloned = proj.clone();
-        drop(proj);
+        let (removed_was_bus, removed_was_replay, cloned) = {
+            let mut proj = self.project.write();
+            let was_bus = proj
+                .nodes
+                .iter()
+                .any(|n| n.id == node_id && matches!(n.kind, NodeKind::CanBus(_)));
+            let was_replay = proj
+                .nodes
+                .iter()
+                .any(|n| n.id == node_id && matches!(n.kind, NodeKind::LogReplay(_)));
+            proj.nodes.retain(|n| n.id != node_id);
+            proj.edges.retain(|e| e.source != node_id && e.target != node_id);
+            (was_bus, was_replay, proj.clone())
+        };
         self.replays.write().remove(node_id);
+        if removed_was_bus {
+            self.reload_all_dbcs();
+            self.sync_stubs();
+            self.reload_all_replays();
+        }
+        if removed_was_bus || removed_was_replay {
+            let _ = self.replay_events.send(());
+        }
         self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
@@ -2065,6 +2137,7 @@ impl CanxEngine {
                 for f in preload {
                     self.ingest_replay_frame(f);
                 }
+                let _ = self.replay_events.send(());
                 return self.get_replay_status(node_id);
             }
             "set_speed" => {
@@ -2076,7 +2149,10 @@ impl CanxEngine {
             other => return Err(format!("Unknown replay action: {}", other)),
         }
 
-        Ok(session_to_status(sess))
+        let st = session_to_status(sess);
+        drop(replays);
+        let _ = self.replay_events.send(());
+        Ok(st)
     }
 
     pub fn get_replay_status(&self, node_id: &str) -> Result<ReplayStatusEvent, String> {
@@ -2092,6 +2168,7 @@ impl CanxEngine {
     }
 
     /// Discover TestGroups & TestCases defined in an Automation Test Module's master Python script.
+    /// Caches valid discovery results keyed by `(node_id, script_path)` + latest `.py` mtime in the script folder.
     pub async fn discover_test_suite(&self, node_id: &str) -> Result<TestSuiteDiscovery, String> {
         let (script_path, configured_py) = {
             let proj = self.project.read();
@@ -2108,8 +2185,25 @@ impl CanxEngine {
             }
         };
         let root = self.project_root.read().clone();
+        let abs_script = resolve_path(&root, &script_path);
+        let cache_key = format!("{}::{}", node_id, abs_script.to_string_lossy().to_ascii_lowercase());
+        let stamp = script_dir_mtime_fingerprint(&abs_script);
+
+        if stamp > 0 {
+            if let Some((cached_stamp, cached_disc)) = self.discover_cache.read().get(&cache_key) {
+                if *cached_stamp == stamp && cached_disc.error.is_none() {
+                    return Ok(cached_disc.clone());
+                }
+            }
+        }
+
         let py_exe = resolve_python_executable(&root, configured_py.as_deref());
         let disc = py_discover_test_suite(&py_exe, &self.sdk_root, &root, node_id, &script_path).await;
+        if stamp > 0 && disc.error.is_none() {
+            self.discover_cache
+                .write()
+                .insert(cache_key, (stamp, disc.clone()));
+        }
         Ok(disc)
     }
 
@@ -2175,9 +2269,9 @@ impl CanxEngine {
         }
 
         // Ensure Python worker is running (auto-start measurement if idle)
+        // TCP JSON-Lines channel is strictly FIFO: `StartNodes` completes in Python before `RunAutomation` runs.
         if *self.state.read() != MeasurementState::Running {
             self.start_measurement().await?;
-            tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
         let (node_name, script_path, buses, disabled_ids, cfg_stop_on_fail) = {
@@ -2398,7 +2492,10 @@ impl CanxEngine {
     }
 
     pub fn list_hardware_devices(&self) -> Vec<DetectedDevice> {
-        enumerate_all_devices()
+        if let Some(cached) = self.last_hardware_scan.read().as_ref() {
+            return cached.devices.clone();
+        }
+        self.scan_hardware_devices().devices
     }
 
     pub fn scan_hardware_devices(&self) -> HardwareScanResult {
@@ -2436,6 +2533,7 @@ impl CanxEngine {
         }
 
         write_hardware_probe_log(&scan);
+        *self.last_hardware_scan.write() = Some(scan.clone());
         scan
     }
 
@@ -2528,14 +2626,18 @@ impl CanxEngine {
 impl McpBackend for CanxEngine {
     fn get_topology_json(&self) -> Value {
         let proj = self.project.read().clone();
-        let hw = scan_all_hardware();
+        let cached_hw = self.last_hardware_scan.read().clone();
+        let (hw_devices, hw_diag) = match cached_hw {
+            Some(hw) => (hw.devices, Some(hw.vector_xl)),
+            None => (vec![self.virtual_vn1630.info()], None),
+        };
         json!({
             "state": *self.state.read(),
             "project_root": self.project_root.read().to_string_lossy(),
             "project": proj,
             "replays": self.list_replay_statuses(),
-            "hardware_devices": hw.devices,
-            "hardware_diagnostics": hw.vector_xl
+            "hardware_devices": hw_devices,
+            "hardware_diagnostics": hw_diag
         })
     }
 
@@ -3638,6 +3740,57 @@ fn now_epoch_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Compute a lightweight mtime+size fingerprint for a Python test script and its sibling `.py` helpers
+/// so discovery cache automatically invalidates when either the master suite or any imported helper changes.
+fn script_dir_mtime_fingerprint(script_path: &Path) -> u128 {
+    let mut hash: u128 = 0xcbf29ce484222325u128;
+    let mut mix = |v: u128| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x100000001b3u128);
+    };
+    let Ok(meta) = std::fs::metadata(script_path) else {
+        return 0;
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    mix(mtime);
+    mix(meta.len() as u128);
+
+    if let Some(dir) = script_path.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut items: Vec<(String, u128, u64)> = Vec::new();
+            for entry in entries.flatten().take(48) {
+                if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if !fname.ends_with(".py") {
+                    continue;
+                }
+                if let Ok(m) = entry.metadata() {
+                    let mt = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    items.push((fname, mt, m.len()));
+                }
+            }
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, mt, sz) in items {
+                mix(mt);
+                mix(sz as u128);
+            }
+        }
+    }
+    hash
 }
 
 fn collect_tree_case_ids(nodes: &[TestTreeNode], out: &mut Vec<String>) {

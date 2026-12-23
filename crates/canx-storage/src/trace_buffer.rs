@@ -2,7 +2,47 @@ use canx_codec::DecodedSignal;
 use canx_core::CanFrame;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+const MAX_UNIQUE_TRACE_KEYS: usize = 16_384;
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+#[inline]
+fn id_hex_contains(id: u32, needle_lower: &str) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 8];
+    let mut v = id;
+    let mut start = 8usize;
+    if v == 0 {
+        start = 7;
+        buf[7] = b'0';
+    } else {
+        while v > 0 {
+            start -= 1;
+            buf[start] = HEX[(v & 0xF) as usize];
+            v >>= 4;
+        }
+    }
+    let hex_slice = &buf[start..];
+    let n = needle_lower.as_bytes();
+    if n.len() > hex_slice.len() {
+        return false;
+    }
+    hex_slice.windows(n.len()).any(|w| w == n)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceEntry {
@@ -242,6 +282,7 @@ struct TraceInner {
     max_entries: usize,
     next_seq: u64,
     ring: VecDeque<TraceEntry>,
+    bus_counts: HashMap<String, usize>,
     fixed: BTreeMap<(String, u32), FixedTraceRow>,
     stats: BTreeMap<(String, u32), MessageStatAcc>,
 }
@@ -257,6 +298,7 @@ impl TraceBuffer {
                 max_entries: max_entries.max(1000),
                 next_seq: 1,
                 ring: VecDeque::with_capacity(max_entries.min(65536)),
+                bus_counts: HashMap::new(),
                 fixed: BTreeMap::new(),
                 stats: BTreeMap::new(),
             }),
@@ -295,7 +337,7 @@ impl TraceBuffer {
             existing.delta_us = delta_us;
             existing.changed_byte_indices = changed;
             existing.entry = entry.clone();
-        } else {
+        } else if inner.fixed.len() < MAX_UNIQUE_TRACE_KEYS {
             inner.fixed.insert(
                 key.clone(),
                 FixedTraceRow {
@@ -309,7 +351,7 @@ impl TraceBuffer {
 
         if let Some(acc) = inner.stats.get_mut(&key) {
             acc.update(&entry.frame, &entry.message_name, &entry.signals);
-        } else {
+        } else if inner.stats.len() < MAX_UNIQUE_TRACE_KEYS {
             inner.stats.insert(
                 key,
                 MessageStatAcc::new(&entry.frame, &entry.message_name, &entry.signals),
@@ -317,8 +359,16 @@ impl TraceBuffer {
         }
 
         if inner.ring.len() >= inner.max_entries {
-            inner.ring.pop_front();
+            if let Some(evicted) = inner.ring.pop_front() {
+                if let Some(cnt) = inner.bus_counts.get_mut(&evicted.frame.bus_id) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        inner.bus_counts.remove(&evicted.frame.bus_id);
+                    }
+                }
+            }
         }
+        *inner.bus_counts.entry(entry.frame.bus_id.clone()).or_insert(0) += 1;
         inner.ring.push_back(entry.clone());
         entry
     }
@@ -326,6 +376,7 @@ impl TraceBuffer {
     pub fn clear(&self) {
         let mut inner = self.inner.write();
         inner.ring.clear();
+        inner.bus_counts.clear();
         inner.fixed.clear();
         inner.stats.clear();
     }
@@ -333,6 +384,7 @@ impl TraceBuffer {
     pub fn clear_bus(&self, bus_id: &str) {
         let mut inner = self.inner.write();
         inner.ring.retain(|e| e.frame.bus_id != bus_id);
+        inner.bus_counts.remove(bus_id);
         inner.fixed.retain(|(b, _), _| b != bus_id);
         inner.stats.retain(|(b, _), _| b != bus_id);
     }
@@ -382,53 +434,92 @@ impl TraceBuffer {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let matched: Vec<&TraceEntry> = inner
-            .ring
-            .iter()
-            .filter(|e| {
-                if !q.bus_ids.is_empty() && !q.bus_ids.contains(&e.frame.bus_id) {
+        let limit = q.limit.unwrap_or(200).min(2000);
+        let has_bus_filter = !q.bus_ids.is_empty();
+
+        // Fast O(limit) reverse tail path when no ID/text search filter is active!
+        if q.offset.is_none() && id_filter.is_none() && text_lower.is_none() {
+            let total = if has_bus_filter {
+                let mut sum = 0usize;
+                for (i, b) in q.bus_ids.iter().enumerate() {
+                    if !q.bus_ids[..i].contains(b) {
+                        sum += inner.bus_counts.get(b).copied().unwrap_or(0);
+                    }
+                }
+                sum
+            } else {
+                inner.ring.len()
+            };
+
+            let mut entries = Vec::with_capacity(limit.min(total));
+            for e in inner.ring.iter().rev() {
+                if has_bus_filter && !q.bus_ids.contains(&e.frame.bus_id) {
+                    continue;
+                }
+                entries.push(e.clone());
+                if entries.len() >= limit {
+                    break;
+                }
+            }
+            entries.reverse();
+            return TracePage { total, entries };
+        }
+
+        let matches = |e: &TraceEntry| -> bool {
+            if has_bus_filter && !q.bus_ids.contains(&e.frame.bus_id) {
+                return false;
+            }
+            if let Some(id) = id_filter {
+                if e.frame.id != id {
                     return false;
                 }
-                if let Some(id) = id_filter {
-                    if e.frame.id != id {
-                        return false;
-                    }
+            }
+            if let Some(ref txt) = text_lower {
+                let msg_match = e
+                    .message_name
+                    .as_ref()
+                    .map_or(false, |m| contains_ascii_ci(m, txt));
+                let sig_match = e
+                    .signals
+                    .iter()
+                    .any(|s| contains_ascii_ci(&s.name, txt));
+                let src_match = contains_ascii_ci(&e.frame.source, txt);
+                if !msg_match && !sig_match && !src_match && !id_hex_contains(e.frame.id, txt) {
+                    return false;
                 }
-                if let Some(ref txt) = text_lower {
-                    let msg_match = e
-                        .message_name
-                        .as_ref()
-                        .map_or(false, |m| m.to_ascii_lowercase().contains(txt));
-                    let sig_match = e
-                        .signals
-                        .iter()
-                        .any(|s| s.name.to_ascii_lowercase().contains(txt));
-                    let src_match = e.frame.source.to_ascii_lowercase().contains(txt);
-                    let id_str = format!("{:x}", e.frame.id);
-                    if !msg_match && !sig_match && !src_match && !id_str.contains(txt) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        let total = matched.len();
-        let limit = q.limit.unwrap_or(200).min(2000);
-        // If offset is None, return the latest `limit` entries (tail mode)
-        let entries = if let Some(offset) = q.offset {
-            matched
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .cloned()
-                .collect()
-        } else {
-            let start = total.saturating_sub(limit);
-            matched.into_iter().skip(start).cloned().collect()
+            }
+            true
         };
 
-        TracePage { total, entries }
+        if let Some(offset) = q.offset {
+            let mut total = 0usize;
+            let mut entries = Vec::with_capacity(limit);
+            for e in inner.ring.iter() {
+                if !matches(e) {
+                    continue;
+                }
+                if total >= offset && entries.len() < limit {
+                    entries.push(e.clone());
+                }
+                total += 1;
+            }
+            TracePage { total, entries }
+        } else {
+            // Tail mode with filter: reverse scan so we never allocate a 200k Vec<&TraceEntry>
+            let mut total = 0usize;
+            let mut entries = Vec::with_capacity(limit);
+            for e in inner.ring.iter().rev() {
+                if !matches(e) {
+                    continue;
+                }
+                if entries.len() < limit {
+                    entries.push(e.clone());
+                }
+                total += 1;
+            }
+            entries.reverse();
+            TracePage { total, entries }
+        }
     }
 
     pub fn query_fixed(&self, bus_ids: &[String]) -> Vec<FixedTraceRow> {
@@ -507,5 +598,49 @@ mod tests {
         assert!(buf.query_statistics(&["bus1".into()]).is_empty());
         // Trace ring buffer should still retain frames after reset_statistics
         assert_eq!(buf.snapshot_frames(Some("bus1")).len(), 4);
+    }
+
+    #[test]
+    fn test_fast_tail_scan_bus_counts_and_ci_text_search() {
+        let buf = TraceBuffer::new(1000);
+        // Push 1200 frames across two buses so ring eviction (max=1000) exercises bus_counts decrements
+        for i in 0..1200u64 {
+            let bus = if i % 3 == 0 { "bus_a" } else { "bus_b" };
+            let id = if i % 3 == 0 { 0x1A5 } else { 0x2F0 };
+            let name = if i % 3 == 0 { "Engine_Data" } else { "BMS_Pack" };
+            buf.push(
+                make_frame(bus, id, i * 1000),
+                Some(name.into()),
+                vec![make_signal("TorqueNm", i as f64, "Nm")],
+            );
+        }
+
+        // Fast tail path with per-bus O(1) total count
+        let page_a = buf.query_chronological(&TraceQuery {
+            bus_ids: vec!["bus_a".into()],
+            limit: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(page_a.entries.len(), 5);
+        assert!(page_a.entries.windows(2).all(|w| w[0].seq < w[1].seq));
+        assert_eq!(page_a.total, buf.snapshot_frames(Some("bus_a")).len());
+
+        // Zero-allocation ASCII case-insensitive search (by msg name & hex ID)
+        let page_txt = buf.query_chronological(&TraceQuery {
+            text: Some("1a5".into()),
+            limit: Some(10),
+            ..Default::default()
+        });
+        assert_eq!(page_txt.entries.len(), 10);
+        assert_eq!(page_txt.total, page_a.total);
+
+        let page_sig = buf.query_chronological(&TraceQuery {
+            bus_ids: vec!["bus_b".into()],
+            text: Some("torquenm".into()),
+            limit: Some(4),
+            ..Default::default()
+        });
+        assert_eq!(page_sig.entries.len(), 4);
+        assert_eq!(page_sig.total, buf.snapshot_frames(Some("bus_b")).len());
     }
 }
