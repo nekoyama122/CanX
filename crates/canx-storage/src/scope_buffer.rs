@@ -46,21 +46,32 @@ impl ScopeBuffer {
     pub fn push(&self, key: &str, timestamp_us: u64, value: f64) {
         let t_sec = (timestamp_us as f64) / 1_000_000.0;
         let mut map = self.series.write();
-        let dq = map
-            .entry(key.to_string())
-            .or_insert_with(|| VecDeque::with_capacity(4096));
-        // Enforce strict monotonic time order: if timestamps jump backwards
-        // (e.g. measurement restart or replay wrap), start a clean series so
-        // past timestamps are never overwritten or criss-crossed.
-        if let Some(last) = dq.back() {
-            if t_sec < last.t_sec {
-                dq.clear();
+        if let Some(dq) = map.get_mut(key) {
+            push_point_to_deque(dq, self.max_points_per_signal, t_sec, value);
+        } else {
+            let mut dq = VecDeque::with_capacity(4096);
+            dq.push_back(ScopePoint { t_sec, value });
+            map.insert(key.to_string(), dq);
+        }
+    }
+
+    /// Batch-insert multiple `(key, timestamp_us, value)` samples under a single write lock,
+    /// avoiding per-signal lock acquisition and avoiding `String` allocation on existing keys.
+    pub fn push_batch(&self, items: &[(&str, u64, f64)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut map = self.series.write();
+        for &(key, timestamp_us, value) in items {
+            let t_sec = (timestamp_us as f64) / 1_000_000.0;
+            if let Some(dq) = map.get_mut(key) {
+                push_point_to_deque(dq, self.max_points_per_signal, t_sec, value);
+            } else {
+                let mut dq = VecDeque::with_capacity(4096);
+                dq.push_back(ScopePoint { t_sec, value });
+                map.insert(key.to_string(), dq);
             }
         }
-        if dq.len() >= self.max_points_per_signal {
-            dq.pop_front();
-        }
-        dq.push_back(ScopePoint { t_sec, value });
     }
 
     pub fn clear(&self) {
@@ -188,6 +199,25 @@ impl ScopeBuffer {
     }
 }
 
+/// Enforce strict monotonic time order and capacity bound on a signal's deque.
+#[inline]
+fn push_point_to_deque(
+    dq: &mut VecDeque<ScopePoint>,
+    max_points_per_signal: usize,
+    t_sec: f64,
+    value: f64,
+) {
+    if let Some(last) = dq.back() {
+        if t_sec < last.t_sec {
+            dq.clear();
+        }
+    }
+    if dq.len() >= max_points_per_signal {
+        dq.pop_front();
+    }
+    dq.push_back(ScopePoint { t_sec, value });
+}
+
 /// Quantize bucket duration to a stable 1-2-5 time step so historical buckets
 /// stay anchored to fixed absolute timestamps and NEVER shift/shimmer as new points arrive.
 fn nice_bucket_dt(rough_dt: f64) -> f64 {
@@ -313,5 +343,29 @@ mod tests {
         let res = buf.query_window(&["bus::M.S".to_string()], None, None, 100);
         assert_eq!(res[0].points.len(), 1);
         assert_eq!(res[0].points[0].t_sec, 0.5);
+    }
+
+    #[test]
+    fn test_push_batch_updates_multiple_keys_and_resets_on_backward_time() {
+        let buf = ScopeBuffer::new(1000);
+        buf.push_batch(&[
+            ("bus::M.A", 1_000_000, 1.0),
+            ("bus::M.B", 1_000_000, 2.0),
+        ]);
+        buf.push_batch(&[
+            ("bus::M.A", 2_000_000, 3.0),
+            ("bus::M.B", 500_000, 4.0),
+        ]);
+        let res = buf.query_window(
+            &["bus::M.A".to_string(), "bus::M.B".to_string()],
+            None,
+            None,
+            100,
+        );
+        assert_eq!(res[0].points.len(), 2);
+        assert_eq!(res[0].latest, Some(3.0));
+        assert_eq!(res[1].points.len(), 1);
+        assert_eq!(res[1].points[0].t_sec, 0.5);
+        assert_eq!(res[1].latest, Some(4.0));
     }
 }

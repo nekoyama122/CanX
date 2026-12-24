@@ -1,0 +1,16 @@
+[package]
+name = "canx-xcp"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+canx-core = { path = "../canx-core" }
+canx-storage = { path = "../canx-storage" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+libloading.workspace = true

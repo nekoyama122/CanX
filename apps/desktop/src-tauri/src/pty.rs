@@ -179,6 +179,7 @@ impl PtyManager {
                 sess.alive = false;
             }
             let _ = app.emit("pty-exit", PtyExitPayload { session_id: sid });
+            let _ = app.emit("pty-changed", ());
         });
 
         Ok(info)

@@ -1,10 +1,16 @@
 mod engine;
 mod ide;
 mod pty;
+mod xcp_engine;
 
 use canx_core::{
     CanFrame, CanxProject, MeasurementState, NodeLogEvent, ReplayStatusEvent, SysVarDef,
-    SysVarValue, TopologyEdge, TopologyNode,
+    SysVarValue, TopologyEdge, TopologyNode, XcpCompareMode, XcpExperimentPanelConfig,
+    XcpSymbolKind, XcpSysVarBinding,
+};
+use canx_xcp::{
+    A2lSummary, CharacteristicValue, SeedKeyDllInfo, XcpLiveValue, XcpRecordingStatus,
+    XcpSessionStatus,
 };
 use canx_hal::{ChannelRuntimeStats, DetectedDevice, HardwareScanResult};
 use canx_mcp::start_mcp_server;
@@ -613,10 +619,15 @@ async fn pty_create(
     let cwd = state.engine.project_root.read().clone();
     let mcp_url = state.engine.mcp_url.read().clone();
     let pty = state.pty.clone();
-    tokio::task::spawn_blocking(move || pty.create(app, &cwd, &mcp_url, title, cols, rows))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    let app_for_pty = app.clone();
+    let info = tokio::task::spawn_blocking(move || {
+        pty.create(app_for_pty, &cwd, &mcp_url, title, cols, rows)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    let _ = app.emit("pty-changed", ());
+    Ok(info)
 }
 
 #[tauri::command]
@@ -657,12 +668,311 @@ async fn pty_resize(
 }
 
 #[tauri::command]
-async fn pty_close(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+async fn pty_close(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
     let pty = state.pty.clone();
     tokio::task::spawn_blocking(move || pty.close(&session_id))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("pty-changed", ());
+    Ok(())
+}
+
+// =========================================================================
+// XCP Calibration & Experiment Panel Commands (all async for non-blocking UI)
+// =========================================================================
+
+#[tauri::command]
+async fn xcp_load_a2l(
+    state: State<'_, AppState>,
+    node_id: String,
+    path: String,
+    apply_xcp_params: Option<bool>,
+) -> Result<A2lSummary, String> {
+    let eng = state.engine.clone();
+    let apply = apply_xcp_params.unwrap_or(true);
+    tokio::task::spawn_blocking(move || eng.xcp_load_a2l(&node_id, &path, apply))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xcp_load_hex(
+    state: State<'_, AppState>,
+    node_id: String,
+    path: String,
+) -> Result<XcpSessionStatus, String> {
+    let eng = state.engine.clone();
+    tokio::task::spawn_blocking(move || eng.xcp_load_hex(&node_id, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xcp_save_hex(
+    state: State<'_, AppState>,
+    node_id: String,
+    path: String,
+) -> Result<usize, String> {
+    let eng = state.engine.clone();
+    tokio::task::spawn_blocking(move || eng.xcp_save_hex(&node_id, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xcp_inspect_seedkey_dll(
+    state: State<'_, AppState>,
+    node_id: String,
+    path: String,
+) -> Result<SeedKeyDllInfo, String> {
+    let eng = state.engine.clone();
+    tokio::task::spawn_blocking(move || eng.xcp_inspect_seedkey_dll(&node_id, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xcp_get_status(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_get_status(&node_id)
+}
+
+#[tauri::command]
+async fn xcp_list_statuses(state: State<'_, AppState>) -> Result<Vec<XcpSessionStatus>, String> {
+    Ok(state.engine.xcp_list_statuses())
+}
+
+#[tauri::command]
+async fn xcp_search_symbols(
+    state: State<'_, AppState>,
+    node_id: String,
+    query: String,
+    kind: Option<String>,
+    group: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let (total, items) = state.engine.xcp_search_symbols(
+        &node_id,
+        &query,
+        kind.as_deref(),
+        group.as_deref(),
+        offset.unwrap_or(0),
+        limit.unwrap_or(80),
+    )?;
+    Ok(json!({ "total": total, "items": items }))
+}
+
+#[tauri::command]
+async fn xcp_get_live_values(
+    state: State<'_, AppState>,
+    node_id: String,
+    symbols: Option<Vec<String>>,
+) -> Result<Vec<XcpLiveValue>, String> {
+    state.engine.xcp_get_live_values(&node_id, symbols)
+}
+
+#[tauri::command]
+async fn xcp_query_scope(
+    state: State<'_, AppState>,
+    node_id: String,
+    symbols: Vec<String>,
+    t_start: Option<f64>,
+    t_end: Option<f64>,
+    max_points: Option<usize>,
+) -> Result<Vec<ScopeSeriesWindow>, String> {
+    state
+        .engine
+        .xcp_query_scope(&node_id, &symbols, t_start, t_end, max_points.unwrap_or(800))
+}
+
+#[tauri::command]
+async fn xcp_connect(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_connect(&node_id).await
+}
+
+#[tauri::command]
+async fn xcp_disconnect(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_disconnect(&node_id).await
+}
+
+#[tauri::command]
+async fn xcp_unlock(
+    state: State<'_, AppState>,
+    node_id: String,
+    resource: u8,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_unlock(&node_id, resource).await
+}
+
+#[tauri::command]
+async fn xcp_switch_page(
+    state: State<'_, AppState>,
+    node_id: String,
+    page: String,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_switch_page(&node_id, &page).await
+}
+
+#[tauri::command]
+async fn xcp_start_daq(
+    state: State<'_, AppState>,
+    node_id: String,
+    symbols: Option<Vec<String>>,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_start_daq(&node_id, symbols).await
+}
+
+#[tauri::command]
+async fn xcp_stop_daq(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_stop_daq(&node_id).await
+}
+
+#[tauri::command]
+async fn xcp_read_characteristic(
+    state: State<'_, AppState>,
+    node_id: String,
+    symbol: String,
+) -> Result<CharacteristicValue, String> {
+    state.engine.xcp_read_characteristic(&node_id, &symbol).await
+}
+
+#[tauri::command]
+async fn xcp_write_characteristic(
+    state: State<'_, AppState>,
+    node_id: String,
+    symbol: String,
+    value: CharacteristicValue,
+) -> Result<CharacteristicValue, String> {
+    state
+        .engine
+        .xcp_write_characteristic(&node_id, &symbol, value)
+        .await
+}
+
+#[tauri::command]
+async fn xcp_check_consistency(
+    state: State<'_, AppState>,
+    node_id: String,
+    mode: Option<XcpCompareMode>,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_check_consistency(&node_id, mode).await
+}
+
+#[tauri::command]
+async fn xcp_sync_hex_to_ecu(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_sync_hex_to_ecu(&node_id).await
+}
+
+#[tauri::command]
+async fn xcp_sync_ecu_to_panel(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<XcpSessionStatus, String> {
+    state.engine.xcp_sync_ecu_to_panel(&node_id).await
+}
+
+#[tauri::command]
+async fn xcp_raw_cto(
+    state: State<'_, AppState>,
+    node_id: String,
+    bytes: Vec<u8>,
+) -> Result<Value, String> {
+    let (resp, rtt_ms) = state.engine.xcp_raw_cto(&node_id, bytes).await?;
+    Ok(json!({ "response": resp, "rtt_ms": rtt_ms }))
+}
+
+#[tauri::command]
+async fn xcp_start_recording(
+    state: State<'_, AppState>,
+    node_id: String,
+    output_path: Option<String>,
+    symbols: Option<Vec<String>>,
+) -> Result<XcpRecordingStatus, String> {
+    state.engine.xcp_start_recording(&node_id, output_path, symbols)
+}
+
+#[tauri::command]
+async fn xcp_stop_recording(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<XcpRecordingStatus, String> {
+    state.engine.xcp_stop_recording(&node_id)
+}
+
+#[tauri::command]
+async fn xcp_bind_sysvar(
+    state: State<'_, AppState>,
+    node_id: String,
+    symbol: String,
+    symbol_kind: Option<XcpSymbolKind>,
+    sysvar_name: Option<String>,
+    group: Option<String>,
+) -> Result<XcpSysVarBinding, String> {
+    state
+        .engine
+        .xcp_bind_sysvar(&node_id, &symbol, symbol_kind, sysvar_name, group)
+}
+
+#[tauri::command]
+async fn xcp_unbind_sysvar(
+    state: State<'_, AppState>,
+    node_id: String,
+    symbol: Option<String>,
+    sysvar_name: Option<String>,
+) -> Result<Vec<String>, String> {
+    state
+        .engine
+        .xcp_unbind_sysvar(&node_id, symbol.as_deref(), sysvar_name.as_deref())
+}
+
+#[tauri::command]
+async fn xcp_edit_panel(
+    state: State<'_, AppState>,
+    node_id: String,
+    args: Value,
+) -> Result<XcpExperimentPanelConfig, String> {
+    state.engine.xcp_edit_panel(&node_id, args)
+}
+
+#[tauri::command]
+async fn xcp_export_config(
+    state: State<'_, AppState>,
+    node_id: String,
+    output_path: String,
+) -> Result<String, String> {
+    state.engine.xcp_export_config(&node_id, &output_path)
+}
+
+#[tauri::command]
+async fn xcp_import_config(
+    state: State<'_, AppState>,
+    node_id: String,
+    input_path: String,
+    mode: Option<String>,
+) -> Result<Value, String> {
+    state
+        .engine
+        .xcp_import_config(&node_id, &input_path, mode.as_deref().unwrap_or("replace"))
 }
 
 fn locate_repo_paths() -> (PathBuf, PathBuf) {
@@ -870,21 +1180,100 @@ pub fn run() {
                 }
             });
 
+            // Coalesce bursty TestStep events per node_id over a 60ms trailing window,
+            // flushing immediately whenever status or current_case_id changes.
             let app_handle_test = app.handle().clone();
             let eng_test = engine.clone();
             let mut rx_test = engine.test_run_events.subscribe();
             tauri::async_runtime::spawn(async move {
+                let mut pending: HashMap<String, canx_pybridge::TestRunSnapshot> = HashMap::new();
+                let mut last_meta: HashMap<String, (canx_pybridge::TestRunStatus, Option<String>)> =
+                    HashMap::new();
+                let sleep = tokio::time::sleep(Duration::from_millis(60));
+                tokio::pin!(sleep);
+                let mut timer_active = false;
                 loop {
-                    match rx_test.recv().await {
-                        Ok(snap) => {
-                            let _ = app_handle_test.emit("test-run-updated", &snap);
+                    tokio::select! {
+                        res = rx_test.recv() => {
+                            match res {
+                                Ok(snap) => {
+                                    let meta = (snap.status, snap.current_case_id.clone());
+                                    let changed = last_meta.get(&snap.node_id) != Some(&meta);
+                                    if changed {
+                                        pending.remove(&snap.node_id);
+                                        last_meta.insert(snap.node_id.clone(), meta);
+                                        let _ = app_handle_test.emit("test-run-updated", &snap);
+                                    } else {
+                                        pending.insert(snap.node_id.clone(), snap);
+                                        if !timer_active {
+                                            sleep
+                                                .as_mut()
+                                                .reset(tokio::time::Instant::now() + Duration::from_millis(60));
+                                            timer_active = true;
+                                        }
+                                    }
+                                }
+                                Err(RecvError::Lagged(n)) => {
+                                    tracing::warn!("test-run-updated broadcast lagged by {} msg(s); re-emitting latest snapshots", n);
+                                    pending.clear();
+                                    timer_active = false;
+                                    let snaps: Vec<_> = eng_test.test_runs.read().values().cloned().collect();
+                                    for snap in snaps {
+                                        last_meta.insert(
+                                            snap.node_id.clone(),
+                                            (snap.status, snap.current_case_id.clone()),
+                                        );
+                                        let _ = app_handle_test.emit("test-run-updated", &snap);
+                                    }
+                                }
+                                Err(RecvError::Closed) => {
+                                    for (_, snap) in pending.drain() {
+                                        let _ = app_handle_test.emit("test-run-updated", &snap);
+                                    }
+                                    break;
+                                }
+                            }
                         }
-                        Err(RecvError::Lagged(n)) => {
-                            tracing::warn!("test-run-updated broadcast lagged by {} msg(s); re-emitting latest snapshots", n);
-                            let snaps: Vec<_> = eng_test.test_runs.read().values().cloned().collect();
-                            for snap in snaps {
+                        _ = &mut sleep, if timer_active => {
+                            timer_active = false;
+                            for (_, snap) in pending.drain() {
+                                last_meta.insert(
+                                    snap.node_id.clone(),
+                                    (snap.status, snap.current_case_id.clone()),
+                                );
                                 let _ = app_handle_test.emit("test-run-updated", &snap);
                             }
+                        }
+                    }
+                }
+            });
+
+            // Coalesce bursty XCP status updates (60ms trailing window) across config & experiment windows
+            let app_handle_xcp = app.handle().clone();
+            let mut rx_xcp = engine.xcp_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx_xcp.recv().await {
+                        Ok(nid) => {
+                            let _ = app_handle_xcp.emit("xcp-updated", &nid);
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let mut last_nid: Option<String> = None;
+                            loop {
+                                match rx_xcp.try_recv() {
+                                    Ok(n) => last_nid = Some(n),
+                                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                        last_nid = Some(String::new());
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if let Some(n) = last_nid {
+                                let _ = app_handle_xcp.emit("xcp-updated", &n);
+                            }
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("xcp-updated broadcast lagged by {} msg(s); emitting catch-up", n);
+                            let _ = app_handle_xcp.emit("xcp-updated", "");
                         }
                         Err(RecvError::Closed) => break,
                     }
@@ -960,6 +1349,34 @@ pub fn run() {
             pty_write,
             pty_resize,
             pty_close,
+            xcp_load_a2l,
+            xcp_load_hex,
+            xcp_save_hex,
+            xcp_inspect_seedkey_dll,
+            xcp_get_status,
+            xcp_list_statuses,
+            xcp_search_symbols,
+            xcp_get_live_values,
+            xcp_query_scope,
+            xcp_connect,
+            xcp_disconnect,
+            xcp_unlock,
+            xcp_switch_page,
+            xcp_start_daq,
+            xcp_stop_daq,
+            xcp_read_characteristic,
+            xcp_write_characteristic,
+            xcp_check_consistency,
+            xcp_sync_hex_to_ecu,
+            xcp_sync_ecu_to_panel,
+            xcp_raw_cto,
+            xcp_start_recording,
+            xcp_stop_recording,
+            xcp_bind_sysvar,
+            xcp_unbind_sysvar,
+            xcp_edit_panel,
+            xcp_export_config,
+            xcp_import_config,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CanX application");

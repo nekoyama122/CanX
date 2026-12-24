@@ -109,6 +109,26 @@ function formatValue(v: number | null | undefined): string {
   return v.toFixed(3);
 }
 
+function formatDeltaTime(dtSec: number, opts?: { signed?: boolean; compact?: boolean }): string {
+  const sign = opts?.signed ? (dtSec >= 0 ? "+" : "-") : "";
+  const abs = Math.abs(dtSec);
+  if (abs < 1e-6) return `${sign}0.00 ms`;
+  if (abs < 1e-3) return `${sign}${(abs * 1e6).toFixed(1)} µs`;
+  if (abs < 1.0) {
+    const msStr = `${sign}${(abs * 1000).toFixed(2)} ms`;
+    return opts?.compact ? msStr : `${msStr} (${sign}${abs.toFixed(4)} s)`;
+  }
+  const sStr = `${sign}${abs.toFixed(4)} s`;
+  return opts?.compact ? sStr : `${sStr} (${(abs * 1000).toFixed(1)} ms)`;
+}
+
+function formatFreq(absDtSec: number): string {
+  if (absDtSec <= 1e-7) return "∞ Hz";
+  const hz = 1 / absDtSec;
+  if (hz >= 1000) return `${(hz / 1000).toFixed(2)} kHz`;
+  return `${hz.toFixed(2)} Hz`;
+}
+
 function computeFitRange(dMin: number, dMax: number): YRange {
   if (!Number.isFinite(dMin) || !Number.isFinite(dMax)) {
     return { yMin: 0, yMax: 100 };
@@ -313,6 +333,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     x: number;
     y: number;
   } | null>(null);
+  const colorPopoverRef = useRef<HTMLDivElement | null>(null);
 
   // Monotonic per-signal Y-axis ranges (only expands automatically; shrinks ONLY on Fit Y or manual zoom)
   const yRangesRef = useRef<Map<string, YRange>>(new Map());
@@ -332,6 +353,8 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   const pendingHoverEvRef = useRef<{ clientX: number; clientY: number } | null>(null);
 
   const [plotViewport, setPlotViewport] = useState({ width: 640, height: 360 });
+  const plotViewportWidthRef = useRef(640);
+  plotViewportWidthRef.current = plotViewport.width;
   const latestGlobalTRef = useRef<number>(0);
 
   const plotGeomRef = useRef<{
@@ -403,6 +426,19 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     return () => ro.disconnect();
   }, [visibleBindings.length, layoutMode]);
 
+  // Global mousedown outside-click close for color picker popover
+  useEffect(() => {
+    if (!colorPickerState) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && colorPopoverRef.current?.contains(target)) return;
+      if (target?.closest("[data-scope-color-trigger='true']")) return;
+      setColorPickerState(null);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    return () => window.removeEventListener("mousedown", onMouseDown);
+  }, [colorPickerState]);
+
   // Fetch waveform series with stale-response drop and result-signature deduplication
   const fetchSeries = useCallback(
     async (keys: string[], rangeOverride: { minT: number; maxT: number } | null, winSec: number) => {
@@ -423,7 +459,12 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
         tStart = Math.max(0, latestGlobalTRef.current - winSec - 2);
       }
 
-      let res = await api.queryScope(keys, tStart, tEnd, 2000);
+      const maxPts =
+        winSec > 0
+          ? Math.min(2000, Math.max(1500, Math.round(plotViewportWidthRef.current * 2)))
+          : 2000;
+
+      let res = await api.queryScope(keys, tStart, tEnd, maxPts);
       if (seq !== fetchSeqRef.current) return;
 
       const calcMaxT = (arr: ScopeSeriesWindow[]) => {
@@ -446,7 +487,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
 
       // Detect actual measurement restart / replay wrap (global max timestamp jumped backwards)
       if (!rangeOverride && tStart != null && (!any || maxT < tStart)) {
-        res = await api.queryScope(keys, undefined, undefined, 2000);
+        res = await api.queryScope(keys, undefined, undefined, maxPts);
         if (seq !== fetchSeqRef.current) return;
         ({ maxT, any } = calcMaxT(res));
       }
@@ -886,15 +927,20 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       const leftX = Math.max(PAD_L, Math.min(x1, x2));
       const rightX = Math.min(PAD_L + plotW, Math.max(x1, x2));
       if (rightX > leftX) {
-        ctx.fillStyle = "rgba(0, 95, 184, 0.10)";
+        ctx.fillStyle = "rgba(0, 95, 184, 0.11)";
         ctx.fillRect(leftX, 2, rightX - leftX, h - 4);
-        if (rightX - leftX > 76) {
+        // Only draw centered Δt in top bar when wide enough not to collide with C1/C2 handle pills
+        if (rightX - leftX > 180) {
           const dt = Math.abs(cursor2T - cursor1T);
           ctx.fillStyle = "#004c94";
           ctx.font = "600 10px Consolas, monospace";
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
-          ctx.fillText(`Δt = ${dt.toFixed(4)}s`, (leftX + rightX) / 2, h / 2);
+          ctx.fillText(
+            `Δt = ${formatDeltaTime(dt, { compact: true })}`,
+            (leftX + rightX) / 2,
+            h / 2
+          );
         }
       }
     }
@@ -1023,11 +1069,12 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       ctx.stroke();
 
       // 2. Actual received message arrival dots (rendered in BOTH Step and Linear modes!)
-      // Uses deterministic absolute time-slot thinning when very dense so past dots NEVER flicker!
+      // Batched into 1-2 Canvas draw calls; skips halo pass when >180 points for low-spec speed.
       if (showPoints) {
         const inView = pts.filter((p) => p.t_sec >= minT && p.t_sec <= maxT);
         if (inView.length > 0) {
           const sparse = inView.length <= 90;
+          const drawHalo = inView.length <= 180;
           const radius = sparse ? (isSelected ? 3.1 : 2.7) : isSelected ? 2.5 : 2.1;
           const useTimeThinning = inView.length > 420;
           const dotSlotSec = useTimeThinning
@@ -1035,6 +1082,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
             : 0;
           let lastSlot = -Infinity;
 
+          const drawnCoords: Array<{ x: number; y: number }> = [];
           for (let i = 0; i < inView.length; i++) {
             const p = inView[i];
             if (useTimeThinning && i < inView.length - 1) {
@@ -1042,17 +1090,28 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
               if (slot === lastSlot) continue;
               lastSlot = slot;
             }
-            const x = toX(p.t_sec);
-            const y = toY(p.value);
+            drawnCoords.push({ x: toX(p.t_sec), y: toY(p.value) });
+          }
 
-            // White crisp halo + solid color core for crystal-clear point readability
-            ctx.beginPath();
-            ctx.arc(x, y, radius + 0.9, 0, Math.PI * 2);
-            ctx.fillStyle = "#ffffff";
-            ctx.fill();
+          if (drawnCoords.length > 0) {
+            if (drawHalo) {
+              const haloR = radius + 0.9;
+              ctx.beginPath();
+              for (let i = 0; i < drawnCoords.length; i++) {
+                const { x, y } = drawnCoords[i];
+                ctx.moveTo(x + haloR, y);
+                ctx.arc(x, y, haloR, 0, Math.PI * 2);
+              }
+              ctx.fillStyle = "#ffffff";
+              ctx.fill();
+            }
 
             ctx.beginPath();
-            ctx.arc(x, y, radius, 0, Math.PI * 2);
+            for (let i = 0; i < drawnCoords.length; i++) {
+              const { x, y } = drawnCoords[i];
+              ctx.moveTo(x + radius, y);
+              ctx.arc(x, y, radius, 0, Math.PI * 2);
+            }
             ctx.fillStyle = color;
             ctx.fill();
           }
@@ -1251,7 +1310,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
         if (tVal == null || tVal < minT || tVal > maxT) return;
         const x = PAD_L + ((tVal - minT) / spanT) * plotW;
         const isActive = activeCursor === id;
-        const isHot = hoveredCursor === id || draggingCursor === id;
+        const isHot = draggingCursor === id;
 
         ctx.save();
         ctx.strokeStyle = color;
@@ -1315,6 +1374,82 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
 
       drawCursorLine("c1", cursor1T, "#005fb8", "C1");
       drawCursorLine("c2", cursor2T, "#b86200", "C2");
+
+      // Draw crisp oscilloscope-style horizontal Δt dimension arrow + badge right between C1 & C2!
+      if (cursor1T != null && cursor2T != null && panes.length > 0) {
+        const rawX1 = PAD_L + ((cursor1T - minT) / spanT) * plotW;
+        const rawX2 = PAD_L + ((cursor2T - minT) / spanT) * plotW;
+        const leftX = Math.max(PAD_L, Math.min(rawX1, rawX2));
+        const rightX = Math.min(PAD_L + plotW, Math.max(rawX1, rawX2));
+        const bothVisible = rightX >= PAD_L && leftX <= PAD_L + plotW;
+
+        if (bothVisible) {
+          const absDt = Math.abs(cursor2T - cursor1T);
+          const dimY = panes[0].plotTop + 13;
+          const spanPx = Math.max(0, rightX - leftX);
+          const dtLabel = `Δt = ${formatDeltaTime(absDt, { compact: true })} (${formatFreq(absDt)})`;
+
+          ctx.save();
+          ctx.strokeStyle = "#005fb8";
+          ctx.fillStyle = "#005fb8";
+          ctx.lineWidth = 1.4;
+
+          // Dimension line & arrowheads between C1 and C2
+          if (spanPx >= 4) {
+            ctx.beginPath();
+            ctx.moveTo(leftX, dimY);
+            ctx.lineTo(rightX, dimY);
+            ctx.stroke();
+
+            if (spanPx >= 18) {
+              // Left arrowhead ◄
+              ctx.beginPath();
+              ctx.moveTo(leftX, dimY);
+              ctx.lineTo(leftX + 6, dimY - 3.5);
+              ctx.lineTo(leftX + 6, dimY + 3.5);
+              ctx.closePath();
+              ctx.fill();
+
+              // Right arrowhead ►
+              ctx.beginPath();
+              ctx.moveTo(rightX, dimY);
+              ctx.lineTo(rightX - 6, dimY - 3.5);
+              ctx.lineTo(rightX - 6, dimY + 3.5);
+              ctx.closePath();
+              ctx.fill();
+            }
+          }
+
+          // Floating Δt readout pill (centered inside span if wide enough, otherwise placed neatly beside it)
+          ctx.font = "bold 10.5px Consolas, monospace";
+          const tw = ctx.measureText(dtLabel).width;
+          const pillW = tw + 12;
+          const pillH = 18;
+          let pillX: number;
+          if (spanPx >= pillW + 20) {
+            pillX = (leftX + rightX - pillW) / 2;
+          } else if (rightX + 8 + pillW <= PAD_L + plotW) {
+            pillX = rightX + 8;
+          } else {
+            pillX = Math.max(PAD_L + 4, leftX - pillW - 8);
+          }
+          const pillY = dimY - pillH / 2;
+
+          ctx.fillStyle = "rgba(236, 245, 255, 0.96)";
+          ctx.strokeStyle = "#005fb8";
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, pillW, pillH, 3);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = "#00478a";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(dtLabel, pillX + pillW / 2, dimY + 0.5);
+          ctx.restore();
+        }
+      }
     }
   }, [
     plotViewport.width,
@@ -1332,11 +1467,10 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     cursor1T,
     cursor2T,
     activeCursor,
-    hoveredCursor,
     draggingCursor,
   ]);
 
-  // --- CANVAS 2B: Lightweight Hover Crosshair & Tooltip Overlay (NEVER redraws main waveform canvas!) ---
+  // --- CANVAS 2B: Lightweight Hover Crosshair, Cursor Hover Highlight & Tooltip Overlay (NEVER redraws main waveform canvas!) ---
   useEffect(() => {
     const canvas = overlayCanvasRef.current;
     if (!canvas) return;
@@ -1346,10 +1480,27 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     const ctx = ensureCanvasSize(canvas, w, h, dpr, 100);
     if (!ctx) return;
 
-    if (!hoverInfo || draggingCursor || isPanning) return;
     const { plotW, panes } = paneMetrics;
+    const { minT, maxT, spanT } = timeDomain;
+
+    // Draw hovered cursor highlight on lightweight overlay instead of redrawing main canvas
+    if (cursorMode && hoveredCursor && hoveredCursor !== draggingCursor) {
+      const tVal = hoveredCursor === "c1" ? cursor1T : cursor2T;
+      if (tVal != null && tVal >= minT && tVal <= maxT) {
+        const cx = PAD_L + ((tVal - minT) / spanT) * plotW;
+        ctx.save();
+        ctx.strokeStyle = hoveredCursor === "c1" ? "#005fb8" : "#b86200";
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(cx, 0);
+        ctx.lineTo(cx, h);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    if (!hoverInfo || draggingCursor || isPanning) return;
     if (panes.length === 0) return;
-    const { minT, spanT } = timeDomain;
     const hx = hoverInfo.x;
     if (hx < PAD_L || hx > PAD_L + plotW) return;
 
@@ -1393,7 +1544,14 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
           const th = 19;
           const tx =
             px + 10 + tw < PAD_L + plotW ? px + 10 : Math.max(PAD_L + 4, px - tw - 10);
-          const ty = Math.max(targetPane.plotTop + 2, py - th - 6);
+          // Flip tooltip below py when near top edge or Δt cursor dimension pill
+          const ty =
+            py - th - 6 < targetPane.plotTop + 24
+              ? Math.min(
+                  targetPane.plotTop + targetPane.plotHeight - th - 2,
+                  Math.max(targetPane.plotTop + 24, py + 12)
+                )
+              : py - th - 6;
 
           ctx.fillStyle = "rgba(17, 24, 39, 0.88)";
           ctx.beginPath();
@@ -1408,7 +1566,18 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       }
     }
     ctx.restore();
-  }, [plotViewport.width, paneMetrics, timeDomain, hoverInfo, draggingCursor, isPanning]);
+  }, [
+    plotViewport.width,
+    paneMetrics,
+    timeDomain,
+    hoverInfo,
+    draggingCursor,
+    isPanning,
+    cursorMode,
+    hoveredCursor,
+    cursor1T,
+    cursor2T,
+  ]);
 
   // --- CANVAS 3: Sticky Synchronized Bottom X-Axis Time Ruler ---
   useEffect(() => {
@@ -1822,7 +1991,8 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     window.addEventListener("mouseup", onUp);
   };
 
-  const deltaT = cursor1T != null && cursor2T != null ? Math.abs(cursor2T - cursor1T) : null;
+  const signedDeltaT = cursor1T != null && cursor2T != null ? cursor2T - cursor1T : null;
+  const deltaT = signedDeltaT != null ? Math.abs(signedDeltaT) : null;
 
   const mainCanvasCursorStyle = draggingCursor || hoveredCursor
     ? "ew-resize"
@@ -2078,6 +2248,55 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
           }}
           title="在此区域右击鼠标可弹出 DBC 信号搜索窗口"
         >
+          {/* Dedicated Cursor Timing & Delta-T Measurement Card (shown when Cursors enabled) */}
+          {cursorMode && (
+            <div className="scope-cursor-summary">
+              <div className="scope-cursor-row">
+                <button
+                  className={`scope-cursor-chip ${activeCursor === "c1" ? "active-c1" : ""}`}
+                  title="点击选中 C1（若超出当前时间窗将自动拉回）"
+                  onClick={() => {
+                    setActiveCursor("c1");
+                    if (cursor1T == null || cursor1T < timeDomain.minT || cursor1T > timeDomain.maxT) {
+                      setCursor1T(timeDomain.minT + timeDomain.spanT * 0.3);
+                    }
+                  }}
+                >
+                  <span className="dot" style={{ background: "#005fb8" }} />
+                  C1: {cursor1T != null ? `${cursor1T.toFixed(4)}s` : "—"}
+                </button>
+                <button
+                  className={`scope-cursor-chip ${activeCursor === "c2" ? "active-c2" : ""}`}
+                  title="点击选中 C2（若超出当前时间窗将自动拉回）"
+                  onClick={() => {
+                    setActiveCursor("c2");
+                    if (cursor2T == null || cursor2T < timeDomain.minT || cursor2T > timeDomain.maxT) {
+                      setCursor2T(timeDomain.minT + timeDomain.spanT * 0.7);
+                    }
+                  }}
+                >
+                  <span className="dot" style={{ background: "#b86200" }} />
+                  C2: {cursor2T != null ? `${cursor2T.toFixed(4)}s` : "—"}
+                </button>
+              </div>
+              <div className="scope-cursor-delta">
+                <span>
+                  Δt:{" "}
+                  <b>
+                    {signedDeltaT != null
+                      ? formatDeltaTime(signedDeltaT, { signed: true })
+                      : "—"}
+                  </b>
+                </span>
+                {deltaT != null && (
+                  <span className="pill pill-blue" style={{ fontFamily: "var(--font-mono)" }}>
+                    {formatFreq(deltaT)}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="table-wrap" style={{ border: "none", flex: 1 }}>
             <table className="data-table">
               <thead>
@@ -2149,11 +2368,14 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
                               }
                             />
                             <span
+                              data-scope-color-trigger="true"
                               title="点击修改波形颜色"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 const r = (e.target as HTMLElement).getBoundingClientRect();
-                                setColorPickerState({ key: b.key, x: r.left, y: r.bottom + 4 });
+                                setColorPickerState((prev) =>
+                                  prev?.key === b.key ? null : { key: b.key, x: r.left, y: r.bottom + 4 }
+                                );
                               }}
                               style={{
                                 width: 10,
@@ -2422,8 +2644,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
               </span>
               {deltaT != null && (
                 <span>
-                  Δt: <b>{deltaT.toFixed(4)}s</b> (
-                  {deltaT > 1e-6 ? `${(1 / deltaT).toFixed(2)} Hz` : "∞ Hz"})
+                  Δt: <b>{formatDeltaTime(deltaT)}</b> ({formatFreq(deltaT)})
                 </span>
               )}
             </>
@@ -2441,13 +2662,17 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
         </span>
       </div>
 
-      {/* Inline Color Picker Popover */}
+      {/* Inline Color Picker Popover (clamped above .ind-statusbar, outside-click closes) */}
       {colorPickerState && (
         <div
+          ref={colorPopoverRef}
           className="scope-color-popover"
           style={{
-            left: Math.min(colorPickerState.x, window.innerWidth - 150),
-            top: Math.min(colorPickerState.y, window.innerHeight - 60),
+            left: Math.max(8, Math.min(colorPickerState.x, window.innerWidth - 154)),
+            top:
+              colorPickerState.y + 62 > window.innerHeight - 28
+                ? Math.max(8, colorPickerState.y - 78)
+                : Math.max(8, Math.min(colorPickerState.y, window.innerHeight - 88)),
           }}
           onClick={(e) => e.stopPropagation()}
         >

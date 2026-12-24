@@ -18,6 +18,9 @@ import type {
   DbcDetailSignal,
 } from "../../types/canx";
 
+const CANDB_SIG_ROW_H = 21;
+const CANDB_SIG_OVERSCAN = 15;
+
 interface DbcViewerPanelProps {
   busId?: string;
   dbcPath?: string;
@@ -293,6 +296,36 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
   });
 
   const initializedRef = useRef(false);
+  const tablePaneRef = useRef<HTMLDivElement | null>(null);
+  const tableScrollRafRef = useRef<number | null>(null);
+  const [tableScrollTop, setTableScrollTop] = useState(0);
+  const [tableViewportH, setTableViewportH] = useState(520);
+
+  useEffect(() => {
+    const el = tablePaneRef.current;
+    if (!el) return;
+    const syncH = () => {
+      const h = Math.max(160, el.clientHeight);
+      setTableViewportH((prev) => (prev === h ? prev : h));
+    };
+    syncH();
+    const ro = new ResizeObserver(syncH);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (tableScrollRafRef.current !== null) {
+        cancelAnimationFrame(tableScrollRafRef.current);
+        tableScrollRafRef.current = null;
+      }
+    };
+  }, [data]);
+
+  useEffect(() => {
+    if (tablePaneRef.current) {
+      tablePaneRef.current.scrollTop = 0;
+    }
+    setTableScrollTop(0);
+  }, [selection, search, sortCol, sortDir]);
 
   const loadDbc = useCallback(
     async (targetPath: string, resetSelection = false) => {
@@ -924,6 +957,25 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
     if (activeView.kind === "networks") return `1 Network`;
     return "0 Items";
   }, [activeView, sortedSignalRows.length, sortedMessageRows.length]);
+
+  const useSigVirtual = activeView.kind === "signals" && sortedSignalRows.length > 150;
+  const maxSigIdx = Math.max(0, sortedSignalRows.length - 1);
+  const sigVirtStart = useSigVirtual
+    ? Math.max(0, Math.min(maxSigIdx, Math.floor(tableScrollTop / CANDB_SIG_ROW_H) - CANDB_SIG_OVERSCAN))
+    : 0;
+  const sigVirtEnd = useSigVirtual
+    ? Math.min(
+        sortedSignalRows.length,
+        Math.ceil((tableScrollTop + tableViewportH) / CANDB_SIG_ROW_H) + CANDB_SIG_OVERSCAN
+      )
+    : sortedSignalRows.length;
+  const visibleSignalRows = useSigVirtual
+    ? sortedSignalRows.slice(sigVirtStart, sigVirtEnd)
+    : sortedSignalRows;
+  const sigTopPad = useSigVirtual ? sigVirtStart * CANDB_SIG_ROW_H : 0;
+  const sigBottomPad = useSigVirtual
+    ? Math.max(0, (sortedSignalRows.length - sigVirtEnd) * CANDB_SIG_ROW_H)
+    : 0;
 
   const showBottomDrawer = showBitLayout || showInspector;
 
@@ -1586,7 +1638,19 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
           {/* Right Detail Area (Table + Optional Bottom Bit Layout / Inspector) */}
           <div className="candb-right-col">
-            <div className="candb-table-pane">
+            <div
+              ref={tablePaneRef}
+              className="candb-table-pane"
+              onScroll={(ev) => {
+                const el = ev.currentTarget;
+                if (tableScrollRafRef.current === null) {
+                  tableScrollRafRef.current = requestAnimationFrame(() => {
+                    tableScrollRafRef.current = null;
+                    setTableScrollTop(el.scrollTop);
+                  });
+                }
+              }}
+            >
               {activeView.kind === "signals" && (
                 <table className="candb-table">
                   <thead>
@@ -1631,42 +1695,54 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                         </td>
                       </tr>
                     ) : (
-                      sortedSignalRows.map((row) => {
-                        const s = row.signal;
-                        const isSel = selectedRowKey === row.key;
-                        return (
-                          <tr
-                            key={row.key}
-                            className={isSel ? "selected" : undefined}
-                            onClick={() => setSelectedRowKey(row.key)}
-                            onDoubleClick={() => setShowInspector(true)}
-                          >
-                            <td className="candb-name-cell" title={s.name}>
-                              <IconSignal />
-                              <span>{s.name}</span>
-                            </td>
-                            <td title={row.message.name}>{row.message.name}</td>
-                            <td>{s.multiplexer_label}</td>
-                            <td className="candb-num">{s.start_bit}</td>
-                            <td className="candb-num candb-blue">{s.length}</td>
-                            <td className="candb-blue">{formatByteOrder(s.byte_order)}</td>
-                            <td className="candb-blue">{formatValueType(s.value_type)}</td>
-                            <td className="candb-num candb-blue">{formatNum(s.initial_value)}</td>
-                            <td className="candb-num candb-blue">{formatNum(s.factor)}</td>
-                            <td className="candb-num candb-blue">{formatNum(s.offset)}</td>
-                            <td className="candb-num candb-blue">{formatNum(s.min)}</td>
-                            <td className="candb-num candb-blue">{formatNum(s.max)}</td>
-                            <td>{s.unit}</td>
-                            <td title={formatValueTableSummary(s.value_table)}>
-                              {formatValueTableSummary(s.value_table)}
-                            </td>
-                            <td title={s.receivers.join(", ")}>
-                              {s.receivers.filter((r) => r !== "Vector__XXX").join(", ")}
-                            </td>
-                            <td title={s.comment}>{s.comment}</td>
+                      <>
+                        {sigTopPad > 0 && (
+                          <tr aria-hidden="true" style={{ height: sigTopPad }}>
+                            <td colSpan={16} style={{ padding: 0, border: 0 }} />
                           </tr>
-                        );
-                      })
+                        )}
+                        {visibleSignalRows.map((row) => {
+                          const s = row.signal;
+                          const isSel = selectedRowKey === row.key;
+                          return (
+                            <tr
+                              key={row.key}
+                              className={isSel ? "selected" : undefined}
+                              onClick={() => setSelectedRowKey(row.key)}
+                              onDoubleClick={() => setShowInspector(true)}
+                            >
+                              <td className="candb-name-cell" title={s.name}>
+                                <IconSignal />
+                                <span>{s.name}</span>
+                              </td>
+                              <td title={row.message.name}>{row.message.name}</td>
+                              <td>{s.multiplexer_label}</td>
+                              <td className="candb-num">{s.start_bit}</td>
+                              <td className="candb-num candb-blue">{s.length}</td>
+                              <td className="candb-blue">{formatByteOrder(s.byte_order)}</td>
+                              <td className="candb-blue">{formatValueType(s.value_type)}</td>
+                              <td className="candb-num candb-blue">{formatNum(s.initial_value)}</td>
+                              <td className="candb-num candb-blue">{formatNum(s.factor)}</td>
+                              <td className="candb-num candb-blue">{formatNum(s.offset)}</td>
+                              <td className="candb-num candb-blue">{formatNum(s.min)}</td>
+                              <td className="candb-num candb-blue">{formatNum(s.max)}</td>
+                              <td>{s.unit}</td>
+                              <td title={formatValueTableSummary(s.value_table)}>
+                                {formatValueTableSummary(s.value_table)}
+                              </td>
+                              <td title={s.receivers.join(", ")}>
+                                {s.receivers.filter((r) => r !== "Vector__XXX").join(", ")}
+                              </td>
+                              <td title={s.comment}>{s.comment}</td>
+                            </tr>
+                          );
+                        })}
+                        {sigBottomPad > 0 && (
+                          <tr aria-hidden="true" style={{ height: sigBottomPad }}>
+                            <td colSpan={16} style={{ padding: 0, border: 0 }} />
+                          </tr>
+                        )}
+                      </>
                     )}
                   </tbody>
                 </table>

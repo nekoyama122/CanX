@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 use axum::{
     extract::State,
     http::StatusCode,
@@ -62,6 +63,19 @@ pub trait McpBackend: Send + Sync + 'static {
         stop_on_fail: Option<bool>,
     ) -> BoxFuture<'_, Result<Value, String>>;
     fn is_safe_mode_unlocked(&self) -> bool;
+
+    // --- XCP Calibration & Experiment Panel MCP Interface ---
+    fn xcp_list_sessions(&self) -> Value {
+        json!([])
+    }
+    fn xcp_dispatch(
+        &self,
+        _tool_name: &str,
+        _args: Value,
+        _allow_real_hw: bool,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("XCP MCP backend not implemented".to_string()) })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +171,12 @@ async fn handle_mcp_rpc(
                     "name": "Global System Variables",
                     "mimeType": "application/json",
                     "description": "Live global SysVars shared across all nodes and scripts"
+                },
+                {
+                    "uri": "canx://xcp/sessions",
+                    "name": "XCP Master Sessions",
+                    "mimeType": "application/json",
+                    "description": "Active XCP Master nodes, connection status, A2L/HEX info, load telemetry, HEX/ECU consistency state, and MDF4 recording status"
                 }
             ]
         })),
@@ -166,6 +186,7 @@ async fn handle_mcp_rpc(
                 "canx://project/topology" => backend.get_topology_json(),
                 "canx://project/dbc" => backend.get_dbc_summary(None),
                 "canx://runtime/sysvars" => backend.get_sysvars_json(),
+                "canx://xcp/sessions" => backend.xcp_list_sessions(),
                 _ => return (
                     StatusCode::OK,
                     Json(JsonRpcResponse {
@@ -319,6 +340,9 @@ async fn dispatch_tool_call(
             let stop_on_fail = args.get("stop_on_fail").and_then(|v| v.as_bool());
             backend.run_automation(node_id, case_ids, stop_on_fail).await
         }
+        xcp_tool if xcp_tool.starts_with("xcp_") => {
+            backend.xcp_dispatch(xcp_tool, args, allow_real).await
+        }
         _ => Err(format!("Unknown tool: {}", name)),
     };
 
@@ -351,7 +375,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["ecu_node", "automation_script", "custom_module", "can_bus", "can_channel", "trace", "oscilloscope", "log_replay"]
+                        "enum": ["ecu_node", "automation_script", "custom_module", "can_bus", "can_channel", "trace", "oscilloscope", "log_replay", "xcp_master"]
                     },
                     "name": { "type": "string", "description": "Display name of the module (e.g. 'OBC_Sim', 'Test_OverTemp')" },
                     "id": { "type": "string", "description": "Optional unique node ID (auto-generated if omitted)" },
@@ -592,6 +616,265 @@ fn mcp_tool_definitions() -> Value {
                     }
                 },
                 "required": ["node_id"]
+            }
+        },
+        {
+            "name": "xcp_get_status",
+            "description": "Get XCP Master session status (connection state, A2L/HEX info, Seed&Key DLL arch, real-time XCP bus load, HEX vs ECU consistency/diff list, calibration lock state, MDF4 recording status).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Optional XCP Master node_id; if omitted returns all XCP sessions." }
+                }
+            }
+        },
+        {
+            "name": "xcp_configure",
+            "description": "Configure an XCP Master node: load A2L, HEX, Seed&Key DLL (x64 or x86), and/or override XCP protocol parameters (CAN IDs, CAN-FD, CTO/DTO, byte order, DAQ/polling, compare mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "a2l_path": { "type": "string" },
+                    "hex_path": { "type": "string" },
+                    "seed_key_dll_path": { "type": "string" },
+                    "protocol": { "type": "object", "description": "Partial XcpProtocolConfig overrides" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "xcp_search_symbols",
+            "description": "Search A2L measurements and characteristics by substring/type/group.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "query": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["all", "measurement", "characteristic"] },
+                    "group": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "xcp_connect",
+            "description": "Connect, disconnect, unlock Seed&Key, or switch WP/RP page on an XCP Master node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["connect", "disconnect", "unlock", "switch_page"] },
+                    "resource": { "type": "integer", "description": "Resource mask for unlock (1=CAL_PAG, 4=DAQ)" },
+                    "page": { "type": "string", "enum": ["wp", "rp"] }
+                },
+                "required": ["node_id", "action"]
+            }
+        },
+        {
+            "name": "xcp_daq_control",
+            "description": "Start or stop XCP DAQ/Polling acquisition for panel measurements (or explicit symbol list).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["start", "stop"] },
+                    "symbols": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["node_id", "action"]
+            }
+        },
+        {
+            "name": "xcp_read_measurement",
+            "description": "Read live physical/raw/enum values of one or more XCP measurements (or on-demand upload if not running DAQ).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "symbols": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "xcp_read_characteristic",
+            "description": "Read a calibration characteristic (VALUE, VAL_BLK, CURVE, MAP, ASCII) from ECU or Working/Reference HEX.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "symbol": { "type": "string" }
+                },
+                "required": ["node_id", "symbol"]
+            }
+        },
+        {
+            "name": "xcp_write_characteristic",
+            "description": "Online calibrate a characteristic (VALUE scalar, VAL_BLK array, CURVE, MAP, ASCII). Enforces HEX/ECU consistency lock and Safe Mode on real HW.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "symbol": { "type": "string" },
+                    "value": { "description": "Scalar number OR structured CharacteristicValue JSON ({kind:'scalar'|'array'|'curve'|'map'|'ascii', ...})" }
+                },
+                "required": ["node_id", "symbol", "value"]
+            }
+        },
+        {
+            "name": "xcp_check_consistency",
+            "description": "Compare Working Page HEX calibration data against live ECU memory; locks calibration if any diff is found.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["panel_vars", "full_segment", "hybrid"] }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "xcp_sync_calibration",
+            "description": "Synchronize calibration data between HEX and ECU ('hex_to_ecu' or 'ecu_to_panel') to unlock calibration, or 'save_hex' to export modified Working Page HEX.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["hex_to_ecu", "ecu_to_panel", "save_hex"] },
+                    "output_path": { "type": "string", "description": "Required for save_hex" }
+                },
+                "required": ["node_id", "direction"]
+            }
+        },
+        {
+            "name": "xcp_raw_cto",
+            "description": "Send raw XCP Master CTO command bytes and return the ECU slave response bytes and RTT (ms) for low-level debugging.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "bytes": { "type": "array", "items": { "type": "integer" } }
+                },
+                "required": ["node_id", "bytes"]
+            }
+        },
+        {
+            "name": "xcp_recording_control",
+            "description": "Start or stop XCP MDF4 (.mf4) measurement recording.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["start", "stop"] },
+                    "output_path": { "type": "string" },
+                    "symbols": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["node_id", "action"]
+            }
+        },
+        {
+            "name": "xcp_panel_get",
+            "description": "Inspect the XCP Experiment Panel layout (Measure, Calibration, and YT Oscilloscope sub-windows and their signals).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "xcp_panel_edit",
+            "description": "Edit the XCP Experiment Panel: add/update/delete Measure, Calibration, or YT Oscilloscope sub-windows, add/remove variables in windows, or auto-optimize all window sizes and layout. Immediately updates open UI windows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["add_window", "update_window", "remove_window", "add_item", "update_item", "remove_item", "auto_layout", "replace_panel"] },
+                    "window_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["measure", "calibration", "oscilloscope"] },
+                    "title": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "w": { "type": "number" },
+                    "h": { "type": "number" },
+                    "minimized": { "type": "boolean" },
+                    "symbol": { "type": "string" },
+                    "symbols": { "type": "array", "items": { "type": "string" } },
+                    "acq_mode": { "type": "string", "enum": ["auto", "daq", "polling"] },
+                    "event_channel": { "type": "integer" },
+                    "prescaler": { "type": "integer" },
+                    "polling_period_ms": { "type": "integer" },
+                    "show_slider": { "type": "boolean" },
+                    "panel": { "type": "object", "description": "Full XcpExperimentPanelConfig when action is replace_panel" }
+                },
+                "required": ["node_id", "action"]
+            }
+        },
+        {
+            "name": "xcp_sysvar_bind",
+            "description": "Create a global System Variable linked to an XCP measurement (read-only live sync) or characteristic (bidirectional calibration sync).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "symbol": { "type": "string" },
+                    "symbol_kind": { "type": "string", "enum": ["measurement", "characteristic"] },
+                    "sysvar_name": { "type": "string", "description": "Optional custom SysVar name; defaults to 'XCP::<NodeName>::<Symbol>'" },
+                    "group": { "type": "string", "description": "Optional group; defaults to 'XCP/<NodeName>'" }
+                },
+                "required": ["node_id", "symbol"]
+            }
+        },
+        {
+            "name": "xcp_sysvar_unbind",
+            "description": "Delete an existing XCP-created global System Variable and remove its XCP binding.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "symbol": { "type": "string" },
+                    "sysvar_name": { "type": "string" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "xcp_sysvar_list",
+            "description": "List all global System Variables bound to an XCP Master node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "xcp_config_export",
+            "description": "Export XCP variable list, Experiment Panel layout, protocol settings, and SysVar bindings to a JSON file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "output_path": { "type": "string" }
+                },
+                "required": ["node_id", "output_path"]
+            }
+        },
+        {
+            "name": "xcp_config_import",
+            "description": "Import XCP variable & panel configuration from a JSON/YAML file (mode: 'replace' or 'merge').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "input_path": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["replace", "merge"] }
+                },
+                "required": ["node_id", "input_path"]
             }
         }
     ])

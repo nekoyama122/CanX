@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -273,13 +273,19 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
   const [selectedRowId, setSelectedRowId] = useState<string | null>("__root__");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [ctxMenuPos, setCtxMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Observer filters
+  // Observer filters & lightweight virtualization state (>200 steps)
   const [obsCaseFilter, setObsCaseFilter] = useState<string>("__all__");
   const [obsLevelFilter, setObsLevelFilter] = useState<string>("all");
   const [obsSearch, setObsSearch] = useState("");
   const [obsAutoScroll, setObsAutoScroll] = useState(true);
   const obsEndRef = useRef<HTMLDivElement | null>(null);
+  const obsWrapRef = useRef<HTMLDivElement | null>(null);
+  const obsScrollRafRef = useRef<number | null>(null);
+  const [obsScrollTop, setObsScrollTop] = useState(0);
+  const [obsViewportH, setObsViewportH] = useState(420);
 
   const scriptPath = node?.config.script_path ?? "";
   const disabledSet = useMemo(
@@ -347,7 +353,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
     }
   }, [activeTab, obsAutoScroll, snapshot?.steps.length]);
 
-  // Close context menu on global click
+  // Close context menu on global click & clamp inside viewport bounds
   useEffect(() => {
     if (!ctxMenu) return;
     const close = () => setCtxMenu(null);
@@ -358,6 +364,39 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
       window.removeEventListener("contextmenu", close);
     };
   }, [ctxMenu]);
+
+  useLayoutEffect(() => {
+    if (!ctxMenu) {
+      setCtxMenuPos(null);
+      return;
+    }
+    const el = ctxMenuRef.current;
+    const w = el?.offsetWidth || 195;
+    const h = el?.offsetHeight || 100;
+    const left = Math.max(8, Math.min(ctxMenu.x, window.innerWidth - w - 8));
+    const top = Math.max(8, Math.min(ctxMenu.y, window.innerHeight - h - 8));
+    setCtxMenuPos({ left, top });
+  }, [ctxMenu]);
+
+  useEffect(() => {
+    if (activeTab !== "observer") return;
+    const el = obsWrapRef.current;
+    if (!el) return;
+    const syncH = () => {
+      const h = Math.max(160, el.clientHeight);
+      setObsViewportH((prev) => (prev === h ? prev : h));
+    };
+    syncH();
+    const ro = new ResizeObserver(syncH);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (obsScrollRafRef.current !== null) {
+        cancelAnimationFrame(obsScrollRafRef.current);
+        obsScrollRafRef.current = null;
+      }
+    };
+  }, [activeTab]);
 
   const allCaseIds = useMemo(
     () => (discovery ? collectCaseIds(discovery.tree) : []),
@@ -622,6 +661,50 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
       return true;
     });
   }, [snapshot?.steps, obsCaseFilter, obsLevelFilter, obsSearch]);
+
+  const useObsVirtual = filteredSteps.length > 200;
+  const obsOffsets = useMemo(() => {
+    if (!useObsVirtual) return null;
+    const arr = new Int32Array(filteredSteps.length + 1);
+    let acc = 0;
+    for (let i = 0; i < filteredSteps.length; i++) {
+      arr[i] = acc;
+      const st = filteredSteps[i];
+      acc += st.detail ? Math.min(220, 42 + st.detail.split("\n").length * 16) : 26;
+    }
+    arr[filteredSteps.length] = acc;
+    return arr;
+  }, [useObsVirtual, filteredSteps]);
+
+  const obsVirtWindow = useMemo(() => {
+    if (!useObsVirtual || !obsOffsets) {
+      return { start: 0, end: filteredSteps.length, topPad: 0, bottomPad: 0 };
+    }
+    const n = filteredSteps.length;
+    const findIdx = (targetY: number) => {
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (obsOffsets[mid + 1] <= targetY) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const overscan = 14;
+    const start = Math.max(0, findIdx(obsScrollTop) - overscan);
+    const end = Math.min(n, findIdx(obsScrollTop + obsViewportH) + 1 + overscan);
+    return {
+      start,
+      end,
+      topPad: obsOffsets[start],
+      bottomPad: Math.max(0, obsOffsets[n] - obsOffsets[end]),
+    };
+  }, [useObsVirtual, obsOffsets, filteredSteps.length, obsScrollTop, obsViewportH]);
+
+  const visibleObsSteps = useObsVirtual
+    ? filteredSteps.slice(obsVirtWindow.start, obsVirtWindow.end)
+    : filteredSteps;
 
   const jumpToObserver = useCallback((caseId: string) => {
     setObsCaseFilter(caseId);
@@ -1043,6 +1126,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
                     left: 7,
                     top: 6,
                     color: "var(--text-muted)",
+                    pointerEvents: "none",
                   }}
                 />
                 <input
@@ -1064,7 +1148,19 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
               </label>
             </div>
 
-            <div className="tm-observer-table-wrap">
+            <div
+              ref={obsWrapRef}
+              className="tm-observer-table-wrap"
+              onScroll={(ev) => {
+                const el = ev.currentTarget;
+                if (obsScrollRafRef.current === null) {
+                  obsScrollRafRef.current = requestAnimationFrame(() => {
+                    obsScrollRafRef.current = null;
+                    setObsScrollTop(el.scrollTop);
+                  });
+                }
+              }}
+            >
               <table className="tm-observer-table">
                 <thead>
                   <tr>
@@ -1083,24 +1179,39 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
                       </td>
                     </tr>
                   ) : (
-                    filteredSteps.map((st, idx) => (
-                      <tr key={idx} className={`tm-obs-row tm-obs-${st.level}`}>
-                        <td className="tm-mono">{formatTimestamp(st.timestamp_ms)}</td>
-                        <td className="tm-mono">{(st.elapsed_ms / 1000).toFixed(3)}s</td>
-                        <td className="tm-obs-case" title={st.case_name}>
-                          {st.case_name || "—"}
-                        </td>
-                        <td>
-                          <span className={`tm-lvl-badge tm-lvl-${st.level}`}>
-                            {st.level.toUpperCase()}
-                          </span>
-                        </td>
-                        <td>
-                          <div>{st.message}</div>
-                          {st.detail && <pre className="tm-obs-detail">{st.detail}</pre>}
-                        </td>
-                      </tr>
-                    ))
+                    <>
+                      {obsVirtWindow.topPad > 0 && (
+                        <tr aria-hidden="true" style={{ height: obsVirtWindow.topPad }}>
+                          <td colSpan={5} style={{ padding: 0, border: 0 }} />
+                        </tr>
+                      )}
+                      {visibleObsSteps.map((st, localIdx) => {
+                        const idx = obsVirtWindow.start + localIdx;
+                        return (
+                          <tr key={idx} className={`tm-obs-row tm-obs-${st.level}`}>
+                            <td className="tm-mono">{formatTimestamp(st.timestamp_ms)}</td>
+                            <td className="tm-mono">{(st.elapsed_ms / 1000).toFixed(3)}s</td>
+                            <td className="tm-obs-case" title={st.case_name}>
+                              {st.case_name || "—"}
+                            </td>
+                            <td>
+                              <span className={`tm-lvl-badge tm-lvl-${st.level}`}>
+                                {st.level.toUpperCase()}
+                              </span>
+                            </td>
+                            <td>
+                              <div>{st.message}</div>
+                              {st.detail && <pre className="tm-obs-detail">{st.detail}</pre>}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {obsVirtWindow.bottomPad > 0 && (
+                        <tr aria-hidden="true" style={{ height: obsVirtWindow.bottomPad }}>
+                          <td colSpan={5} style={{ padding: 0, border: 0 }} />
+                        </tr>
+                      )}
+                    </>
                   )}
                 </tbody>
               </table>
@@ -1240,11 +1351,15 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         </div>
       </div>
 
-      {/* Right-Click Context Menu */}
+      {/* Viewport-Clamped Right-Click Context Menu */}
       {ctxMenu && (
         <div
+          ref={ctxMenuRef}
           className="tm-ctx-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          style={{
+            left: ctxMenuPos?.left ?? Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 205)),
+            top: ctxMenuPos?.top ?? Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 110)),
+          }}
           onClick={(e) => e.stopPropagation()}
         >
           <button

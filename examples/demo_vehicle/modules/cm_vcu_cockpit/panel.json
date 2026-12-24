@@ -142,5 +142,23 @@
     "on_value": "1",
     "off_value": "0",
     "color": "#d97706"
+  },
+  {
+    "id": "w_log_events",
+    "kind": "log_box",
+    "label": "VCU Cockpit Events",
+    "x": 16.0,
+    "y": 264.0,
+    "w": 736.0,
+    "h": 176.0,
+    "binding_kind": "none",
+    "binding_target": "",
+    "min": 0.0,
+    "max": 100.0,
+    "step": 1.0,
+    "unit": "",
+    "on_value": "1",
+    "off_value": "0",
+    "color": "#334155"
   }
 ]

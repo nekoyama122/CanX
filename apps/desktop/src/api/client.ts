@@ -1,9 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  A2lSummary,
+  A2lSymbolSummary,
   AutomationResult,
   BusDbcFileInfo,
   CanxProject,
   ChannelRuntimeStats,
+  CharacteristicValue,
   CustomRuntimeSnapshot,
   DbcDetailResponse,
   DbcMessageSummary,
@@ -15,6 +18,7 @@ import type {
   RecentProjectEntry,
   ReplayStatusEvent,
   ScopeSeriesWindow,
+  SeedKeyDllInfo,
   SysVarDef,
   SysVarValue,
   TestRunSnapshot,
@@ -24,6 +28,13 @@ import type {
   TracePage,
   TraceStatRow,
   WorkspaceInfo,
+  XcpCompareMode,
+  XcpExperimentPanelConfig,
+  XcpLiveValue,
+  XcpRecordingStatus,
+  XcpSessionStatus,
+  XcpSymbolKind,
+  XcpSysVarBinding,
 } from "../types/canx";
 
 export const api = {
@@ -53,7 +64,7 @@ export const api = {
   listRecentProjects: () => invoke<RecentProjectEntry[]>("list_recent_projects"),
   importProjectAsset: (
     sourcePath: string,
-    category: "dbc" | "log" | "node" | "test",
+    category: "dbc" | "log" | "node" | "test" | "a2l" | "hex" | "dll" | "xcp",
     copyIntoProject = true
   ) =>
     invoke<string>("import_project_asset", {
@@ -196,4 +207,110 @@ export const api = {
   ptyResize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("pty_resize", { sessionId, cols, rows }),
   ptyClose: (sessionId: string) => invoke<void>("pty_close", { sessionId }),
+
+  // --- XCP Calibration & Experiment Panel APIs ---
+  xcpLoadA2l: (nodeId: string, path: string, applyXcpParams = true) =>
+    invoke<A2lSummary>("xcp_load_a2l", { nodeId, path, applyXcpParams }),
+  xcpLoadHex: (nodeId: string, path: string) =>
+    invoke<XcpSessionStatus>("xcp_load_hex", { nodeId, path }),
+  xcpSaveHex: (nodeId: string, path: string) =>
+    invoke<number>("xcp_save_hex", { nodeId, path }),
+  xcpInspectSeedkeyDll: (nodeId: string, path: string) =>
+    invoke<SeedKeyDllInfo>("xcp_inspect_seedkey_dll", { nodeId, path }),
+  xcpGetStatus: (nodeId: string) =>
+    invoke<XcpSessionStatus>("xcp_get_status", { nodeId }),
+  xcpListStatuses: () => invoke<XcpSessionStatus[]>("xcp_list_statuses"),
+  xcpSearchSymbols: (
+    nodeId: string,
+    query: string,
+    kind?: "all" | "measurement" | "characteristic",
+    group?: string,
+    offset = 0,
+    limit = 100
+  ) =>
+    invoke<{ total: number; items: A2lSymbolSummary[] }>("xcp_search_symbols", {
+      nodeId,
+      query,
+      kind: kind ?? null,
+      group: group ?? null,
+      offset,
+      limit,
+    }),
+  xcpGetLiveValues: (nodeId: string, symbols?: string[]) =>
+    invoke<XcpLiveValue[]>("xcp_get_live_values", {
+      nodeId,
+      symbols: symbols ?? null,
+    }),
+  xcpQueryScope: (
+    nodeId: string,
+    symbols: string[],
+    tStart?: number,
+    tEnd?: number,
+    maxPoints = 600
+  ) =>
+    invoke<ScopeSeriesWindow[]>("xcp_query_scope", {
+      nodeId,
+      symbols,
+      tStart: tStart ?? null,
+      tEnd: tEnd ?? null,
+      maxPoints,
+    }),
+  xcpConnect: (nodeId: string) => invoke<XcpSessionStatus>("xcp_connect", { nodeId }),
+  xcpDisconnect: (nodeId: string) => invoke<XcpSessionStatus>("xcp_disconnect", { nodeId }),
+  xcpUnlock: (nodeId: string, resource: number) =>
+    invoke<XcpSessionStatus>("xcp_unlock", { nodeId, resource }),
+  xcpSwitchPage: (nodeId: string, page: "wp" | "rp") =>
+    invoke<XcpSessionStatus>("xcp_switch_page", { nodeId, page }),
+  xcpStartDaq: (nodeId: string, symbols?: string[]) =>
+    invoke<XcpSessionStatus>("xcp_start_daq", { nodeId, symbols: symbols ?? null }),
+  xcpStopDaq: (nodeId: string) => invoke<XcpSessionStatus>("xcp_stop_daq", { nodeId }),
+  xcpReadCharacteristic: (nodeId: string, symbol: string) =>
+    invoke<CharacteristicValue>("xcp_read_characteristic", { nodeId, symbol }),
+  xcpWriteCharacteristic: (nodeId: string, symbol: string, value: CharacteristicValue) =>
+    invoke<CharacteristicValue>("xcp_write_characteristic", { nodeId, symbol, value }),
+  xcpCheckConsistency: (nodeId: string, mode?: XcpCompareMode) =>
+    invoke<XcpSessionStatus>("xcp_check_consistency", { nodeId, mode: mode ?? null }),
+  xcpSyncHexToEcu: (nodeId: string) =>
+    invoke<XcpSessionStatus>("xcp_sync_hex_to_ecu", { nodeId }),
+  xcpSyncEcuToPanel: (nodeId: string) =>
+    invoke<XcpSessionStatus>("xcp_sync_ecu_to_panel", { nodeId }),
+  xcpRawCto: (nodeId: string, bytes: number[]) =>
+    invoke<{ response: number[]; rtt_ms: number }>("xcp_raw_cto", { nodeId, bytes }),
+  xcpStartRecording: (nodeId: string, outputPath?: string, symbols?: string[]) =>
+    invoke<XcpRecordingStatus>("xcp_start_recording", {
+      nodeId,
+      outputPath: outputPath ?? null,
+      symbols: symbols ?? null,
+    }),
+  xcpStopRecording: (nodeId: string) =>
+    invoke<XcpRecordingStatus>("xcp_stop_recording", { nodeId }),
+  xcpBindSysvar: (
+    nodeId: string,
+    symbol: string,
+    symbolKind?: XcpSymbolKind,
+    sysvarName?: string,
+    group?: string
+  ) =>
+    invoke<XcpSysVarBinding>("xcp_bind_sysvar", {
+      nodeId,
+      symbol,
+      symbolKind: symbolKind ?? null,
+      sysvarName: sysvarName ?? null,
+      group: group ?? null,
+    }),
+  xcpUnbindSysvar: (nodeId: string, symbol?: string, sysvarName?: string) =>
+    invoke<string[]>("xcp_unbind_sysvar", {
+      nodeId,
+      symbol: symbol ?? null,
+      sysvarName: sysvarName ?? null,
+    }),
+  xcpEditPanel: (nodeId: string, args: Record<string, unknown>) =>
+    invoke<XcpExperimentPanelConfig>("xcp_edit_panel", { nodeId, args }),
+  xcpExportConfig: (nodeId: string, outputPath: string) =>
+    invoke<string>("xcp_export_config", { nodeId, outputPath }),
+  xcpImportConfig: (nodeId: string, inputPath: string, mode: "replace" | "merge" = "replace") =>
+    invoke<{ imported_windows: number; imported_sysvars: number; missing_symbols: string[] }>(
+      "xcp_import_config",
+      { nodeId, inputPath, mode }
+    ),
 };

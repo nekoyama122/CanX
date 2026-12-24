@@ -13,6 +13,7 @@ canx-codec = { path = "../../../crates/canx-codec" }
 canx-storage = { path = "../../../crates/canx-storage" }
 canx-pybridge = { path = "../../../crates/canx-pybridge" }
 canx-mcp = { path = "../../../crates/canx-mcp" }
+canx-xcp = { path = "../../../crates/canx-xcp" }
 
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"

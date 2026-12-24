@@ -288,8 +288,8 @@ struct TraceInner {
     next_seq: u64,
     ring: VecDeque<TraceEntry>,
     bus_counts: HashMap<String, usize>,
-    fixed: BTreeMap<(String, u32, bool), FixedTraceRow>,
-    stats: BTreeMap<(String, u32, bool), MessageStatAcc>,
+    fixed: HashMap<String, BTreeMap<(u32, bool), FixedTraceRow>>,
+    stats: HashMap<String, BTreeMap<(u32, bool), MessageStatAcc>>,
 }
 
 pub struct TraceBuffer {
@@ -304,8 +304,8 @@ impl TraceBuffer {
                 next_seq: 1,
                 ring: VecDeque::with_capacity(max_entries.min(65536)),
                 bus_counts: HashMap::new(),
-                fixed: BTreeMap::new(),
-                stats: BTreeMap::new(),
+                fixed: HashMap::new(),
+                stats: HashMap::new(),
             }),
         }
     }
@@ -316,24 +316,53 @@ impl TraceBuffer {
         message_name: Option<String>,
         signals: Vec<DecodedSignal>,
     ) -> TraceEntry {
+        self.push_inner(frame, message_name, signals, true)
+            .expect("push_inner with return_entry=true always returns Some")
+    }
+
+    /// Push a frame into Trace buffers without cloning a return `TraceEntry` for callers
+    /// that do not need the entry back (hot path in `CanxEngine`).
+    pub fn push_discard(
+        &self,
+        frame: CanFrame,
+        message_name: Option<String>,
+        signals: Vec<DecodedSignal>,
+    ) {
+        let _ = self.push_inner(frame, message_name, signals, false);
+    }
+
+    fn push_inner(
+        &self,
+        frame: CanFrame,
+        message_name: Option<String>,
+        signals: Vec<DecodedSignal>,
+        return_entry: bool,
+    ) -> Option<TraceEntry> {
         let mut inner = self.inner.write();
         let seq = inner.next_seq;
         inner.next_seq += 1;
 
         let entry = TraceEntry {
             seq,
-            frame: frame.clone(),
+            frame,
             message_name,
             signals,
         };
 
-        let key = (frame.bus_id.clone(), frame.id, frame.is_error);
-        if let Some(existing) = inner.fixed.get_mut(&key) {
-            let delta_us = frame
+        let sub_key = (entry.frame.id, entry.frame.is_error);
+        let bus_str = entry.frame.bus_id.as_str();
+
+        if let Some(existing) = inner
+            .fixed
+            .get_mut(bus_str)
+            .and_then(|m| m.get_mut(&sub_key))
+        {
+            let delta_us = entry
+                .frame
                 .timestamp_us
                 .saturating_sub(existing.entry.frame.timestamp_us);
             let mut changed = Vec::new();
-            for (i, &b) in frame.data.iter().enumerate() {
+            for (i, &b) in entry.frame.data.iter().enumerate() {
                 if existing.entry.frame.data.get(i).copied() != Some(b) {
                     changed.push(i);
                 }
@@ -342,40 +371,68 @@ impl TraceBuffer {
             existing.delta_us = delta_us;
             existing.changed_byte_indices = changed;
             existing.entry = entry.clone();
-        } else if inner.fixed.len() < MAX_UNIQUE_TRACE_KEYS {
-            inner.fixed.insert(
-                key.clone(),
-                FixedTraceRow {
+        } else {
+            let fixed_total: usize = inner.fixed.values().map(BTreeMap::len).sum();
+            if fixed_total < MAX_UNIQUE_TRACE_KEYS {
+                let row = FixedTraceRow {
                     entry: entry.clone(),
                     count: 1,
                     delta_us: 0,
                     changed_byte_indices: Vec::new(),
-                },
-            );
+                };
+                if let Some(bus_map) = inner.fixed.get_mut(bus_str) {
+                    bus_map.insert(sub_key, row);
+                } else {
+                    let mut bus_map = BTreeMap::new();
+                    bus_map.insert(sub_key, row);
+                    inner.fixed.insert(entry.frame.bus_id.clone(), bus_map);
+                }
+            }
         }
 
-        if let Some(acc) = inner.stats.get_mut(&key) {
+        if let Some(acc) = inner
+            .stats
+            .get_mut(bus_str)
+            .and_then(|m| m.get_mut(&sub_key))
+        {
             acc.update(&entry.frame, &entry.message_name, &entry.signals);
-        } else if inner.stats.len() < MAX_UNIQUE_TRACE_KEYS {
-            inner.stats.insert(
-                key,
-                MessageStatAcc::new(&entry.frame, &entry.message_name, &entry.signals),
-            );
+        } else {
+            let stats_total: usize = inner.stats.values().map(BTreeMap::len).sum();
+            if stats_total < MAX_UNIQUE_TRACE_KEYS {
+                let acc = MessageStatAcc::new(&entry.frame, &entry.message_name, &entry.signals);
+                if let Some(bus_map) = inner.stats.get_mut(bus_str) {
+                    bus_map.insert(sub_key, acc);
+                } else {
+                    let mut bus_map = BTreeMap::new();
+                    bus_map.insert(sub_key, acc);
+                    inner.stats.insert(entry.frame.bus_id.clone(), bus_map);
+                }
+            }
         }
 
         if inner.ring.len() >= inner.max_entries {
             if let Some(evicted) = inner.ring.pop_front() {
-                if let Some(cnt) = inner.bus_counts.get_mut(&evicted.frame.bus_id) {
+                if let Some(cnt) = inner.bus_counts.get_mut(evicted.frame.bus_id.as_str()) {
                     *cnt = cnt.saturating_sub(1);
                     if *cnt == 0 {
-                        inner.bus_counts.remove(&evicted.frame.bus_id);
+                        inner.bus_counts.remove(evicted.frame.bus_id.as_str());
                     }
                 }
             }
         }
-        *inner.bus_counts.entry(entry.frame.bus_id.clone()).or_insert(0) += 1;
-        inner.ring.push_back(entry.clone());
-        entry
+        if let Some(cnt) = inner.bus_counts.get_mut(entry.frame.bus_id.as_str()) {
+            *cnt += 1;
+        } else {
+            inner.bus_counts.insert(entry.frame.bus_id.clone(), 1);
+        }
+
+        if return_entry {
+            inner.ring.push_back(entry.clone());
+            Some(entry)
+        } else {
+            inner.ring.push_back(entry);
+            None
+        }
     }
 
     pub fn clear(&self) {
@@ -390,14 +447,14 @@ impl TraceBuffer {
         let mut inner = self.inner.write();
         inner.ring.retain(|e| e.frame.bus_id != bus_id);
         inner.bus_counts.remove(bus_id);
-        inner.fixed.retain(|(b, _, _), _| b != bus_id);
-        inner.stats.retain(|(b, _, _), _| b != bus_id);
+        inner.fixed.remove(bus_id);
+        inner.stats.remove(bus_id);
     }
 
     pub fn reset_statistics(&self, bus_id: Option<&str>) {
         let mut inner = self.inner.write();
         if let Some(b) = bus_id {
-            inner.stats.retain(|(k_bus, _, _), _| k_bus != b);
+            inner.stats.remove(b);
         } else {
             inner.stats.clear();
         }
@@ -405,12 +462,19 @@ impl TraceBuffer {
 
     pub fn query_statistics(&self, bus_ids: &[String]) -> Vec<TraceStatRow> {
         let inner = self.inner.read();
-        inner
-            .stats
-            .values()
-            .filter(|acc| bus_ids.is_empty() || bus_ids.contains(&acc.bus_id))
-            .map(MessageStatAcc::to_row)
-            .collect()
+        let mut keys: Vec<&String> = if bus_ids.is_empty() {
+            inner.stats.keys().collect()
+        } else {
+            inner.stats.keys().filter(|k| bus_ids.contains(k)).collect()
+        };
+        keys.sort();
+        let mut out = Vec::new();
+        for k in keys {
+            if let Some(map) = inner.stats.get(k.as_str()) {
+                out.extend(map.values().map(MessageStatAcc::to_row));
+            }
+        }
+        out
     }
 
     pub fn snapshot_frames(&self, bus_id: Option<&str>) -> Vec<CanFrame> {
@@ -535,12 +599,19 @@ impl TraceBuffer {
 
     pub fn query_fixed(&self, bus_ids: &[String]) -> Vec<FixedTraceRow> {
         let inner = self.inner.read();
-        inner
-            .fixed
-            .values()
-            .filter(|row| bus_ids.is_empty() || bus_ids.contains(&row.entry.frame.bus_id))
-            .cloned()
-            .collect()
+        let mut keys: Vec<&String> = if bus_ids.is_empty() {
+            inner.fixed.keys().collect()
+        } else {
+            inner.fixed.keys().filter(|k| bus_ids.contains(k)).collect()
+        };
+        keys.sort();
+        let mut out = Vec::new();
+        for k in keys {
+            if let Some(map) = inner.fixed.get(k.as_str()) {
+                out.extend(map.values().cloned());
+            }
+        }
+        out
     }
 }
 
@@ -732,5 +803,39 @@ mod tests {
         buf.clear_bus("bus_pt");
         assert!(buf.query_fixed(&["bus_pt".into()]).is_empty());
         assert!(buf.query_statistics(&["bus_pt".into()]).is_empty());
+    }
+
+    #[test]
+    fn test_push_discard_updates_all_views_across_multiple_buses() {
+        let buf = TraceBuffer::new(1000);
+        buf.push_discard(
+            make_frame("bus_a", 0x100, 1_000),
+            Some("MsgA".into()),
+            vec![make_signal("SigA", 12.0, "V")],
+        );
+        buf.push_discard(
+            make_frame("bus_a", 0x100, 2_000),
+            Some("MsgA".into()),
+            vec![make_signal("SigA", 14.0, "V")],
+        );
+        buf.push_discard(
+            make_frame("bus_b", 0x200, 3_000),
+            Some("MsgB".into()),
+            vec![make_signal("SigB", 55.0, "A")],
+        );
+
+        let page = buf.query_chronological(&TraceQuery::default());
+        assert_eq!(page.total, 3);
+        let fixed = buf.query_fixed(&[]);
+        assert_eq!(fixed.len(), 2);
+        assert_eq!(fixed[0].entry.frame.bus_id, "bus_a");
+        assert_eq!(fixed[0].count, 2);
+        assert_eq!(fixed[0].delta_us, 1_000);
+        assert_eq!(fixed[1].entry.frame.bus_id, "bus_b");
+        assert_eq!(fixed[1].count, 1);
+
+        let stats_b = buf.query_statistics(&["bus_b".into()]);
+        assert_eq!(stats_b.len(), 1);
+        assert_eq!(stats_b[0].id, 0x200);
     }
 }

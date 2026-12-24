@@ -87,7 +87,7 @@ const TerminalInstance: React.FC<TerminalInstanceProps> = ({ sessionId, active, 
         cyan: "#0891b2",
         white: "#5f6368",
       },
-      cursorBlink: true,
+      cursorBlink: activeRef.current && visibleRef.current && document.visibilityState === "visible",
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -142,8 +142,17 @@ const TerminalInstance: React.FC<TerminalInstanceProps> = ({ sessionId, active, 
     });
     ro.observe(containerRef.current);
 
+    const syncBlink = () => {
+      if (termRef.current) {
+        termRef.current.options.cursorBlink =
+          activeRef.current && visibleRef.current && document.visibilityState === "visible";
+      }
+    };
+    document.addEventListener("visibilitychange", syncBlink);
+
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", syncBlink);
       dataDisp.dispose();
       ro.disconnect();
       unlistenPromise.then((u) => u());
@@ -154,6 +163,10 @@ const TerminalInstance: React.FC<TerminalInstanceProps> = ({ sessionId, active, 
   }, [sessionId, doFit]);
 
   useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.cursorBlink =
+        active && visible && document.visibilityState === "visible";
+    }
     if (active && visible) {
       const id = requestAnimationFrame(() => {
         doFit();
@@ -259,13 +272,15 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     };
   }, [createNewTerminal]);
 
-  // Periodically sync session list when visible (keeps docked & popout windows in sync)
+  // Sync session list via `"pty-changed"` event + visibility/focus refresh (zero 2.5s polling!)
   useEffect(() => {
     if (!visible) return;
+    let cancelled = false;
     const syncList = () => {
       api
         .ptyList()
         .then((list) => {
+          if (cancelled) return;
           setSessions(list);
           setActiveId((cur) => {
             if (cur && list.some((s) => s.id === cur)) return cur;
@@ -274,8 +289,30 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         })
         .catch(() => {});
     };
-    const timer = setInterval(syncList, 2500);
-    return () => clearInterval(timer);
+
+    syncList();
+
+    let unlistenChanged: (() => void) | undefined;
+    listen("pty-changed", () => {
+      if (!cancelled) syncList();
+    }).then((u) => {
+      if (cancelled) u();
+      else unlistenChanged = u;
+    });
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") syncList();
+    };
+    const onFocus = () => syncList();
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      cancelled = true;
+      if (unlistenChanged) unlistenChanged();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [visible]);
 
   const sendCommand = (cmd: string) => {

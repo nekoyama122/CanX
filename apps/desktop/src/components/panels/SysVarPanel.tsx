@@ -336,7 +336,11 @@ export const SysVarPanel: React.FC = () => {
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-            <Search size={12} color="#64748b" style={{ position: "absolute", left: 7 }} />
+            <Search
+              size={12}
+              color="#64748b"
+              style={{ position: "absolute", left: 7, pointerEvents: "none" }}
+            />
             <input
               className="input"
               value={search}

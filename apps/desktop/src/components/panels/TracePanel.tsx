@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
@@ -105,9 +105,9 @@ interface MemoChronoRowProps {
   isOpen: boolean;
   isSel: boolean;
   onBeginDrag: (ev: React.MouseEvent, item: FilterMsgItem, origin: DragOrigin) => void;
-  onSelect: (rowKey: string) => void;
+  onSelect: (rowKey: string, ev: React.MouseEvent) => void;
   onToggleExpand: (rowKey: string) => void;
-  onContext: (payload: RowContextPayload) => void;
+  onContext: (rowKey: string, payload: RowContextPayload) => void;
 }
 
 const TraceChronoRow = React.memo<MemoChronoRowProps>(
@@ -124,12 +124,14 @@ const TraceChronoRow = React.memo<MemoChronoRowProps>(
         className={`trace-row-draggable${isError ? " trace-row-error" : ""}${isSel ? " row-selected" : ""}`}
         style={{ height: TRACE_ROW_H }}
         onMouseDown={(ev) => onBeginDrag(ev, dragItem, "trace")}
-        onClick={() => onSelect(rowKey)}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          onSelect(rowKey, ev);
+        }}
         onDoubleClick={() => e.signals.length > 0 && onToggleExpand(rowKey)}
         onContextMenu={(ev) => {
           ev.preventDefault();
-          onSelect(rowKey);
-          onContext({
+          onContext(rowKey, {
             x: ev.clientX,
             y: ev.clientY,
             id: e.frame.id,
@@ -191,9 +193,9 @@ interface MemoFixedRowProps {
   isOpen: boolean;
   isSel: boolean;
   onBeginDrag: (ev: React.MouseEvent, item: FilterMsgItem, origin: DragOrigin) => void;
-  onSelect: (rowKey: string) => void;
+  onSelect: (rowKey: string, ev: React.MouseEvent) => void;
   onToggleExpand: (rowKey: string) => void;
-  onContext: (payload: RowContextPayload) => void;
+  onContext: (rowKey: string, payload: RowContextPayload) => void;
 }
 
 const TraceFixedRow = React.memo<MemoFixedRowProps>(
@@ -212,12 +214,14 @@ const TraceFixedRow = React.memo<MemoFixedRowProps>(
         className={`trace-row-draggable${isError ? " trace-row-error" : ""}${isSel ? " row-selected" : ""}`}
         style={{ height: TRACE_ROW_H }}
         onMouseDown={(ev) => onBeginDrag(ev, dragItem, "trace")}
-        onClick={() => onSelect(rowKey)}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          onSelect(rowKey, ev);
+        }}
         onDoubleClick={() => e.signals.length > 0 && onToggleExpand(rowKey)}
         onContextMenu={(ev) => {
           ev.preventDefault();
-          onSelect(rowKey);
-          onContext({
+          onContext(rowKey, {
             x: ev.clientX,
             y: ev.clientY,
             id: e.frame.id,
@@ -288,9 +292,24 @@ type VirtualTraceRowItem =
   | { kind: "fixed"; key: string; row: FixedTraceRow; displayTime: string }
   | { kind: "fixed_sig"; key: string; signal: DecodedSignal };
 
+interface VisibleFrameMeta {
+  key: string;
+  timestamp_us: number;
+}
+
 function formatCanIdHex(id: number, isExtended?: boolean): string {
   const pad = isExtended || id > 0x7ff ? 8 : 3;
   return `0x${id.toString(16).toUpperCase().padStart(pad, "0")}`;
+}
+
+function formatTimeDiffUs(diffUs: number): string {
+  const absUs = Math.abs(diffUs);
+  const secStr = (absUs / 1_000_000).toFixed(6);
+  const msStr = (absUs / 1000).toFixed(3);
+  if (absUs < 1000) {
+    return `${absUs} µs (${msStr} ms / ${secStr} s)`;
+  }
+  return `${msStr} ms (${secStr} s)`;
 }
 
 function formatStatCycle(us: number | null | undefined, unit: "ms" | "s"): string {
@@ -342,6 +361,7 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
+  const projectRoot = useCanxStore((s) => s.projectRoot);
   const measurementState = useCanxStore((s) => s.measurementState);
   const replays = useCanxStore((s) => s.replays);
   const replayRevision = useCanxStore((s) => s.replayRevision);
@@ -366,6 +386,16 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   }, [project, nodeId]);
 
   const connectedBusIds = useMemo(() => connectedBuses.map((b) => b.id), [connectedBuses]);
+  const connectedBusSig = connectedBusIds.join(",");
+  const connectedDbcSig = useMemo(
+    () =>
+      connectedBuses
+        .map((b) =>
+          b.kind === "can_bus" ? `${b.id}:${b.config.dbc_files.join(",")}` : b.id
+        )
+        .join("|"),
+    [connectedBuses]
+  );
   const connectedLiveBuses = useMemo(
     () => connectedBuses.filter((b) => b.kind === "can_bus" && b.config.mode === "live"),
     [connectedBuses]
@@ -426,8 +456,17 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const [fixedRows, setFixedRows] = useState<FixedTraceRow[]>([]);
   const [total, setTotal] = useState(0);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(() => new Set());
+  const selectionAnchorKeyRef = useRef<string | null>(null);
+  const selectionFocusKeyRef = useRef<string | null>(null);
+  const visibleFrameMetasRef = useRef<VisibleFrameMeta[]>([]);
   const [rowMenu, setRowMenu] = useState<RowContextPayload | null>(null);
+  const [rowMenuPos, setRowMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const rowMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Bounded seq -> TraceEntry identity cache so unchanged rows preserve reference identity for React.memo
+  const entryCacheRef = useRef<Map<number, TraceEntry>>(new Map());
+  const prevTotalRef = useRef<number>(0);
 
   // Refs for race-free auto-pause, scroll tracking and snapshot polling
   const pausedRef = useRef(paused);
@@ -620,12 +659,31 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     });
   }, []);
 
-  // Close context menu on window click
+  // Close context menu on window click & clamp menu inside viewport bounds
   useEffect(() => {
     const close = () => setRowMenu(null);
     window.addEventListener("click", close);
     return () => window.removeEventListener("click", close);
   }, []);
+
+  useLayoutEffect(() => {
+    if (!rowMenu) {
+      setRowMenuPos(null);
+      return;
+    }
+    const el = rowMenuRef.current;
+    const w = el?.offsetWidth || 225;
+    const h = el?.offsetHeight || 132;
+    const left = Math.max(8, Math.min(rowMenu.x, window.innerWidth - w - 8));
+    const top = Math.max(8, Math.min(rowMenu.y, window.innerHeight - h - 8));
+    setRowMenuPos({ left, top });
+  }, [rowMenu]);
+
+  // Clear seq->TraceEntry cache when connected buses or projectRoot change
+  useEffect(() => {
+    entryCacheRef.current.clear();
+    prevTotalRef.current = 0;
+  }, [connectedBusSig, projectRoot]);
 
   // Clean up any active pointer drag, resize listeners, or scroll rAF on unmount
   useEffect(() => {
@@ -662,10 +720,34 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     }
   }, [dragState]);
 
-  // Keyboard shortcuts: Delete selected filter/stat items, Escape to clear selection, Space to toggle pause
+  const clearTraceSelection = useCallback(() => {
+    setSelectedRowKeys((prev) => (prev.size === 0 ? prev : new Set()));
+    selectionAnchorKeyRef.current = null;
+    selectionFocusKeyRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    clearTraceSelection();
+  }, [mode, clearTraceSelection]);
+
+  // Keyboard shortcuts: Delete selected filter/stat items, Ctrl+A select all trace frames, Escape clear selection, Space pause
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (isEditableElement(ev.target)) return;
+
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") {
+        const metas = visibleFrameMetasRef.current;
+        if (metas.length > 0) {
+          ev.preventDefault();
+          triggerAutoPause();
+          setSelectedFilterKeys(new Set());
+          setSelectedStatIds(new Set());
+          setSelectedRowKeys(new Set(metas.map((m) => m.key)));
+          selectionAnchorKeyRef.current = metas[0].key;
+          selectionFocusKeyRef.current = metas[metas.length - 1].key;
+        }
+        return;
+      }
 
       if (ev.key === "Delete" || ev.key === "Backspace") {
         if (selectedFilterKeys.size > 0) {
@@ -682,6 +764,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         if (selectedStatIds.size > 0) {
           setSelectedStatIds(new Set());
         }
+        clearTraceSelection();
         setRowMenu(null);
       } else if (ev.key === " " && !ev.repeat) {
         ev.preventDefault();
@@ -697,10 +780,12 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     statsMode,
     removeSelectedFilterItems,
     removeSelectedStatItems,
+    clearTraceSelection,
+    triggerAutoPause,
     toggleManualPause,
   ]);
 
-  // Load DBC message catalog for resolving display names
+  // Load DBC message catalog for resolving display names (keyed on stable connectedDbcSig)
   useEffect(() => {
     if (connectedBusIds.length === 0) {
       setDbcOptions([]);
@@ -724,7 +809,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         setDbcOptions(list);
       })
       .catch(() => {});
-  }, [connectedBusIds, project]);
+  }, [connectedBusSig, connectedDbcSig]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (activeBusTab && !connectedBusIds.includes(activeBusTab)) {
@@ -822,7 +907,33 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
             const sig = `${queryKey}|${page.total}|${page.entries.length}|${firstSeq}|${lastSeq}`;
             if (sig !== lastTraceSigRef.current) {
               lastTraceSigRef.current = sig;
-              setEntries(page.entries);
+              const cache = entryCacheRef.current;
+              if (page.total < prevTotalRef.current) {
+                cache.clear();
+              }
+              prevTotalRef.current = page.total;
+              const stableEntries = page.entries.map((e) => {
+                const cached = cache.get(e.seq);
+                if (
+                  cached &&
+                  cached.frame.id === e.frame.id &&
+                  cached.frame.timestamp_us === e.frame.timestamp_us
+                ) {
+                  return cached;
+                }
+                cache.set(e.seq, e);
+                return e;
+              });
+              if (cache.size > 1500) {
+                const excess = cache.size - 1000;
+                let removed = 0;
+                for (const k of cache.keys()) {
+                  cache.delete(k);
+                  removed++;
+                  if (removed >= excess) break;
+                }
+              }
+              setEntries(stableEntries);
               setTotal(page.total);
             }
             if (stats !== null) {
@@ -1058,6 +1169,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const beginMessageDrag = useCallback(
     (ev: React.MouseEvent, item: FilterMsgItem, origin: DragOrigin) => {
       if (ev.button !== 0) return;
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) {
+        if (origin === "trace" && ev.shiftKey) ev.preventDefault();
+        return;
+      }
       if ((ev.target as HTMLElement | null)?.closest("[data-no-drag='true']")) return;
       if (origin === "trace" && !showFilterPaneRef.current && !showStatsPaneRef.current) return;
 
@@ -1198,7 +1313,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   ) => {
     ev.stopPropagation();
     const key = filterItemKey(list, id, isError);
-    setSelectedRowKey(null);
+    clearTraceSelection();
     setSelectedStatIds(new Set());
     setSelectedFilterKeys((prev) => {
       if (ev.ctrlKey || ev.metaKey) {
@@ -1213,7 +1328,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
 
   const handleSelectStatRow = (ev: React.MouseEvent, statKey: string) => {
     ev.stopPropagation();
-    setSelectedRowKey(null);
+    clearTraceSelection();
     setSelectedFilterKeys(new Set());
     setSelectedStatIds((prev) => {
       if (ev.ctrlKey || ev.metaKey) {
@@ -1243,12 +1358,15 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const handleClearTrace = () => {
     if (activeBusTab) api.clearTrace(activeBusTab);
     else connectedBusIds.forEach((b) => api.clearTrace(b));
+    entryCacheRef.current.clear();
+    prevTotalRef.current = 0;
+    lastTraceSigRef.current = "";
     setEntries([]);
     setFixedRows([]);
     setStatRows([]);
     setTotal(0);
     setExpanded({});
-    setSelectedRowKey(null);
+    clearTraceSelection();
     if (autoPaused) {
       resumeTrace();
     }
@@ -1292,14 +1410,115 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     []
   );
 
-  const handleSelectTraceRow = useCallback((rowKey: string) => {
-    setSelectedRowKey(rowKey);
-    setSelectedFilterKeys(new Set());
-  }, []);
+  const handleSelectTraceRow = useCallback(
+    (rowKey: string, ev: React.MouseEvent) => {
+      setSelectedFilterKeys(new Set());
+      setSelectedStatIds(new Set());
+      tableWrapRef.current?.focus({ preventScroll: true });
 
-  const handleRowContext = useCallback((payload: RowContextPayload) => {
+      if (ev.shiftKey) {
+        triggerAutoPause();
+        const metas = visibleFrameMetasRef.current;
+        const anchorKey = selectionAnchorKeyRef.current;
+        const anchorIdx = anchorKey ? metas.findIndex((m) => m.key === anchorKey) : -1;
+        const targetIdx = metas.findIndex((m) => m.key === rowKey);
+
+        if (anchorIdx >= 0 && targetIdx >= 0) {
+          const lo = Math.min(anchorIdx, targetIdx);
+          const hi = Math.max(anchorIdx, targetIdx);
+          const rangeKeys = metas.slice(lo, hi + 1).map((m) => m.key);
+          setSelectedRowKeys((prev) => {
+            if (ev.ctrlKey || ev.metaKey) {
+              const next = new Set(prev);
+              for (const k of rangeKeys) next.add(k);
+              return next;
+            }
+            return new Set(rangeKeys);
+          });
+          selectionFocusKeyRef.current = rowKey;
+          return;
+        }
+      }
+
+      if (ev.ctrlKey || ev.metaKey) {
+        triggerAutoPause();
+        setSelectedRowKeys((prev) => {
+          const next = new Set(prev);
+          if (next.has(rowKey)) next.delete(rowKey);
+          else next.add(rowKey);
+          return next;
+        });
+        selectionAnchorKeyRef.current = rowKey;
+        selectionFocusKeyRef.current = rowKey;
+        return;
+      }
+
+      setSelectedRowKeys(new Set([rowKey]));
+      selectionAnchorKeyRef.current = rowKey;
+      selectionFocusKeyRef.current = rowKey;
+    },
+    [triggerAutoPause]
+  );
+
+  const handleRowContext = useCallback((rowKey: string, payload: RowContextPayload) => {
+    setSelectedFilterKeys(new Set());
+    setSelectedStatIds(new Set());
+    setSelectedRowKeys((prev) => {
+      if (prev.has(rowKey)) return prev;
+      selectionAnchorKeyRef.current = rowKey;
+      selectionFocusKeyRef.current = rowKey;
+      return new Set([rowKey]);
+    });
     setRowMenu(payload);
   }, []);
+
+  // Ordered visible message row metadata for Shift-range selection & Δt / count measurement
+  const visibleFrameMetas = useMemo<VisibleFrameMeta[]>(() => {
+    if (mode === "chronological") {
+      return filteredChrono.map((e) => ({
+        key: `c_${e.seq}`,
+        timestamp_us: e.frame.timestamp_us,
+      }));
+    }
+    return filteredFixed.map((r) => {
+      const e = r.entry;
+      return {
+        key: `f_${e.frame.bus_id}_${e.frame.id}_${e.frame.is_error ? "err" : "ok"}`,
+        timestamp_us: e.frame.timestamp_us,
+      };
+    });
+  }, [mode, filteredChrono, filteredFixed]);
+  visibleFrameMetasRef.current = visibleFrameMetas;
+
+  const traceSelectionSummary = useMemo(() => {
+    if (selectedRowKeys.size === 0) {
+      return {
+        count: 0,
+        diffUs: null as number | null,
+        minTsUs: null as number | null,
+        maxTsUs: null as number | null,
+      };
+    }
+    let count = 0;
+    let minTs = Number.POSITIVE_INFINITY;
+    let maxTs = Number.NEGATIVE_INFINITY;
+    for (const item of visibleFrameMetas) {
+      if (selectedRowKeys.has(item.key)) {
+        count++;
+        if (item.timestamp_us < minTs) minTs = item.timestamp_us;
+        if (item.timestamp_us > maxTs) maxTs = item.timestamp_us;
+      }
+    }
+    if (count === 0) {
+      return { count: 0, diffUs: null, minTsUs: null, maxTsUs: null };
+    }
+    return {
+      count,
+      diffUs: count >= 2 ? maxTs - minTs : null,
+      minTsUs: minTs,
+      maxTsUs: maxTs,
+    };
+  }, [selectedRowKeys, visibleFrameMetas]);
 
   // Flatten visible rows (including expanded signal sub-rows) for lightweight DOM virtualization
   const virtualRows = useMemo<VirtualTraceRowItem[]>(() => {
@@ -1338,7 +1557,11 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     return out;
   }, [mode, filteredChrono, filteredFixed, relativeTime, expanded]);
 
-  const virtStart = Math.max(0, Math.floor(virtScrollTop / TRACE_ROW_H) - TRACE_OVERSCAN);
+  const maxVirtIdx = Math.max(0, virtualRows.length - 1);
+  const virtStart = Math.max(
+    0,
+    Math.min(maxVirtIdx, Math.floor(virtScrollTop / TRACE_ROW_H) - TRACE_OVERSCAN)
+  );
   const virtEnd = Math.min(
     virtualRows.length,
     Math.ceil((virtScrollTop + virtViewportH) / TRACE_ROW_H) + TRACE_OVERSCAN
@@ -1347,6 +1570,17 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const virtTopPad = virtStart * TRACE_ROW_H;
   const virtBottomPad = Math.max(0, (virtualRows.length - virtEnd) * TRACE_ROW_H);
   const traceColCount = mode === "fixed" ? 14 : 12;
+
+  // Reset scrollTop if filtering/mode change shrinks virtualRows past current scroll offset
+  useEffect(() => {
+    const el = tableWrapRef.current;
+    if (!el) return;
+    const totalH = virtualRows.length * TRACE_ROW_H;
+    if (virtualRows.length === 0 || el.scrollTop >= totalH) {
+      el.scrollTop = 0;
+      setVirtScrollTop(0);
+    }
+  }, [virtualRows.length, mode, searchText, activeBusTab]);
 
   const renderFilterDropZone = (
     list: FilterListKind,
@@ -2029,15 +2263,46 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                 }
               }}
               onKeyDown={(ev) => {
-                if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "End"].includes(ev.key)) {
+                if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+                  const metas = visibleFrameMetasRef.current;
+                  if (metas.length === 0) return;
+                  ev.preventDefault();
+                  triggerAutoPause();
+                  const curKey = selectionFocusKeyRef.current ?? selectionAnchorKeyRef.current;
+                  const curIdx = curKey ? metas.findIndex((m) => m.key === curKey) : -1;
+                  const nextIdx =
+                    curIdx < 0
+                      ? ev.key === "ArrowDown"
+                        ? 0
+                        : metas.length - 1
+                      : Math.max(0, Math.min(metas.length - 1, curIdx + (ev.key === "ArrowDown" ? 1 : -1)));
+                  const nextKey = metas[nextIdx].key;
+
+                  if (ev.shiftKey) {
+                    const anchorKey = selectionAnchorKeyRef.current ?? metas[Math.max(0, curIdx)].key;
+                    selectionAnchorKeyRef.current = anchorKey;
+                    const anchorIdx = metas.findIndex((m) => m.key === anchorKey);
+                    const lo = Math.min(anchorIdx >= 0 ? anchorIdx : nextIdx, nextIdx);
+                    const hi = Math.max(anchorIdx >= 0 ? anchorIdx : nextIdx, nextIdx);
+                    setSelectedRowKeys(new Set(metas.slice(lo, hi + 1).map((m) => m.key)));
+                    selectionFocusKeyRef.current = nextKey;
+                  } else {
+                    setSelectedRowKeys(new Set([nextKey]));
+                    selectionAnchorKeyRef.current = nextKey;
+                    selectionFocusKeyRef.current = nextKey;
+                  }
+                } else if (["PageUp", "PageDown", "End"].includes(ev.key)) {
                   triggerAutoPause();
                 } else if (ev.key === "Home" && autoPausedRef.current) {
                   resumeTrace();
                 }
               }}
-              onClick={() => {
+              onClick={(ev) => {
                 setSelectedFilterKeys(new Set());
                 setSelectedStatIds(new Set());
+                if (ev.target === ev.currentTarget) {
+                  clearTraceSelection();
+                }
               }}
             >
               <table className="data-table">
@@ -2074,7 +2339,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                           rowKey={item.key}
                           displayTime={item.displayTime}
                           isOpen={!!expanded[item.key]}
-                          isSel={selectedRowKey === item.key}
+                          isSel={selectedRowKeys.has(item.key)}
                           onBeginDrag={beginMessageDrag}
                           onSelect={handleSelectTraceRow}
                           onToggleExpand={toggleExpand}
@@ -2115,7 +2380,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                           rowKey={item.key}
                           displayTime={item.displayTime}
                           isOpen={!!expanded[item.key]}
-                          isSel={selectedRowKey === item.key}
+                          isSel={selectedRowKeys.has(item.key)}
                           onBeginDrag={beginMessageDrag}
                           onSelect={handleSelectTraceRow}
                           onToggleExpand={toggleExpand}
@@ -2154,6 +2419,38 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                   )}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {/* Multi-Frame Selection Measurement Strip (Δt for 2 frames / Count + Span for N frames) */}
+          {traceSelectionSummary.count >= 2 && traceSelectionSummary.diffUs !== null && (
+            <div className="trace-selection-bar">
+              <span className="pill pill-blue">已选 {traceSelectionSummary.count} 帧</span>
+              <span className="trace-selection-metric">
+                <Clock size={12} color="#005fb8" />
+                <span>{traceSelectionSummary.count === 2 ? "时间差 Δt:" : "时间跨度 Δt:"}</span>
+                <b>{formatTimeDiffUs(traceSelectionSummary.diffUs)}</b>
+              </span>
+              {traceSelectionSummary.minTsUs !== null && traceSelectionSummary.maxTsUs !== null && (
+                <>
+                  <span className="trace-selection-sep" />
+                  <span className="trace-selection-metric" style={{ color: "#3b5878", fontSize: 11 }}>
+                    {traceSelectionSummary.count === 2 ? "T1" : "首帧"}:{" "}
+                    {(traceSelectionSummary.minTsUs / 1_000_000).toFixed(6)}s →{" "}
+                    {traceSelectionSummary.count === 2 ? "T2" : "末帧"}:{" "}
+                    {(traceSelectionSummary.maxTsUs / 1_000_000).toFixed(6)}s
+                  </span>
+                </>
+              )}
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ marginLeft: "auto", height: 20, padding: "0 6px", fontSize: 10.5, color: "#0b3c6e" }}
+                title="清除报文多选 (Esc)"
+                onClick={clearTraceSelection}
+              >
+                <X size={11} /> 清除选择
+              </button>
             </div>
           )}
 
@@ -2200,13 +2497,28 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
 
       {/* Bottom CANoe-style Time & Bus Sheet Tabs Status Bar */}
       <div className="ind-statusbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 16, fontFamily: "var(--font-mono)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 14, fontFamily: "var(--font-mono)" }}>
           <span>
             Time: <b>{latestTimeSec.toFixed(6)}s</b> ({relativeTime ? "Δt" : "Abs"})
           </span>
           <span>
             Events: <b>{mode === "chronological" ? filteredChrono.length : filteredFixed.length}</b> / {total}
           </span>
+          {traceSelectionSummary.count === 1 && (
+            <span style={{ color: "var(--text-muted)", fontFamily: "var(--font-ui)" }}>
+              已选 1 帧（Ctrl / Shift 多选可测 Δt 与计数）
+            </span>
+          )}
+          {traceSelectionSummary.count === 2 && traceSelectionSummary.diffUs !== null && (
+            <span style={{ color: "#005fb8", fontWeight: 600 }}>
+              Selected: 2 | Δt: {formatTimeDiffUs(traceSelectionSummary.diffUs)}
+            </span>
+          )}
+          {traceSelectionSummary.count > 2 && (
+            <span style={{ color: "#005fb8", fontWeight: 600 }}>
+              Selected: {traceSelectionSummary.count} 帧
+            </span>
+          )}
           <span style={{ color: paused ? "#b86200" : "#167936", fontWeight: 600 }}>
             {paused ? (autoPaused ? "AUTO-PAUSED" : "PAUSED") : "LIVE"}
           </span>
@@ -2274,11 +2586,15 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         </div>
       )}
 
-      {/* Right-click Trace Row Menu (Quick shortcut alongside Drag & Drop) */}
+      {/* Viewport-Clamped Right-click Trace Row Menu */}
       {rowMenu && (
         <div
+          ref={rowMenuRef}
           className="context-menu"
-          style={{ left: rowMenu.x, top: rowMenu.y }}
+          style={{
+            left: rowMenuPos?.left ?? Math.max(8, Math.min(rowMenu.x, window.innerWidth - 230)),
+            top: rowMenuPos?.top ?? Math.max(8, Math.min(rowMenu.y, window.innerHeight - 140)),
+          }}
           onClick={(e) => e.stopPropagation()}
         >
           <div style={{ padding: "3px 8px 5px", fontSize: 11, color: "var(--text-muted)", borderBottom: "1px solid var(--border)" }}>

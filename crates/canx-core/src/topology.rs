@@ -28,6 +28,7 @@ pub enum NodeTypeTag {
     Oscilloscope,
     LogReplay,
     CustomModule,
+    XcpMaster,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +385,285 @@ impl Default for CustomModuleConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XcpByteOrder {
+    Intel,
+    Motorola,
+}
+
+impl Default for XcpByteOrder {
+    fn default() -> Self {
+        XcpByteOrder::Intel
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XcpAcquisitionMode {
+    Auto,
+    Daq,
+    Polling,
+}
+
+impl Default for XcpAcquisitionMode {
+    fn default() -> Self {
+        XcpAcquisitionMode::Auto
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XcpCompareMode {
+    PanelVars,
+    FullSegment,
+    Hybrid,
+}
+
+impl Default for XcpCompareMode {
+    fn default() -> Self {
+        XcpCompareMode::Hybrid
+    }
+}
+
+fn default_master_can_id() -> u32 {
+    0x554
+}
+fn default_slave_can_id() -> u32 {
+    0x555
+}
+fn default_max_cto() -> u8 {
+    8
+}
+fn default_max_dto() -> u8 {
+    8
+}
+fn default_addr_granularity() -> u8 {
+    1
+}
+fn default_xcp_timeout_ms() -> u32 {
+    1000
+}
+fn default_xcp_retries() -> u8 {
+    2
+}
+fn default_polling_period_ms() -> u32 {
+    50
+}
+fn default_wp_page() -> u8 {
+    1
+}
+fn default_scope_window_sec() -> f64 {
+    15.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XcpProtocolConfig {
+    #[serde(default = "default_master_can_id")]
+    pub master_can_id: u32,
+    #[serde(default = "default_slave_can_id")]
+    pub slave_can_id: u32,
+    #[serde(default)]
+    pub broadcast_can_id: Option<u32>,
+    #[serde(default)]
+    pub is_extended: bool,
+    #[serde(default)]
+    pub is_fd: bool,
+    #[serde(default)]
+    pub max_dlc_required: bool,
+    #[serde(default = "default_max_cto")]
+    pub max_cto: u8,
+    #[serde(default = "default_max_dto")]
+    pub max_dto: u8,
+    #[serde(default)]
+    pub byte_order: XcpByteOrder,
+    #[serde(default = "default_addr_granularity")]
+    pub addr_granularity: u8,
+    #[serde(default = "default_xcp_timeout_ms")]
+    pub timeout_ms: u32,
+    #[serde(default = "default_xcp_retries")]
+    pub max_retries: u8,
+    #[serde(default)]
+    pub acquisition_mode: XcpAcquisitionMode,
+    #[serde(default = "default_polling_period_ms")]
+    pub polling_period_ms: u32,
+    #[serde(default)]
+    pub default_event_channel: u16,
+    #[serde(default)]
+    pub timestamp_bytes: u8,
+    #[serde(default)]
+    pub cal_segment: u8,
+    #[serde(default = "default_wp_page")]
+    pub wp_page: u8,
+    #[serde(default)]
+    pub rp_page: u8,
+    #[serde(default)]
+    pub compare_mode: XcpCompareMode,
+    #[serde(default = "default_true")]
+    pub auto_unlock_on_connect: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_consistency_on_connect: bool,
+}
+
+impl Default for XcpProtocolConfig {
+    fn default() -> Self {
+        Self {
+            master_can_id: default_master_can_id(),
+            slave_can_id: default_slave_can_id(),
+            broadcast_can_id: None,
+            is_extended: false,
+            is_fd: false,
+            max_dlc_required: false,
+            max_cto: default_max_cto(),
+            max_dto: default_max_dto(),
+            byte_order: XcpByteOrder::Intel,
+            addr_granularity: default_addr_granularity(),
+            timeout_ms: default_xcp_timeout_ms(),
+            max_retries: default_xcp_retries(),
+            acquisition_mode: XcpAcquisitionMode::Auto,
+            polling_period_ms: default_polling_period_ms(),
+            default_event_channel: 0,
+            timestamp_bytes: 0,
+            cal_segment: 0,
+            wp_page: default_wp_page(),
+            rp_page: 0,
+            compare_mode: XcpCompareMode::Hybrid,
+            auto_unlock_on_connect: true,
+            auto_check_consistency_on_connect: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XcpSubWindowKind {
+    Measure,
+    Calibration,
+    Oscilloscope,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XcpWindowItem {
+    pub symbol: String,
+    /// Per-measurement acquisition mode override (`None` = inherit module default)
+    #[serde(default)]
+    pub acq_mode: Option<XcpAcquisitionMode>,
+    #[serde(default)]
+    pub event_channel: Option<u16>,
+    /// DAQ prescaler multiplier (1..=255, effective period = event_period * prescaler)
+    #[serde(default)]
+    pub prescaler: Option<u8>,
+    /// Per-measurement polling interval in ms when using Polling mode
+    #[serde(default)]
+    pub polling_period_ms: Option<u32>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub show_slider: bool,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XcpScopeWindowOptions {
+    #[serde(default = "default_scope_window_sec")]
+    pub time_window_sec: f64,
+    #[serde(default)]
+    pub layout_mode: Option<String>, // "separate" | "overlay"
+    #[serde(default)]
+    pub show_points: bool,
+}
+
+impl Default for XcpScopeWindowOptions {
+    fn default() -> Self {
+        Self {
+            time_window_sec: default_scope_window_sec(),
+            layout_mode: Some("separate".to_string()),
+            show_points: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XcpSubWindowConfig {
+    pub id: String,
+    pub kind: XcpSubWindowKind,
+    pub title: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default)]
+    pub z_index: i32,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub items: Vec<XcpWindowItem>,
+    #[serde(default)]
+    pub scope_options: Option<XcpScopeWindowOptions>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct XcpExperimentPanelConfig {
+    #[serde(default)]
+    pub windows: Vec<XcpSubWindowConfig>,
+    #[serde(default)]
+    pub grid_snap: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XcpSymbolKind {
+    Measurement,
+    Characteristic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XcpSysVarBinding {
+    pub symbol_name: String,
+    pub symbol_kind: XcpSymbolKind,
+    pub sysvar_name: String,
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XcpRecordingConfig {
+    #[serde(default)]
+    pub output_dir: String,
+    #[serde(default)]
+    pub file_prefix: String,
+}
+
+impl Default for XcpRecordingConfig {
+    fn default() -> Self {
+        Self {
+            output_dir: "logs/xcp".to_string(),
+            file_prefix: "xcp_rec".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct XcpMasterConfig {
+    #[serde(default)]
+    pub a2l_path: String,
+    #[serde(default)]
+    pub hex_path: String,
+    #[serde(default)]
+    pub seed_key_dll_path: String,
+    #[serde(default)]
+    pub protocol: XcpProtocolConfig,
+    #[serde(default)]
+    pub panel: XcpExperimentPanelConfig,
+    #[serde(default)]
+    pub sysvar_bindings: Vec<XcpSysVarBinding>,
+    #[serde(default)]
+    pub recording: XcpRecordingConfig,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "config", rename_all = "snake_case")]
 pub enum NodeKind {
@@ -395,6 +675,7 @@ pub enum NodeKind {
     Oscilloscope(ScopeNodeConfig),
     LogReplay(LogReplayConfig),
     CustomModule(CustomModuleConfig),
+    XcpMaster(XcpMasterConfig),
 }
 
 impl NodeKind {
@@ -408,6 +689,7 @@ impl NodeKind {
             NodeKind::Oscilloscope(_) => NodeTypeTag::Oscilloscope,
             NodeKind::LogReplay(_) => NodeTypeTag::LogReplay,
             NodeKind::CustomModule(_) => NodeTypeTag::CustomModule,
+            NodeKind::XcpMaster(_) => NodeTypeTag::XcpMaster,
         }
     }
 }
@@ -638,13 +920,18 @@ impl CanxProject {
                 bus_name: bus_node.name.clone(),
                 reason: "Automation Scripts cannot attach to an Isolated Replay Bus (use a separate Live Bus)".to_string(),
             }),
+            (BusMode::Replay, NodeKind::XcpMaster(_)) => Err(TopologyError::ReplayBusConflict {
+                bus_name: bus_node.name.clone(),
+                reason: "XCP Master cannot attach to an Isolated Replay Bus (attach to a Live CAN Bus)".to_string(),
+            }),
 
-            // Live bus accepts CanChannel, ECU nodes, Automation scripts, Trace, Oscilloscope, CustomModule(with CAN port) — NOT LogReplay!
+            // Live bus accepts CanChannel, ECU nodes, Automation scripts, Trace, Oscilloscope, XcpMaster, CustomModule(with CAN port) — NOT LogReplay!
             (BusMode::Live, NodeKind::CanChannel(_))
             | (BusMode::Live, NodeKind::EcuNode(_))
             | (BusMode::Live, NodeKind::AutomationScript(_))
             | (BusMode::Live, NodeKind::Trace(_))
-            | (BusMode::Live, NodeKind::Oscilloscope(_)) => Ok(()),
+            | (BusMode::Live, NodeKind::Oscilloscope(_))
+            | (BusMode::Live, NodeKind::XcpMaster(_)) => Ok(()),
 
             (BusMode::Live, NodeKind::CustomModule(cm)) => {
                 if find_port(cm, other_handle, true).is_some() {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   applyNodeChanges,
   Background,
@@ -31,11 +31,15 @@ import {
   Disc3,
   ExternalLink,
   FlaskConical,
+  Gauge,
+  HelpCircle,
+  LayoutGrid,
   ListTree,
   Play,
   Radio,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { CanxProject, TopologyNode } from "../../types/canx";
@@ -178,7 +182,7 @@ function buildRoundedOrthogonalPath(
  * - Uses smooth rounded orthogonal corners whenever a module extends outside the bus endpoints.
  * - Renders a draggable tap junction circle directly on the horizontal CAN Bus rail.
  */
-const CanBusPerpendicularEdge: React.FC<EdgeProps> = ({
+const CanBusPerpendicularEdge: React.FC<EdgeProps> = React.memo(({
   id,
   source,
   target,
@@ -446,7 +450,7 @@ const CanBusPerpendicularEdge: React.FC<EdgeProps> = ({
       </circle>
     </g>
   );
-};
+});
 
 /**
  * Horizontal CAN Bus Rail Node:
@@ -454,7 +458,7 @@ const CanBusPerpendicularEdge: React.FC<EdgeProps> = ({
  * - Zero visible fixed dots; dense invisible magnetic snap handles across the full length
  *   so dropping a wire ANYWHERE along the bus snaps cleanly and reliably!
  */
-const CanBusRailNode: React.FC<NodeProps> = ({ id, data, selected, positionAbsoluteX }) => {
+const CanBusRailNode: React.FC<NodeProps> = React.memo(({ id, data, selected, positionAbsoluteX }) => {
   const { topo, busLength, onDoubleClick, onBusResizePreview, onBusResizeCommit } =
     data as unknown as CanxFlowData;
   const isConnecting = useStore((s) => Boolean(s.connection?.inProgress));
@@ -590,12 +594,12 @@ const CanBusRailNode: React.FC<NodeProps> = ({ id, data, selected, positionAbsol
       </div>
     </div>
   );
-};
+});
 
 /**
  * Compact Antigravity-style Card for non-bus modules.
  */
-const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
+const CanxModuleNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
   const { topo, running, onDoubleClick, onRunAuto } = data as unknown as CanxFlowData;
 
   const meta = (() => {
@@ -635,6 +639,12 @@ const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
           icon: <Disc3 size={14} color="#d97706" />,
           badge: "Replay",
           badgeCls: "pill-amber",
+        };
+      case "xcp_master":
+        return {
+          icon: <Gauge size={14} color="#0f766e" />,
+          badge: "XCP",
+          badgeCls: "pill-green",
         };
       default:
         return { icon: null, badge: "", badgeCls: "pill-slate" };
@@ -758,10 +768,44 @@ const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
             {topo.config.signals.length} 个监控信号 · 窗口 {topo.config.time_window_sec}s
           </div>
         )}
+
+        {topo.kind === "xcp_master" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div
+              style={{
+                fontFamily: "var(--font-mono)",
+                fontSize: 10.5,
+                color: "var(--text-secondary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={topo.config.a2l_path || "未加载 A2L"}
+            >
+              A2L: {topo.config.a2l_path ? topo.config.a2l_path.split(/[\\/]/).pop() : "未加载"}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+              <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)" }}>
+                0x{topo.config.protocol.master_can_id.toString(16).toUpperCase()}→0x
+                {topo.config.protocol.slave_can_id.toString(16).toUpperCase()}
+              </span>
+              <button
+                className="btn btn-sm nodrag"
+                style={{ padding: "2px 6px", fontSize: 10.5 }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  useCanxStore.getState().openXcpExperimentWindow(topo);
+                }}
+              >
+                <LayoutGrid size={10} /> 实验面板
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
-};
+});
 
 /**
  * Custom Multi-Port Module Node:
@@ -769,7 +813,7 @@ const CanxModuleNode: React.FC<NodeProps> = ({ data, selected }) => {
  * with non-overlapping dedicated connector rails (Top / Bottom) and dual-column port rows (Left / Right),
  * semantic protocol badges (CAN / SIG / EVT / JSON), physically oriented flow arrows, and unclipped pins.
  */
-const CustomModuleFlowNode: React.FC<NodeProps> = ({ id, data, selected }) => {
+const CustomModuleFlowNode: React.FC<NodeProps> = React.memo(({ id, data, selected }) => {
   const { topo, running, onDoubleClick } = data as unknown as CanxFlowData;
   const updateNodeInternals = useUpdateNodeInternals();
 
@@ -1016,14 +1060,14 @@ const CustomModuleFlowNode: React.FC<NodeProps> = ({ id, data, selected }) => {
                     {portDirArrow("bottom", p.direction)}
                   </span>
                 </div>
-                <Handle
-                  id={p.id}
-                  type="source"
-                  position={Position.Bottom}
-                  className="cm-node-handle"
-                  style={buildPinStyle("bottom", p.kind, p.direction)}
-                  title={portTitle(p)}
-                />
+                  <Handle
+                    id={p.id}
+                    type="source"
+                    position={Position.Bottom}
+                    className="cm-node-handle"
+                    style={buildPinStyle("bottom", p.kind, p.direction)}
+                    title={portTitle(p)}
+                  />
               </div>
             );
           })}
@@ -1031,7 +1075,7 @@ const CustomModuleFlowNode: React.FC<NodeProps> = ({ id, data, selected }) => {
       )}
     </div>
   );
-};
+});
 
 const nodeTypes = {
   canBusRail: CanBusRailNode,
@@ -1192,7 +1236,23 @@ const TopologyCanvasInner: React.FC = () => {
   rfNodesRef.current = rfNodes;
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [ctxMenuPos, setCtxMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [hintDismissed, setHintDismissed] = useState(false);
   const draggingNodeIdsRef = useRef<Set<string>>(new Set());
+
+  useLayoutEffect(() => {
+    if (!ctxMenu) {
+      setCtxMenuPos(null);
+      return;
+    }
+    const el = ctxMenuRef.current;
+    const w = el?.offsetWidth || 190;
+    const h = el?.offsetHeight || 110;
+    const left = Math.max(8, Math.min(ctxMenu.x, window.innerWidth - w - 8));
+    const top = Math.max(8, Math.min(ctxMenu.y, window.innerHeight - h - 8));
+    setCtxMenuPos({ left, top });
+  }, [ctxMenu]);
 
   useEffect(() => {
     const close = () => setCtxMenu(null);
@@ -1258,36 +1318,70 @@ const TopologyCanvasInner: React.FC = () => {
     [resizeBus]
   );
 
-  // Sync project nodes -> local React Flow state (ZERO circular dependencies!)
+  // Sync project nodes -> local React Flow state (ZERO circular dependencies, preserves node.data identity!)
   useEffect(() => {
     if (!project) return;
+    const nextRunning = measurementState === "running";
     setRfNodes((prev) => {
       const prevMap = new Map(prev.map((n) => [n.id, n]));
-      return project.nodes.map((n) => {
+      let anyChanged = prev.length !== project.nodes.length;
+      const nextNodes = project.nodes.map((n) => {
         const existing = prevMap.get(n.id);
         const keepPos =
           existing && draggingNodeIdsRef.current.has(n.id) ? existing.position : n.position;
+        const nextType =
+          n.kind === "can_bus"
+            ? "canBusRail"
+            : n.kind === "custom_module"
+            ? "customModule"
+            : "canxModule";
+        const nextSelected = n.id === selectedNodeId;
+        const nextBusLength =
+          n.kind === "can_bus" ? n.config.length ?? DEFAULT_BUS_LENGTH : undefined;
+
+        const prevData = existing?.data as unknown as CanxFlowData | undefined;
+        const dataSame =
+          prevData !== undefined &&
+          prevData.topo === n &&
+          prevData.running === nextRunning &&
+          prevData.busLength === nextBusLength &&
+          prevData.onDoubleClick === openNodeWindow &&
+          prevData.onRunAuto === runAutomationNode &&
+          prevData.onBusResizePreview === handleBusResizePreview &&
+          prevData.onBusResizeCommit === handleBusResizeCommit;
+
+        const nextData: CanxFlowData = dataSame
+          ? prevData
+          : {
+              topo: n,
+              running: nextRunning,
+              busLength: nextBusLength,
+              onDoubleClick: openNodeWindow,
+              onRunAuto: runAutomationNode,
+              onBusResizePreview: handleBusResizePreview,
+              onBusResizeCommit: handleBusResizeCommit,
+            };
+
+        if (
+          existing &&
+          dataSame &&
+          existing.type === nextType &&
+          Boolean(existing.selected) === nextSelected &&
+          existing.position.x === keepPos.x &&
+          existing.position.y === keepPos.y
+        ) {
+          return existing;
+        }
+        anyChanged = true;
         return {
           id: n.id,
-          type:
-            n.kind === "can_bus"
-              ? "canBusRail"
-              : n.kind === "custom_module"
-              ? "customModule"
-              : "canxModule",
+          type: nextType,
           position: keepPos,
-          selected: n.id === selectedNodeId,
-          data: {
-            topo: n,
-            running: measurementState === "running",
-            busLength: n.kind === "can_bus" ? n.config.length ?? DEFAULT_BUS_LENGTH : undefined,
-            onDoubleClick: openNodeWindow,
-            onRunAuto: runAutomationNode,
-            onBusResizePreview: handleBusResizePreview,
-            onBusResizeCommit: handleBusResizeCommit,
-          } satisfies CanxFlowData,
+          selected: nextSelected,
+          data: nextData,
         };
       });
+      return anyChanged ? nextNodes : prev;
     });
   }, [
     project,
@@ -1513,118 +1607,136 @@ const TopologyCanvasInner: React.FC = () => {
   };
 
   return (
-    <div style={{ width: "100%", height: "100%", position: "relative" }}>
-      <ReactFlow
-        nodes={rfNodes}
-        edges={flowEdges}
-        nodeTypes={nodeTypes}
-        edgeTypes={edgeTypes}
-        connectionMode={ConnectionMode.Loose}
-        connectionRadius={44}
-        onNodesChange={onNodesChange}
-        onNodeDragStart={onNodeDragStart}
-        onNodeDragStop={onNodeDragStop}
-        onConnect={onConnect}
-        onConnectEnd={onConnectEnd}
-        onNodeClick={(_, node) => {
-          selectNode(node.id);
-          setSelectedEdgeId(null);
-        }}
-        onEdgeClick={(_, edge) => {
-          setSelectedEdgeId(edge.id);
-          selectNode(null);
-        }}
-        onPaneClick={() => {
-          setSelectedEdgeId(null);
-          selectNode(null);
-          setCtxMenu(null);
-        }}
-        onEdgeContextMenu={(ev, edge) => {
-          ev.preventDefault();
-          setSelectedEdgeId(edge.id);
-          setCtxMenu({
-            x: ev.clientX,
-            y: ev.clientY,
-            type: "edge",
-            id: edge.id,
-            label: `${edge.source} ↔ ${edge.target}`,
-          });
-        }}
-        onNodeContextMenu={(ev, node) => {
-          ev.preventDefault();
-          const topo = (node.data as unknown as CanxFlowData)?.topo;
-          if (!topo) return;
-          selectNode(node.id);
-          setCtxMenu({
-            x: ev.clientX,
-            y: ev.clientY,
-            type: "node",
-            id: node.id,
-            label: topo.name,
-            node: topo,
-          });
-        }}
-        deleteKeyCode={null}
-        fitView
-        fitViewOptions={{ padding: 0.14 }}
-        proOptions={{ hideAttribution: true }}
-      >
-        <Background variant={BackgroundVariant.Dots} gap={20} size={1.1} color="#d5dce6" />
-        <Controls showInteractive={false} />
-        <MiniMap
-          style={{
-            background: "#ffffff",
-            border: "1px solid #e5e7eb",
-            borderRadius: 8,
+    <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column" }}>
+      <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
+        <ReactFlow
+          nodes={rfNodes}
+          edges={flowEdges}
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+          connectionMode={ConnectionMode.Loose}
+          connectionRadius={44}
+          onNodesChange={onNodesChange}
+          onNodeDragStart={onNodeDragStart}
+          onNodeDragStop={onNodeDragStop}
+          onConnect={onConnect}
+          onConnectEnd={onConnectEnd}
+          onNodeClick={(_, node) => {
+            selectNode(node.id);
+            setSelectedEdgeId(null);
           }}
-          maskColor="rgba(241, 243, 244, 0.72)"
-          nodeColor={(n) => {
-            const topo = (n.data as unknown as CanxFlowData)?.topo;
-            if (!topo) return "#94a3b8";
-            if (topo.kind === "can_bus") return topo.config.mode === "live" ? "#1a73e8" : "#d97706";
-            if (topo.kind === "can_channel") return "#60a5fa";
-            if (topo.kind === "log_replay") return "#f59e0b";
-            if (topo.kind === "custom_module") return "#005fb8";
-            return "#8b5cf6";
+          onEdgeClick={(_, edge) => {
+            setSelectedEdgeId(edge.id);
+            selectNode(null);
           }}
-        />
-      </ReactFlow>
-
-      {/* Top-Right Floating Auto-Layout Optimizer Button */}
-      <div style={{ position: "absolute", top: 10, right: 12, zIndex: 15 }}>
-        <button
-          className="btn"
-          style={{ boxShadow: "var(--shadow-sm)" }}
-          onClick={handleAutoLayout}
-          title="自动优化总线长度、模块排布和垂直连线"
+          onPaneClick={() => {
+            setSelectedEdgeId(null);
+            selectNode(null);
+            setCtxMenu(null);
+          }}
+          onEdgeContextMenu={(ev, edge) => {
+            ev.preventDefault();
+            setSelectedEdgeId(edge.id);
+            setCtxMenu({
+              x: ev.clientX,
+              y: ev.clientY,
+              type: "edge",
+              id: edge.id,
+              label: `${edge.source} ↔ ${edge.target}`,
+            });
+          }}
+          onNodeContextMenu={(ev, node) => {
+            ev.preventDefault();
+            const topo = (node.data as unknown as CanxFlowData)?.topo;
+            if (!topo) return;
+            selectNode(node.id);
+            setCtxMenu({
+              x: ev.clientX,
+              y: ev.clientY,
+              type: "node",
+              id: node.id,
+              label: topo.name,
+              node: topo,
+            });
+          }}
+          deleteKeyCode={null}
+          fitView
+          fitViewOptions={{ padding: 0.14 }}
+          proOptions={{ hideAttribution: true }}
         >
-          <Sparkles size={12} color="#005fb8" /> 自动优化拓扑
-        </button>
+          <Background variant={BackgroundVariant.Dots} gap={20} size={1.1} color="#d5dce6" />
+          <Controls showInteractive={false} />
+          <MiniMap
+            style={{
+              background: "#ffffff",
+              border: "1px solid #e5e7eb",
+              borderRadius: 8,
+            }}
+            maskColor="rgba(241, 243, 244, 0.72)"
+            nodeColor={(n) => {
+              const topo = (n.data as unknown as CanxFlowData)?.topo;
+              if (!topo) return "#94a3b8";
+              if (topo.kind === "can_bus") return topo.config.mode === "live" ? "#1a73e8" : "#d97706";
+              if (topo.kind === "can_channel") return "#60a5fa";
+              if (topo.kind === "log_replay") return "#f59e0b";
+              if (topo.kind === "custom_module") return "#005fb8";
+              return "#8b5cf6";
+            }}
+          />
+        </ReactFlow>
+
+        {/* Top-Right Floating Auto-Layout Optimizer Button (+ compact ? hint restore) */}
+        <div style={{ position: "absolute", top: 10, right: 12, zIndex: 15, display: "flex", gap: 4 }}>
+          {hintDismissed && (
+            <button
+              className="btn btn-icon"
+              style={{ boxShadow: "var(--shadow-sm)" }}
+              onClick={() => setHintDismissed(false)}
+              title="显示画布操作提示条"
+            >
+              <HelpCircle size={13} color="#4a5565" />
+            </button>
+          )}
+          <button
+            className="btn"
+            style={{ boxShadow: "var(--shadow-sm)" }}
+            onClick={handleAutoLayout}
+            title="自动优化总线长度、模块排布和垂直连线"
+          >
+            <Sparkles size={12} color="#005fb8" /> 自动优化拓扑
+          </button>
+        </div>
       </div>
 
-      {/* Subtle Floating Hint Bar */}
-      <div
-        style={{
-          position: "absolute",
-          left: 10,
-          bottom: 10,
-          background: "#f4f6f9",
-          border: "1px solid var(--border-strong)",
-          borderRadius: 2,
-          padding: "3px 9px",
-          fontSize: 11,
-          color: "var(--text-secondary)",
-          pointerEvents: "none",
-        }}
-      >
-        拖线至总线任意位置自动吸附 · 拖动总线两端调整长度 · 双击打开独立窗口 · 选中模块或连线按 <b>Del</b> 或右键删除
-      </div>
+      {/* Dedicated Non-Overlapping 24px Footer Hint Strip (below ReactFlow, never covers Controls/MiniMap) */}
+      {!hintDismissed && (
+        <div className="canvas-hint-strip">
+          <span
+            className="canvas-hint-text"
+            title="拖线至总线任意位置自动吸附 · 拖动总线两端调整长度 · 双击打开独立窗口 · 选中模块或连线按 Del 或右键删除"
+          >
+            拖线至总线任意位置自动吸附 · 拖动总线两端调整长度 · 双击打开独立窗口 · 选中模块或连线按 <b>Del</b> 或右键删除
+          </span>
+          <button
+            type="button"
+            className="canvas-hint-close"
+            title="隐藏操作提示条"
+            onClick={() => setHintDismissed(true)}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
 
-      {/* Right-Click Context Menu */}
+      {/* Viewport-Clamped Right-Click Context Menu */}
       {ctxMenu && (
         <div
+          ref={ctxMenuRef}
           className="context-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          style={{
+            left: ctxMenuPos?.left ?? Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 200)),
+            top: ctxMenuPos?.top ?? Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 120)),
+          }}
           onClick={(e) => e.stopPropagation()}
         >
           <div

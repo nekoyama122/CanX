@@ -251,7 +251,8 @@ export type TopologyNode =
   | { id: string; name: string; position: { x: number; y: number }; kind: "trace"; config: TraceNodeConfig }
   | { id: string; name: string; position: { x: number; y: number }; kind: "oscilloscope"; config: ScopeNodeConfig }
   | { id: string; name: string; position: { x: number; y: number }; kind: "log_replay"; config: LogReplayConfig }
-  | { id: string; name: string; position: { x: number; y: number }; kind: "custom_module"; config: CustomModuleConfig };
+  | { id: string; name: string; position: { x: number; y: number }; kind: "custom_module"; config: CustomModuleConfig }
+  | { id: string; name: string; position: { x: number; y: number }; kind: "xcp_master"; config: XcpMasterConfig };
 
 export interface TopologyEdge {
   id: string;
@@ -566,3 +567,266 @@ export interface AutomationResult {
   runtime_ms?: number;
   cases?: TestCaseRuntime[];
 }
+
+// =========================================================================
+// XCP Calibration & Experiment Panel Types
+// =========================================================================
+
+export type XcpByteOrder = "intel" | "motorola";
+export type XcpAcquisitionMode = "auto" | "daq" | "polling";
+export type XcpCompareMode = "panel_vars" | "full_segment" | "hybrid";
+export type XcpSubWindowKind = "measure" | "calibration" | "oscilloscope";
+export type XcpSymbolKind = "measurement" | "characteristic";
+export type XcpConnectionState = "disconnected" | "connecting" | "connected" | "measuring" | "error";
+export type XcpConsistencyState = "unknown" | "consistent" | "mismatch";
+
+export interface XcpProtocolConfig {
+  master_can_id: number;
+  slave_can_id: number;
+  broadcast_can_id?: number | null;
+  is_extended: boolean;
+  is_fd: boolean;
+  max_dlc_required: boolean;
+  max_cto: number;
+  max_dto: number;
+  byte_order: XcpByteOrder;
+  addr_granularity: number;
+  timeout_ms: number;
+  max_retries: number;
+  acquisition_mode: XcpAcquisitionMode;
+  polling_period_ms: number;
+  default_event_channel: number;
+  timestamp_bytes: number;
+  cal_segment: number;
+  wp_page: number;
+  rp_page: number;
+  compare_mode: XcpCompareMode;
+  auto_unlock_on_connect: boolean;
+  auto_check_consistency_on_connect: boolean;
+}
+
+export interface XcpWindowItem {
+  symbol: string;
+  acq_mode?: XcpAcquisitionMode | null;
+  event_channel?: number | null;
+  prescaler?: number | null;
+  polling_period_ms?: number | null;
+  color?: string | null;
+  visible: boolean;
+  show_slider: boolean;
+  format?: string | null;
+}
+
+export interface XcpScopeWindowOptions {
+  time_window_sec: number;
+  layout_mode?: "separate" | "overlay" | null;
+  show_points: boolean;
+}
+
+export interface XcpSubWindowConfig {
+  id: string;
+  kind: XcpSubWindowKind;
+  title: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  z_index: number;
+  minimized: boolean;
+  items: XcpWindowItem[];
+  scope_options?: XcpScopeWindowOptions | null;
+}
+
+export interface XcpExperimentPanelConfig {
+  windows: XcpSubWindowConfig[];
+  grid_snap: boolean;
+}
+
+export interface XcpSysVarBinding {
+  symbol_name: string;
+  symbol_kind: XcpSymbolKind;
+  sysvar_name: string;
+  group: string;
+}
+
+export interface XcpRecordingConfig {
+  output_dir: string;
+  file_prefix: string;
+}
+
+export interface XcpMasterConfig {
+  a2l_path: string;
+  hex_path: string;
+  seed_key_dll_path: string;
+  protocol: XcpProtocolConfig;
+  panel: XcpExperimentPanelConfig;
+  sysvar_bindings: XcpSysVarBinding[];
+  recording: XcpRecordingConfig;
+}
+
+export interface DaqEventChannel {
+  channel: number;
+  name: string;
+  short_name: string;
+  time_cycle: number;
+  time_unit: number;
+  max_daq_list: number;
+  period_ms: number;
+}
+
+export interface A2lXcpParams {
+  master_can_id?: number | null;
+  slave_can_id?: number | null;
+  broadcast_can_id?: number | null;
+  is_extended: boolean;
+  is_fd: boolean;
+  max_dlc_required: boolean;
+  max_cto?: number | null;
+  max_dto?: number | null;
+  byte_order?: XcpByteOrder | null;
+  addr_granularity?: number | null;
+  events: DaqEventChannel[];
+}
+
+export interface A2lMemorySegment {
+  name: string;
+  description: string;
+  prg_type: string;
+  memory_type: string;
+  address: number;
+  size: number;
+}
+
+export interface A2lSummary {
+  source_path: string;
+  project_name: string;
+  module_name: string;
+  epk?: string | null;
+  byte_order: XcpByteOrder;
+  measurement_count: number;
+  characteristic_count: number;
+  axis_pts_count: number;
+  memory_segments: A2lMemorySegment[];
+  xcp_params?: A2lXcpParams | null;
+  groups: string[];
+}
+
+export interface A2lSymbolSummary {
+  name: string;
+  kind: "measurement" | "characteristic";
+  char_type?: "VALUE" | "VAL_BLK" | "CURVE" | "MAP" | "CUBOID" | "ASCII" | null;
+  datatype?: string | null;
+  address_hex: string;
+  unit: string;
+  lower_limit: number;
+  upper_limit: number;
+  description: string;
+  groups: string[];
+  enum_options?: Record<string, string> | null;
+  read_only: boolean;
+  default_event_channel?: number | null;
+}
+
+export interface SeedKeyDllInfo {
+  path: string;
+  arch: "x64" | "x86";
+  export_symbol: string;
+  available_privileges?: number | null;
+  valid: boolean;
+  error?: string | null;
+}
+
+export interface XcpCalDiffEntry {
+  symbol: string;
+  address_hex: string;
+  hex_value: string;
+  ecu_value: string;
+  byte_len: number;
+}
+
+export interface XcpLoadStats {
+  tx_fps: number;
+  rx_fps: number;
+  dto_fps: number;
+  bytes_per_sec: number;
+  bus_load_pct: number;
+  daq_lists_active: number;
+  odt_allocated: number;
+  odt_entries_allocated: number;
+  odt_max_capacity: number;
+  dto_overrun_count: number;
+  cto_rtt_ms: number;
+  total_tx_frames: number;
+  total_rx_frames: number;
+}
+
+export interface XcpRecordingStatus {
+  active: boolean;
+  file_path: string;
+  channel_count: number;
+  sample_count: number;
+  bytes_written: number;
+  elapsed_sec: number;
+}
+
+export interface XcpSlaveCaps {
+  resource_cal_pag: boolean;
+  resource_daq: boolean;
+  resource_stim: boolean;
+  resource_pgm: boolean;
+  max_cto: number;
+  max_dto: number;
+  byte_order: XcpByteOrder;
+  addr_granularity: number;
+  protocol_version: number;
+  transport_version: number;
+  protected_resources: number;
+  unlocked_resources: number;
+}
+
+export interface XcpSessionStatus {
+  node_id: string;
+  bus_id?: string | null;
+  state: XcpConnectionState;
+  active_page: "wp" | "rp";
+  a2l?: A2lSummary | null;
+  hex_loaded: boolean;
+  hex_path: string;
+  hex_bytes: number;
+  hex_dirty: boolean;
+  seed_key_dll?: SeedKeyDllInfo | null;
+  slave_caps?: XcpSlaveCaps | null;
+  consistency: XcpConsistencyState;
+  calibration_locked: boolean;
+  calibration_lock_reason?: string | null;
+  diff_count: number;
+  diffs: XcpCalDiffEntry[];
+  load: XcpLoadStats;
+  recording: XcpRecordingStatus;
+  last_error?: string | null;
+}
+
+export interface XcpLiveValue {
+  symbol: string;
+  physical: number;
+  raw: number;
+  text?: string | null;
+  unit: string;
+  timestamp_us: number;
+}
+
+export type CharacteristicValue =
+  | { kind: "scalar"; physical: number; raw: number; text?: string | null }
+  | { kind: "array"; values: number[] }
+  | { kind: "curve"; axis_x: number[]; values: number[]; axis_x_unit: string; axis_x_editable: boolean }
+  | {
+      kind: "map";
+      axis_x: number[];
+      axis_y: number[];
+      values: number[][];
+      axis_x_unit: string;
+      axis_y_unit: string;
+      axis_x_editable: boolean;
+      axis_y_editable: boolean;
+    }
+  | { kind: "ascii"; text: string };

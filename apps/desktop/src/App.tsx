@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
@@ -13,6 +13,7 @@ import {
   FlaskConical,
   FolderOpen,
   FolderPlus,
+  Gauge,
   ListTree,
   Lock,
   Play,
@@ -24,22 +25,61 @@ import {
   Square,
   Unlock,
   Variable,
+  X,
 } from "lucide-react";
-import { TopologyCanvas } from "./components/canvas/TopologyCanvas";
-import { CanBusPanel } from "./components/panels/CanBusPanel";
-import { ChannelMappingPanel } from "./components/panels/ChannelMappingPanel";
-import { CustomModulePanel } from "./components/panels/CustomModulePanel";
-import { DbcViewerPanel } from "./components/panels/DbcViewerPanel";
-import { LogReplayPanel } from "./components/panels/LogReplayPanel";
-import { LogsPanel } from "./components/panels/LogsPanel";
 import { NewProjectDialog, SaveAsDialog } from "./components/panels/ProjectDialogs";
-import { ScopePanel } from "./components/panels/ScopePanel";
-import { SysVarPanel } from "./components/panels/SysVarPanel";
-import { TerminalPanel } from "./components/panels/TerminalPanel";
-import { TestModulePanel } from "./components/panels/TestModulePanel";
-import { TracePanel } from "./components/panels/TracePanel";
 import { useCanxStore } from "./store/useCanxStore";
 import type { TopologyNode } from "./types/canx";
+
+const TopologyCanvas = lazy(() =>
+  import("./components/canvas/TopologyCanvas").then((m) => ({ default: m.TopologyCanvas }))
+);
+const CanBusPanel = lazy(() =>
+  import("./components/panels/CanBusPanel").then((m) => ({ default: m.CanBusPanel }))
+);
+const ChannelMappingPanel = lazy(() =>
+  import("./components/panels/ChannelMappingPanel").then((m) => ({
+    default: m.ChannelMappingPanel,
+  }))
+);
+const CustomModulePanel = lazy(() =>
+  import("./components/panels/CustomModulePanel").then((m) => ({ default: m.CustomModulePanel }))
+);
+const DbcViewerPanel = lazy(() =>
+  import("./components/panels/DbcViewerPanel").then((m) => ({ default: m.DbcViewerPanel }))
+);
+const LogReplayPanel = lazy(() =>
+  import("./components/panels/LogReplayPanel").then((m) => ({ default: m.LogReplayPanel }))
+);
+const LogsPanel = lazy(() =>
+  import("./components/panels/LogsPanel").then((m) => ({ default: m.LogsPanel }))
+);
+const ScopePanel = lazy(() =>
+  import("./components/panels/ScopePanel").then((m) => ({ default: m.ScopePanel }))
+);
+const SysVarPanel = lazy(() =>
+  import("./components/panels/SysVarPanel").then((m) => ({ default: m.SysVarPanel }))
+);
+const TerminalPanel = lazy(() =>
+  import("./components/panels/TerminalPanel").then((m) => ({ default: m.TerminalPanel }))
+);
+const TestModulePanel = lazy(() =>
+  import("./components/panels/TestModulePanel").then((m) => ({ default: m.TestModulePanel }))
+);
+const TracePanel = lazy(() =>
+  import("./components/panels/TracePanel").then((m) => ({ default: m.TracePanel }))
+);
+const XcpConfigPanel = lazy(() =>
+  import("./components/panels/XcpConfigPanel").then((m) => ({ default: m.XcpConfigPanel }))
+);
+const XcpExperimentPanel = lazy(() =>
+  import("./components/panels/XcpExperimentPanel").then((m) => ({ default: m.XcpExperimentPanel }))
+);
+const XcpSymbolPickerWindow = lazy(() =>
+  import("./components/panels/XcpSymbolPickerModal").then((m) => ({
+    default: m.XcpSymbolPickerWindow,
+  }))
+);
 
 export const App: React.FC = () => {
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
@@ -47,6 +87,9 @@ export const App: React.FC = () => {
   const windowNodeId = params.get("nodeId") ?? undefined;
   const windowBusId = params.get("busId") ?? undefined;
   const windowDbcPath = params.get("dbcPath") ?? undefined;
+  const windowWinId = params.get("winId") ?? undefined;
+  const windowKind = (params.get("kind") as "measurement" | "characteristic" | null) ?? "measurement";
+  const windowWinTitle = params.get("winTitle") ?? undefined;
 
   const init = useCanxStore((s) => s.init);
   const refreshWindowData = useCanxStore((s) => s.refreshWindowData);
@@ -70,6 +113,7 @@ export const App: React.FC = () => {
   const mcpUrl = useCanxStore((s) => s.mcpUrl);
   const toasts = useCanxStore((s) => s.toasts);
   const pushToast = useCanxStore((s) => s.pushToast);
+  const dismissToast = useCanxStore((s) => s.dismissToast);
 
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -114,11 +158,9 @@ export const App: React.FC = () => {
     } else if (windowMode === "replay") {
       intervalMs = anyReplayPlaying ? 500 : null;
     } else if (windowMode === "logs") {
-      intervalMs = 1500;
-    } else if (windowMode === "sysvar" || windowMode === "custom") {
-      // Primary updates are pushed via `sysvars-updated` event; keep a light 2s fallback only while visible
-      intervalMs = 2000;
+      intervalMs = measurementState === "running" ? 1500 : null;
     }
+    // `sysvar` and `custom` push updates via `"sysvars-updated"` + visibilitychange catch-up (0 idle polling)
 
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
@@ -166,23 +208,55 @@ export const App: React.FC = () => {
   // --- Independent Module Window Mode ---
   if (windowMode) {
     return (
-      <div className={`standalone-window${windowMode === "dbc" ? " standalone-window-flush" : ""}`}>
-        {windowMode === "trace" && <TracePanel nodeId={windowNodeId} />}
-        {windowMode === "scope" && <ScopePanel nodeId={windowNodeId} />}
-        {windowMode === "channel" && <ChannelMappingPanel nodeId={windowNodeId} />}
-        {windowMode === "bus" && <CanBusPanel nodeId={windowNodeId} />}
-        {windowMode === "dbc" && <DbcViewerPanel busId={windowBusId} dbcPath={windowDbcPath} />}
-        {windowMode === "replay" && <LogReplayPanel nodeId={windowNodeId} />}
-        {windowMode === "custom" && <CustomModulePanel nodeId={windowNodeId} />}
-        {windowMode === "test_module" && <TestModulePanel nodeId={windowNodeId} />}
-        {windowMode === "sysvar" && <SysVarPanel />}
-        {windowMode === "logs" && <LogsPanel />}
-        {windowMode === "terminal" && <TerminalPanel standalone />}
+      <div
+        className={`standalone-window${
+          windowMode === "dbc" || windowMode === "xcp_panel" ? " standalone-window-flush" : ""
+        }`}
+      >
+        <Suspense fallback={<div className="panel-empty">正在加载模块...</div>}>
+          {windowMode === "trace" && <TracePanel nodeId={windowNodeId} />}
+          {windowMode === "scope" && <ScopePanel nodeId={windowNodeId} />}
+          {windowMode === "channel" && <ChannelMappingPanel nodeId={windowNodeId} />}
+          {windowMode === "bus" && <CanBusPanel nodeId={windowNodeId} />}
+          {windowMode === "dbc" && <DbcViewerPanel busId={windowBusId} dbcPath={windowDbcPath} />}
+          {windowMode === "replay" && <LogReplayPanel nodeId={windowNodeId} />}
+          {windowMode === "custom" && <CustomModulePanel nodeId={windowNodeId} />}
+          {windowMode === "test_module" && <TestModulePanel nodeId={windowNodeId} />}
+          {windowMode === "xcp_config" && <XcpConfigPanel nodeId={windowNodeId} />}
+          {windowMode === "xcp_panel" && <XcpExperimentPanel nodeId={windowNodeId} />}
+          {windowMode === "xcp_picker" && (
+            <XcpSymbolPickerWindow
+              nodeId={windowNodeId}
+              winId={windowWinId}
+              kind={windowKind}
+              winTitle={windowWinTitle}
+            />
+          )}
+          {windowMode === "sysvar" && <SysVarPanel />}
+          {windowMode === "logs" && <LogsPanel />}
+          {windowMode === "terminal" && <TerminalPanel standalone />}
+        </Suspense>
 
-        <div className="toast-stack">
+        <div className="toast-stack toast-stack-standalone">
           {toasts.map((t) => (
-            <div key={t.id} className={`toast toast-${t.kind}`}>
-              {t.text}
+            <div
+              key={t.id}
+              className={`toast toast-${t.kind}`}
+              onClick={() => dismissToast(t.id)}
+              title="点击关闭提示"
+            >
+              <span className="toast-text">{t.text}</span>
+              <button
+                type="button"
+                className="toast-close"
+                aria-label="关闭提示"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  dismissToast(t.id);
+                }}
+              >
+                <X size={12} />
+              </button>
             </div>
           ))}
         </div>
@@ -311,6 +385,55 @@ export const App: React.FC = () => {
             html_path: `${dir}/ui/index.html`,
             ports: [],
             panel_widgets: [],
+          },
+        };
+        break;
+      }
+      case "xcp_master": {
+        const count =
+          (project?.nodes.filter((n) => n.kind === "xcp_master").length ?? 0) + 1;
+        node = {
+          id,
+          name: `XCP_${count}`,
+          position: pos,
+          kind: "xcp_master",
+          config: {
+            a2l_path: "",
+            hex_path: "",
+            seed_key_dll_path: "",
+            protocol: {
+              master_can_id: 0x554,
+              slave_can_id: 0x555,
+              broadcast_can_id: null,
+              is_extended: false,
+              is_fd: false,
+              max_dlc_required: false,
+              max_cto: 8,
+              max_dto: 8,
+              byte_order: "intel",
+              addr_granularity: 1,
+              timeout_ms: 1000,
+              max_retries: 2,
+              acquisition_mode: "auto",
+              polling_period_ms: 50,
+              default_event_channel: 0,
+              timestamp_bytes: 0,
+              cal_segment: 0,
+              wp_page: 1,
+              rp_page: 0,
+              compare_mode: "hybrid",
+              auto_unlock_on_connect: true,
+              auto_check_consistency_on_connect: true,
+            },
+            panel: {
+              windows: [],
+              grid_snap: false,
+            },
+            sysvar_bindings: [],
+            recording: {
+              output_dir: "logs/xcp",
+              file_prefix: `xcp_${count}`,
+            },
           },
         };
         break;
@@ -585,6 +708,9 @@ export const App: React.FC = () => {
                 <button className="dropdown-item" onClick={() => addModule("oscilloscope")}>
                   <Activity size={14} color="#188038" /> 示波器波形视图
                 </button>
+                <button className="dropdown-item" onClick={() => addModule("xcp_master")}>
+                  <Gauge size={14} color="#0f766e" /> XCP 标定与观测模块（A2L / HEX / INCA 面板）
+                </button>
                 <div style={{ height: 1, background: "var(--border)", margin: "4px 6px" }} />
                 <button className="dropdown-item" onClick={() => addModule("custom_module")}>
                   <Blocks size={14} color="#005fb8" /> 自定义空模组（端口 / 面板 / HTML）
@@ -643,7 +769,9 @@ export const App: React.FC = () => {
         }`}
       >
         <div className="canvas-pane">
-          <TopologyCanvas />
+          <Suspense fallback={<div className="panel-empty">正在加载拓扑画布...</div>}>
+            <TopologyCanvas />
+          </Suspense>
         </div>
 
         <div
@@ -663,7 +791,9 @@ export const App: React.FC = () => {
               : { width: termWidth, height: "100%" }
           }
         >
-          <TerminalPanel visible={terminalDock !== "hidden"} />
+          <Suspense fallback={<div className="panel-empty">正在加载 AI 终端...</div>}>
+            <TerminalPanel visible={terminalDock !== "hidden"} />
+          </Suspense>
         </aside>
       </div>
 
@@ -714,10 +844,26 @@ export const App: React.FC = () => {
       )}
 
       {/* Toast Notifications */}
-      <div className="toast-stack">
+      <div className="toast-stack toast-stack-main">
         {toasts.map((t) => (
-          <div key={t.id} className={`toast toast-${t.kind}`}>
-            {t.text}
+          <div
+            key={t.id}
+            className={`toast toast-${t.kind}`}
+            onClick={() => dismissToast(t.id)}
+            title="点击关闭提示"
+          >
+            <span className="toast-text">{t.text}</span>
+            <button
+              type="button"
+              className="toast-close"
+              aria-label="关闭提示"
+              onClick={(e) => {
+                e.stopPropagation();
+                dismissToast(t.id);
+              }}
+            >
+              <X size={12} />
+            </button>
           </div>
         ))}
       </div>

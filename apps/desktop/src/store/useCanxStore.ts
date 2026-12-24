@@ -60,6 +60,14 @@ interface CanxStore {
   setTerminalDock: (pos: TerminalDockPosition) => void;
 
   openNodeWindow: (node: TopologyNode) => Promise<void>;
+  openXcpExperimentWindow: (node: TopologyNode) => Promise<void>;
+  openXcpSymbolPickerWindow: (
+    nodeId: string,
+    nodeName: string,
+    winId: string,
+    winTitle: string,
+    kind: "measurement" | "characteristic"
+  ) => Promise<void>;
   openDbcViewerWindow: (busId: string, busName: string, dbcPath?: string) => Promise<void>;
   openSysVarsWindow: () => Promise<void>;
   openLogsWindow: () => Promise<void>;
@@ -78,9 +86,12 @@ interface CanxStore {
   toggleSafeMode: () => Promise<void>;
   runAutomationNode: (nodeId: string) => Promise<void>;
   pushToast: (kind: ToastNotice["kind"], text: string) => void;
+  dismissToast: (id: number) => void;
 }
 
 let toastSeq = 1;
+let lastToastMeta: { kind: ToastNotice["kind"]; text: string; at: number } | null = null;
+const toastTimers = new Map<number, number>();
 const windowRefreshInFlight = new Set<string>();
 
 export const useCanxStore = create<CanxStore>((set, get) => ({
@@ -106,11 +117,44 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
   toasts: [],
 
   pushToast: (kind, text) => {
+    const now = Date.now();
+    if (
+      lastToastMeta &&
+      lastToastMeta.kind === kind &&
+      lastToastMeta.text === text &&
+      now - lastToastMeta.at < 1500
+    ) {
+      return;
+    }
+    lastToastMeta = { kind, text, at: now };
+
     const id = toastSeq++;
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, text }] }));
-    setTimeout(() => {
+    const durationMs = kind === "error" ? 4500 : 2800;
+    set((s) => {
+      const dropped = s.toasts.length >= 3 ? s.toasts.slice(0, s.toasts.length - 2) : [];
+      for (const d of dropped) {
+        const tm = toastTimers.get(d.id);
+        if (tm !== undefined) {
+          window.clearTimeout(tm);
+          toastTimers.delete(d.id);
+        }
+      }
+      return { toasts: [...s.toasts.slice(-2), { id, kind, text }] };
+    });
+    const timer = window.setTimeout(() => {
+      toastTimers.delete(id);
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 4000);
+    }, durationMs);
+    toastTimers.set(id, timer);
+  },
+
+  dismissToast: (id) => {
+    const tm = toastTimers.get(id);
+    if (tm !== undefined) {
+      window.clearTimeout(tm);
+      toastTimers.delete(id);
+    }
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
   },
 
   refreshWorkspace: async () => {
@@ -387,7 +431,52 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
             680
           );
           break;
+        case "xcp_master":
+          await api.openModuleWindow(
+            `win_xcp_cfg_${node.id}`,
+            `XCP Configuration — ${node.name}`,
+            `window=xcp_config&nodeId=${encodeURIComponent(node.id)}`,
+            1060,
+            720
+          );
+          break;
       }
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  openXcpExperimentWindow: async (node) => {
+    try {
+      await api.openModuleWindow(
+        `win_xcp_panel_${node.id}`,
+        `XCP Experiment — ${node.name}`,
+        `window=xcp_panel&nodeId=${encodeURIComponent(node.id)}`,
+        1320,
+        820
+      );
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  openXcpSymbolPickerWindow: async (nodeId, nodeName, winId, winTitle, kind) => {
+    try {
+      const labelTitle = kind === "characteristic" ? "添加标定量" : "添加观测量";
+      const params = new URLSearchParams({
+        window: "xcp_picker",
+        nodeId,
+        winId,
+        kind,
+        winTitle,
+      });
+      await api.openModuleWindow(
+        `win_xcp_picker_${nodeId}_${winId}`,
+        `${labelTitle} — ${winTitle} (${nodeName})`,
+        params.toString(),
+        900,
+        620
+      );
     } catch (e) {
       get().pushToast("error", String(e));
     }

@@ -871,7 +871,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     };
   }, [node?.id, project, tab]);
 
-  // Fast, non-overlapping runtime snapshot fetch (66ms ~15Hz while active & visible, 0 polling while idle/hidden)
+  // Non-overlapping runtime snapshot fetch (150ms while active & visible, 0 polling while idle/hidden)
   const refreshRuntimeSnapshot = useCallback(async () => {
     if (!node) return;
     try {
@@ -897,7 +897,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
           await refreshRuntimeSnapshot();
         }
         scheduleNext();
-      }, 66);
+      }, 150);
     };
 
     if (document.visibilityState === "visible") {
@@ -1867,8 +1867,11 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                       <div
                         style={{
                           position: "absolute",
-                          top: -15,
-                          left: 0,
+                          top: w.y >= 18 ? -15 : 2,
+                          left: w.y >= 18 ? 0 : 2,
+                          maxWidth: w.y >= 18 ? "100%" : "calc(100% - 4px)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
                           fontSize: 9,
                           fontFamily: "var(--font-mono)",
                           background: "#005fb8",

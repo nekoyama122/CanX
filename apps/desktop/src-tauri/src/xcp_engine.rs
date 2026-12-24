@@ -1,0 +1,1633 @@
+//! CanxEngine <-> canx-xcp integration: session lifecycle, bidirectional SysVar bridge,
+//! XCP panel editing, config import/export, and AI MCP tool dispatcher.
+
+use crate::engine::{resolve_path, CanxEngine};
+use canx_core::{
+    CanFrame, NodeKind, SysVarDef, SysVarValue, XcpAcquisitionMode, XcpCompareMode,
+    XcpExperimentPanelConfig, XcpMasterConfig, XcpProtocolConfig, XcpScopeWindowOptions,
+    XcpSubWindowConfig, XcpSubWindowKind, XcpSymbolKind, XcpSysVarBinding, XcpWindowItem,
+};
+use canx_storage::ScopeSeriesWindow;
+use canx_xcp::{
+    collect_panel_cal_symbols, collect_panel_meas_items, A2lSummary, A2lSymbolSummary, BoxFut,
+    CharacteristicValue, SeedKeyDllInfo, XcpAcqRequest, XcpHostBridge, XcpLiveValue,
+    XcpRecordingStatus, XcpSession, XcpSessionStatus, RES_CAL_PAG,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+
+/// Host bridge linking `canx-xcp` sessions back to `CanxEngine` without Arc cycles.
+pub struct EngineXcpBridge {
+    engine: Weak<CanxEngine>,
+}
+
+impl EngineXcpBridge {
+    pub fn new(engine: Weak<CanxEngine>) -> Arc<Self> {
+        Arc::new(Self { engine })
+    }
+}
+
+impl XcpHostBridge for EngineXcpBridge {
+    fn send_can_frame(&self, frame: CanFrame) -> BoxFut<'_, Result<(), String>> {
+        let Some(eng) = self.engine.upgrade() else {
+            return Box::pin(async { Err("CanxEngine unavailable".to_string()) });
+        };
+        Box::pin(async move {
+            eng.route_live_frame(frame, None).await?;
+            let _ = eng.trace_events.send(());
+            Ok(())
+        })
+    }
+
+    fn bus_bitrate(&self, bus_id: &str) -> (u32, u32, bool) {
+        let Some(eng) = self.engine.upgrade() else {
+            return (500_000, 2_000_000, false);
+        };
+        let proj = eng.project.read();
+        proj.nodes
+            .iter()
+            .find(|n| n.id == bus_id)
+            .and_then(|n| match &n.kind {
+                NodeKind::CanBus(b) => Some((b.bitrate, b.data_bitrate, b.is_fd)),
+                _ => None,
+            })
+            .unwrap_or((500_000, 2_000_000, false))
+    }
+
+    fn now_us(&self) -> u64 {
+        self.engine.upgrade().map(|e| e.now_us()).unwrap_or(0)
+    }
+
+    fn on_xcp_value_update(
+        &self,
+        node_id: &str,
+        symbol: &str,
+        physical: f64,
+        _text: Option<String>,
+        timestamp_us: u64,
+    ) {
+        let Some(eng) = self.engine.upgrade() else {
+            return;
+        };
+        // Lock-free fast path when no XCP SysVar bindings exist
+        if !eng.has_xcp_sysvar_bindings.load(Ordering::Relaxed) {
+            return;
+        }
+        let target_sysvars: Vec<String> = {
+            let idx = eng.xcp_sysvar_index.read();
+            match idx.get(&(node_id.to_string(), symbol.to_string())) {
+                Some(list) => list.clone(),
+                None => return,
+            }
+        };
+        let src = format!("xcp:{}", node_id);
+        for sv_name in target_sysvars {
+            let val = match eng.sysvars.get(&sv_name) {
+                Some(SysVarValue::Bool(_)) => SysVarValue::Bool(physical != 0.0),
+                Some(SysVarValue::Int(_)) => SysVarValue::Int(physical.round() as i64),
+                _ => SysVarValue::Float(physical),
+            };
+            eng.sysvars.set(&sv_name, val, timestamp_us, src.clone());
+        }
+    }
+
+    fn push_log(&self, node_id: &str, level: &str, msg: String) {
+        if let Some(eng) = self.engine.upgrade() {
+            eng.push_log(node_id, level, msg);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XcpExportBundle {
+    pub version: String,
+    pub node_name: String,
+    #[serde(default)]
+    pub a2l_path: String,
+    #[serde(default)]
+    pub hex_path: String,
+    #[serde(default)]
+    pub seed_key_dll_path: String,
+    pub protocol: XcpProtocolConfig,
+    pub panel: XcpExperimentPanelConfig,
+    pub sysvar_bindings: Vec<XcpSysVarBinding>,
+}
+
+const SCOPE_COLORS: &[&str] = &[
+    "#38bdf8", "#4ade80", "#f87171", "#facc15", "#c084fc", "#fb923c", "#2dd4bf", "#f472b6",
+    "#a3e635", "#60a5fa",
+];
+
+impl CanxEngine {
+    pub fn find_xcp_node(&self, node_id: &str) -> Result<(String, XcpMasterConfig), String> {
+        let proj = self.project.read();
+        let node = proj
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| format!("XCP 节点 '{}' 不存在", node_id))?;
+        match &node.kind {
+            NodeKind::XcpMaster(cfg) => Ok((node.name.clone(), cfg.clone())),
+            _ => Err(format!("节点 '{}' 不是 XCP Master 模块", node_id)),
+        }
+    }
+
+    pub fn update_xcp_node_config<F>(&self, node_id: &str, mutator: F) -> Result<XcpMasterConfig, String>
+    where
+        F: FnOnce(&mut XcpMasterConfig),
+    {
+        let (updated_cfg, cloned_proj) = {
+            let mut proj = self.project.write();
+            let node = proj
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == node_id)
+                .ok_or_else(|| format!("XCP 节点 '{}' 不存在", node_id))?;
+            let cfg = match &mut node.kind {
+                NodeKind::XcpMaster(c) => c,
+                _ => return Err(format!("节点 '{}' 不是 XCP Master 模块", node_id)),
+            };
+            mutator(cfg);
+            (cfg.clone(), proj.clone())
+        };
+        let bus_id = cloned_proj.connected_buses(node_id).into_iter().next();
+        if let Some(mgr) = self.xcp_manager.read().clone() {
+            let sess = mgr.get_or_create(node_id);
+            sess.update_binding(bus_id, updated_cfg.protocol.clone());
+        }
+        self.rebuild_xcp_sysvar_index();
+        self.mark_dirty();
+        let _ = self.project_events.send(cloned_proj);
+        Ok(updated_cfg)
+    }
+
+    /// Rebuild O(1) XCP <-> SysVar lookup tables so DAQ & SysVar hot paths never lock `project`.
+    pub fn rebuild_xcp_sysvar_index(&self) {
+        let mut fwd: HashMap<(String, String), Vec<String>> = HashMap::new();
+        let mut rev: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut any = false;
+        {
+            let proj = self.project.read();
+            for node in &proj.nodes {
+                if let NodeKind::XcpMaster(cfg) = &node.kind {
+                    for b in &cfg.sysvar_bindings {
+                        any = true;
+                        fwd.entry((node.id.clone(), b.symbol_name.clone()))
+                            .or_default()
+                            .push(b.sysvar_name.clone());
+                        if b.symbol_kind == XcpSymbolKind::Characteristic {
+                            rev.entry(b.sysvar_name.clone())
+                                .or_default()
+                                .push((node.id.clone(), b.symbol_name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        *self.xcp_sysvar_index.write() = fwd;
+        *self.xcp_cal_sysvar_index.write() = rev;
+        self.has_xcp_sysvar_bindings.store(any, Ordering::Relaxed);
+    }
+
+    pub fn ensure_xcp_session(&self, node_id: &str) -> Result<Arc<XcpSession>, String> {
+        let (_, cfg) = self.find_xcp_node(node_id)?;
+        let bus_id = self.project.read().connected_buses(node_id).into_iter().next();
+        let mgr = self
+            .xcp_manager
+            .read()
+            .clone()
+            .ok_or_else(|| "XCP 管理器未初始化".to_string())?;
+        let sess = mgr.get_or_create(node_id);
+        sess.update_binding(bus_id, cfg.protocol.clone());
+        Ok(sess)
+    }
+
+    /// Synchronize XCP sessions with all `XcpMaster` nodes in the current project and reload configured files.
+    pub fn sync_xcp_sessions_from_project(&self) {
+        let Some(mgr) = self.xcp_manager.read().clone() else {
+            return;
+        };
+        let root = self.project_root.read().clone();
+        let xcp_nodes: Vec<(String, Option<String>, XcpMasterConfig)> = {
+            let proj = self.project.read();
+            proj.nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    NodeKind::XcpMaster(cfg) => {
+                        let bus = proj.connected_buses(&n.id).into_iter().next();
+                        Some((n.id.clone(), bus, cfg.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        self.rebuild_xcp_sysvar_index();
+        for (nid, bus_id, cfg) in xcp_nodes {
+            let sess = mgr.get_or_create(&nid);
+            sess.update_binding(bus_id, cfg.protocol.clone());
+            if !cfg.a2l_path.trim().is_empty() && sess.a2l.read().is_none() {
+                let p = resolve_path(&root, &cfg.a2l_path);
+                if p.exists() {
+                    let _ = sess.load_a2l(&p);
+                }
+            }
+            if !cfg.hex_path.trim().is_empty() && sess.wp_hex.read().is_none() {
+                let p = resolve_path(&root, &cfg.hex_path);
+                if p.exists() {
+                    let _ = sess.load_hex(&p);
+                }
+            }
+            if !cfg.seed_key_dll_path.trim().is_empty() && sess.seed_key_info.read().is_none() {
+                let p = resolve_path(&root, &cfg.seed_key_dll_path);
+                if p.exists() {
+                    let _ = sess.inspect_seed_key(&p);
+                }
+            }
+        }
+    }
+
+    pub fn xcp_load_a2l(
+        &self,
+        node_id: &str,
+        raw_path: &str,
+        apply_xcp_params: bool,
+    ) -> Result<A2lSummary, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        let root = self.project_root.read().clone();
+        let abs = resolve_path(&root, raw_path);
+        let summary = sess.load_a2l(&abs)?;
+        self.update_xcp_node_config(node_id, |cfg| {
+            cfg.a2l_path = raw_path.to_string();
+            if apply_xcp_params {
+                if let Some(xp) = &summary.xcp_params {
+                    if let Some(m) = xp.master_can_id {
+                        cfg.protocol.master_can_id = m;
+                    }
+                    if let Some(s) = xp.slave_can_id {
+                        cfg.protocol.slave_can_id = s;
+                    }
+                    if let Some(b) = xp.broadcast_can_id {
+                        cfg.protocol.broadcast_can_id = Some(b);
+                    }
+                    cfg.protocol.is_extended = xp.is_extended;
+                    if xp.is_fd {
+                        cfg.protocol.is_fd = true;
+                    }
+                    cfg.protocol.max_dlc_required = xp.max_dlc_required;
+                    if let Some(mc) = xp.max_cto {
+                        cfg.protocol.max_cto = mc;
+                    }
+                    if let Some(md) = xp.max_dto {
+                        cfg.protocol.max_dto = md;
+                    }
+                    if let Some(bo) = xp.byte_order {
+                        cfg.protocol.byte_order = bo;
+                    }
+                    if let Some(ag) = xp.addr_granularity {
+                        cfg.protocol.addr_granularity = ag;
+                    }
+                    if let Some(first_ev) = xp.events.first() {
+                        cfg.protocol.default_event_channel = first_ev.channel;
+                    }
+                } else {
+                    cfg.protocol.byte_order = summary.byte_order;
+                }
+            }
+        })?;
+        self.push_log(
+            node_id,
+            "info",
+            format!(
+                "已加载 A2L: {} (观测量 {}, 标定量 {})",
+                raw_path, summary.measurement_count, summary.characteristic_count
+            ),
+        );
+        Ok(summary)
+    }
+
+    pub fn xcp_load_hex(&self, node_id: &str, raw_path: &str) -> Result<XcpSessionStatus, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        let root = self.project_root.read().clone();
+        let abs = resolve_path(&root, raw_path);
+        let total = sess.load_hex(&abs)?;
+        self.update_xcp_node_config(node_id, |cfg| {
+            cfg.hex_path = raw_path.to_string();
+        })?;
+        self.push_log(
+            node_id,
+            "info",
+            format!("已加载 HEX 数据集: {} ({} bytes)", raw_path, total),
+        );
+        Ok(sess.status())
+    }
+
+    pub fn xcp_save_hex(&self, node_id: &str, raw_path: &str) -> Result<usize, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        let root = self.project_root.read().clone();
+        let abs = resolve_path(&root, raw_path);
+        if let Some(parent) = abs.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let bytes = sess.save_hex(&abs)?;
+        self.push_log(
+            node_id,
+            "info",
+            format!("已将 Working Page 标定结果保存至 {} ({} bytes)", abs.display(), bytes),
+        );
+        Ok(bytes)
+    }
+
+    pub fn xcp_inspect_seedkey_dll(
+        &self,
+        node_id: &str,
+        raw_path: &str,
+    ) -> Result<SeedKeyDllInfo, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        let root = self.project_root.read().clone();
+        let abs = resolve_path(&root, raw_path);
+        let info = sess.inspect_seed_key(&abs);
+        self.update_xcp_node_config(node_id, |cfg| {
+            cfg.seed_key_dll_path = raw_path.to_string();
+        })?;
+        Ok(info)
+    }
+
+    pub fn xcp_get_status(&self, node_id: &str) -> Result<XcpSessionStatus, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        Ok(sess.status())
+    }
+
+    pub fn xcp_list_statuses(&self) -> Vec<XcpSessionStatus> {
+        self.sync_xcp_sessions_from_project();
+        self.xcp_manager
+            .read()
+            .as_ref()
+            .map(|m| m.list_statuses())
+            .unwrap_or_default()
+    }
+
+    pub fn xcp_search_symbols(
+        &self,
+        node_id: &str,
+        query: &str,
+        kind: Option<&str>,
+        group: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<A2lSymbolSummary>), String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        Ok(sess.search_symbols(query, kind, group, offset, limit))
+    }
+
+    pub fn xcp_get_live_values(
+        &self,
+        node_id: &str,
+        symbols: Option<Vec<String>>,
+    ) -> Result<Vec<XcpLiveValue>, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        Ok(sess.live_values_snapshot(symbols.as_deref()))
+    }
+
+    pub fn xcp_query_scope(
+        &self,
+        node_id: &str,
+        symbols: &[String],
+        t_start: Option<f64>,
+        t_end: Option<f64>,
+        max_points: usize,
+    ) -> Result<Vec<ScopeSeriesWindow>, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        Ok(sess.query_scope(symbols, t_start, t_end, max_points))
+    }
+
+    pub async fn xcp_connect(&self, node_id: &str) -> Result<XcpSessionStatus, String> {
+        let (_, mut cfg) = self.find_xcp_node(node_id)?;
+        let root = self.project_root.read().clone();
+        if !cfg.seed_key_dll_path.trim().is_empty() {
+            cfg.seed_key_dll_path = resolve_path(&root, &cfg.seed_key_dll_path)
+                .to_string_lossy()
+                .to_string();
+        }
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.connect(&cfg).await
+    }
+
+    pub async fn xcp_disconnect(&self, node_id: &str) -> Result<XcpSessionStatus, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.disconnect().await
+    }
+
+    pub async fn xcp_unlock(&self, node_id: &str, resource: u8) -> Result<XcpSessionStatus, String> {
+        let (_, cfg) = self.find_xcp_node(node_id)?;
+        if cfg.seed_key_dll_path.trim().is_empty() {
+            return Err("尚未配置 Seed&Key DLL 文件".to_string());
+        }
+        let dll_abs = resolve_path(&self.project_root.read(), &cfg.seed_key_dll_path);
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.unlock_resource(&dll_abs, resource).await?;
+        Ok(sess.status())
+    }
+
+    pub async fn xcp_switch_page(
+        &self,
+        node_id: &str,
+        page: &str,
+    ) -> Result<XcpSessionStatus, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.switch_page(page).await
+    }
+
+    pub async fn xcp_start_daq(
+        &self,
+        node_id: &str,
+        explicit_symbols: Option<Vec<String>>,
+    ) -> Result<XcpSessionStatus, String> {
+        let (_, cfg) = self.find_xcp_node(node_id)?;
+        let sess = self.ensure_xcp_session(node_id)?;
+        let panel_reqs = collect_panel_meas_items(&cfg);
+        let items: Vec<XcpAcqRequest> = match explicit_symbols {
+            Some(list) if !list.is_empty() => list
+                .into_iter()
+                .map(|s| {
+                    panel_reqs
+                        .iter()
+                        .find(|r| r.symbol == s)
+                        .cloned()
+                        .unwrap_or(XcpAcqRequest {
+                            symbol: s,
+                            mode: None,
+                            event_channel: None,
+                            prescaler: None,
+                            polling_period_ms: None,
+                        })
+                })
+                .collect(),
+            _ => panel_reqs,
+        };
+        sess.start_daq(items).await
+    }
+
+    pub async fn xcp_stop_daq(&self, node_id: &str) -> Result<XcpSessionStatus, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.stop_daq().await
+    }
+
+    pub async fn xcp_read_characteristic(
+        &self,
+        node_id: &str,
+        symbol: &str,
+    ) -> Result<CharacteristicValue, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.read_characteristic(symbol).await
+    }
+
+    pub async fn xcp_write_characteristic(
+        &self,
+        node_id: &str,
+        symbol: &str,
+        value: CharacteristicValue,
+    ) -> Result<CharacteristicValue, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.write_characteristic(symbol, value).await
+    }
+
+    pub async fn xcp_check_consistency(
+        &self,
+        node_id: &str,
+        mode: Option<XcpCompareMode>,
+    ) -> Result<XcpSessionStatus, String> {
+        let (_, cfg) = self.find_xcp_node(node_id)?;
+        let sess = self.ensure_xcp_session(node_id)?;
+        let syms = collect_panel_cal_symbols(&cfg);
+        sess.check_consistency(mode.unwrap_or(cfg.protocol.compare_mode), &syms)
+            .await
+    }
+
+    pub async fn xcp_sync_hex_to_ecu(&self, node_id: &str) -> Result<XcpSessionStatus, String> {
+        let (_, cfg) = self.find_xcp_node(node_id)?;
+        let sess = self.ensure_xcp_session(node_id)?;
+        let syms = collect_panel_cal_symbols(&cfg);
+        sess.sync_hex_to_ecu(&syms).await
+    }
+
+    pub async fn xcp_sync_ecu_to_panel(&self, node_id: &str) -> Result<XcpSessionStatus, String> {
+        let (_, cfg) = self.find_xcp_node(node_id)?;
+        let sess = self.ensure_xcp_session(node_id)?;
+        let syms = collect_panel_cal_symbols(&cfg);
+        sess.sync_ecu_to_panel(&syms).await
+    }
+
+    pub async fn xcp_raw_cto(&self, node_id: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, f64), String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.raw_cto(bytes).await
+    }
+
+    pub fn xcp_start_recording(
+        &self,
+        node_id: &str,
+        output_path: Option<String>,
+        symbols: Option<Vec<String>>,
+    ) -> Result<XcpRecordingStatus, String> {
+        let (node_name, cfg) = self.find_xcp_node(node_id)?;
+        let sess = self.ensure_xcp_session(node_id)?;
+        let root = self.project_root.read().clone();
+        let target_path = if let Some(p) = output_path.filter(|s| !s.trim().is_empty()) {
+            resolve_path(&root, &p)
+        } else {
+            let dir = if cfg.recording.output_dir.trim().is_empty() {
+                root.join("logs").join("xcp")
+            } else {
+                resolve_path(&root, &cfg.recording.output_dir)
+            };
+            let prefix = if cfg.recording.file_prefix.trim().is_empty() {
+                node_name.replace(' ', "_")
+            } else {
+                cfg.recording.file_prefix.clone()
+            };
+            let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            dir.join(format!("{}_{}.mf4", prefix, stamp))
+        };
+
+        let syms = match symbols {
+            Some(list) if !list.is_empty() => list,
+            _ => collect_panel_meas_items(&cfg)
+                .into_iter()
+                .map(|r| r.symbol)
+                .collect(),
+        };
+        sess.start_recording(&target_path, syms)
+    }
+
+    pub fn xcp_stop_recording(&self, node_id: &str) -> Result<XcpRecordingStatus, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        sess.stop_recording()
+    }
+
+    /// Create a global SysVar bound to an XCP measurement or characteristic.
+    pub fn xcp_bind_sysvar(
+        &self,
+        node_id: &str,
+        symbol: &str,
+        symbol_kind: Option<XcpSymbolKind>,
+        custom_name: Option<String>,
+        custom_group: Option<String>,
+    ) -> Result<XcpSysVarBinding, String> {
+        let (node_name, _) = self.find_xcp_node(node_id)?;
+        let sess = self.ensure_xcp_session(node_id)?;
+
+        // Auto-infer symbol_kind and metadata from loaded A2L if available
+        let (inferred_kind, unit, min, max, desc, init_val) = {
+            let db_opt = sess.a2l.read().clone();
+            if let Some(db) = db_opt {
+                if let Some(m) = db.measurements.get(symbol) {
+                    let u = if !m.unit.is_empty() {
+                        m.unit.clone()
+                    } else {
+                        db.compu_methods
+                            .get(&m.compu_method)
+                            .map(|c| c.unit.clone())
+                            .unwrap_or_default()
+                    };
+                    let cur = sess
+                        .live_values
+                        .read()
+                        .get(symbol)
+                        .map(|v| v.physical)
+                        .unwrap_or(0.0);
+                    (
+                        XcpSymbolKind::Measurement,
+                        u,
+                        Some(m.lower_limit),
+                        Some(m.upper_limit),
+                        format!("XCP 观测量 [{}] {}", node_name, m.description),
+                        cur,
+                    )
+                } else if let Some(c) = db.characteristics.get(symbol) {
+                    let u = if !c.unit.is_empty() {
+                        c.unit.clone()
+                    } else {
+                        db.compu_methods
+                            .get(&c.compu_method)
+                            .map(|x| x.unit.clone())
+                            .unwrap_or_default()
+                    };
+                    let cur = sess
+                        .wp_hex
+                        .read()
+                        .as_ref()
+                        .and_then(|img| db.decode_characteristic(symbol, img).ok())
+                        .and_then(|v| match v {
+                            CharacteristicValue::Scalar { physical, .. } => Some(physical),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0);
+                    (
+                        XcpSymbolKind::Characteristic,
+                        u,
+                        Some(c.lower_limit),
+                        Some(c.upper_limit),
+                        format!("XCP 标定量 [{}] {}", node_name, c.description),
+                        cur,
+                    )
+                } else {
+                    (
+                        symbol_kind.unwrap_or(XcpSymbolKind::Measurement),
+                        String::new(),
+                        None,
+                        None,
+                        format!("XCP 变量 [{}]", node_name),
+                        0.0,
+                    )
+                }
+            } else {
+                (
+                    symbol_kind.unwrap_or(XcpSymbolKind::Measurement),
+                    String::new(),
+                    None,
+                    None,
+                    format!("XCP 变量 [{}]", node_name),
+                    0.0,
+                )
+            }
+        };
+
+        let kind = symbol_kind.unwrap_or(inferred_kind);
+        let group = custom_group
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("XCP/{}", node_name));
+        let sysvar_name = custom_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("XCP::{}::{}", node_name, symbol));
+
+        let binding = XcpSysVarBinding {
+            symbol_name: symbol.to_string(),
+            symbol_kind: kind,
+            sysvar_name: sysvar_name.clone(),
+            group: group.clone(),
+        };
+
+        self.sysvars.define(SysVarDef {
+            name: sysvar_name.clone(),
+            group,
+            value: SysVarValue::Float(init_val),
+            initial_value: SysVarValue::Float(init_val),
+            unit,
+            description: desc,
+            min,
+            max,
+            fields: Vec::new(),
+        });
+
+        self.update_xcp_node_config(node_id, |cfg| {
+            cfg.sysvar_bindings
+                .retain(|b| b.symbol_name != symbol && b.sysvar_name != sysvar_name);
+            cfg.sysvar_bindings.push(binding.clone());
+        })?;
+
+        self.sync_stubs();
+        let _ = self.sysvar_events.send(());
+        self.push_log(
+            node_id,
+            "info",
+            format!("已创建 XCP 系统变量 '{}' <-> {}", sysvar_name, symbol),
+        );
+        Ok(binding)
+    }
+
+    /// Delete an XCP-created global SysVar and remove its binding.
+    pub fn xcp_unbind_sysvar(
+        &self,
+        node_id: &str,
+        symbol: Option<&str>,
+        sysvar_name: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let mut removed_names = Vec::new();
+        self.update_xcp_node_config(node_id, |cfg| {
+            cfg.sysvar_bindings.retain(|b| {
+                let match_sym = symbol.map(|s| b.symbol_name == s).unwrap_or(false);
+                let match_sv = sysvar_name.map(|s| b.sysvar_name == s).unwrap_or(false);
+                if match_sym || match_sv {
+                    removed_names.push(b.sysvar_name.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        })?;
+
+        for sv in &removed_names {
+            self.sysvars.remove(sv);
+        }
+        if !removed_names.is_empty() {
+            self.sync_stubs();
+            let _ = self.sysvar_events.send(());
+            self.push_log(
+                node_id,
+                "info",
+                format!("已删除 XCP 系统变量: {}", removed_names.join(", ")),
+            );
+        }
+        Ok(removed_names)
+    }
+
+    /// Called by the global SysVar listener when an external module (Python / CustomModule / UI / MCP)
+    /// writes to a SysVar: if it is bound to an XCP Characteristic, forward it as online calibration!
+    pub async fn handle_external_sysvar_for_xcp(
+        &self,
+        sysvar_name: &str,
+        value: &SysVarValue,
+        source: &str,
+    ) {
+        if source.starts_with("xcp:") || !self.has_xcp_sysvar_bindings.load(Ordering::Relaxed) {
+            return; // Prevent echo loop & zero-cost skip when no XCP bindings
+        }
+        let targets: Vec<(String, String)> = {
+            let rev = self.xcp_cal_sysvar_index.read();
+            match rev.get(sysvar_name) {
+                Some(list) => list.clone(),
+                None => return,
+            }
+        };
+        let Some(num) = value.as_f64() else { return };
+        for (nid, sym) in targets {
+            let val = CharacteristicValue::Scalar {
+                physical: num,
+                raw: num,
+                text: None,
+            };
+            if let Err(e) = self.xcp_write_characteristic(&nid, &sym, val).await {
+                self.push_log(
+                    &nid,
+                    "warn",
+                    format!("SysVar '{}' 联动 XCP 标定 '{}' 失败: {}", sysvar_name, sym, e),
+                );
+            }
+        }
+    }
+
+    /// Export XCP variable list, Experiment Panel layout, protocol settings & SysVar bindings.
+    pub fn xcp_export_config(&self, node_id: &str, output_path: &str) -> Result<String, String> {
+        let (node_name, cfg) = self.find_xcp_node(node_id)?;
+        let bundle = XcpExportBundle {
+            version: "1.0".to_string(),
+            node_name,
+            a2l_path: cfg.a2l_path,
+            hex_path: cfg.hex_path,
+            seed_key_dll_path: cfg.seed_key_dll_path,
+            protocol: cfg.protocol,
+            panel: cfg.panel,
+            sysvar_bindings: cfg.sysvar_bindings,
+        };
+        let abs = resolve_path(&self.project_root.read(), output_path);
+        if let Some(parent) = abs.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let ext = abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let text = if ext == "yaml" || ext == "yml" {
+            serde_yaml::to_string(&bundle).map_err(|e| e.to_string())?
+        } else {
+            serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?
+        };
+        std::fs::write(&abs, text).map_err(|e| e.to_string())?;
+        Ok(abs.to_string_lossy().to_string())
+    }
+
+    /// Import XCP variable list, Experiment Panel layout & SysVar bindings (`replace` or `merge`).
+    pub fn xcp_import_config(
+        &self,
+        node_id: &str,
+        input_path: &str,
+        mode: &str,
+    ) -> Result<Value, String> {
+        let abs = resolve_path(&self.project_root.read(), input_path);
+        let text = std::fs::read_to_string(&abs)
+            .map_err(|e| format!("读取 XCP 配置文件失败: {}", e))?;
+        let bundle: XcpExportBundle = serde_json::from_str(&text)
+            .or_else(|_| serde_yaml::from_str(&text))
+            .map_err(|e| format!("解析 XCP 配置文件失败: {}", e))?;
+
+        let replace = !mode.eq_ignore_ascii_case("merge");
+        let old_bindings = if replace {
+            self.find_xcp_node(node_id)?.1.sysvar_bindings
+        } else {
+            Vec::new()
+        };
+
+        self.update_xcp_node_config(node_id, |cfg| {
+            if replace {
+                cfg.protocol = bundle.protocol.clone();
+                cfg.panel = bundle.panel.clone();
+                cfg.sysvar_bindings.clear();
+            } else {
+                for mut w in bundle.panel.windows.clone() {
+                    if cfg.panel.windows.iter().any(|ew| ew.id == w.id) {
+                        w.id = format!("{}_{}", w.id, &uuid::Uuid::new_v4().to_string()[..4]);
+                    }
+                    cfg.panel.windows.push(w);
+                }
+            }
+            if !bundle.a2l_path.trim().is_empty() && cfg.a2l_path.trim().is_empty() {
+                cfg.a2l_path = bundle.a2l_path.clone();
+            }
+            if !bundle.hex_path.trim().is_empty() && cfg.hex_path.trim().is_empty() {
+                cfg.hex_path = bundle.hex_path.clone();
+            }
+        })?;
+
+        for ob in old_bindings {
+            self.sysvars.remove(&ob.sysvar_name);
+        }
+        for b in &bundle.sysvar_bindings {
+            let _ = self.xcp_bind_sysvar(
+                node_id,
+                &b.symbol_name,
+                Some(b.symbol_kind),
+                Some(b.sysvar_name.clone()),
+                Some(b.group.clone()),
+            );
+        }
+        self.sync_xcp_sessions_from_project();
+
+        let missing_symbols = self
+            .xcp_manager
+            .read()
+            .as_ref()
+            .and_then(|m| m.get(node_id))
+            .and_then(|s| s.a2l.read().clone())
+            .map(|db| {
+                let mut missing = Vec::new();
+                for w in &bundle.panel.windows {
+                    for it in &w.items {
+                        if !db.measurements.contains_key(&it.symbol)
+                            && !db.characteristics.contains_key(&it.symbol)
+                            && !missing.contains(&it.symbol)
+                        {
+                            missing.push(it.symbol.clone());
+                        }
+                    }
+                }
+                missing
+            })
+            .unwrap_or_default();
+
+        Ok(json!({
+            "imported_windows": bundle.panel.windows.len(),
+            "imported_sysvars": bundle.sysvar_bindings.len(),
+            "missing_symbols": missing_symbols,
+        }))
+    }
+
+    /// Programmatic Experiment Panel editing (used by MCP AI Agent and UI auto-layout).
+    pub fn xcp_edit_panel(&self, node_id: &str, args: Value) -> Result<XcpExperimentPanelConfig, String> {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("add_window");
+
+        let cfg = self.update_xcp_node_config(node_id, |cfg| match action {
+            "add_window" => {
+                let kind = match args.get("kind").and_then(|v| v.as_str()).unwrap_or("measure") {
+                    "calibration" => XcpSubWindowKind::Calibration,
+                    "oscilloscope" => XcpSubWindowKind::Oscilloscope,
+                    _ => XcpSubWindowKind::Measure,
+                };
+                let idx = cfg.panel.windows.len() + 1;
+                let wid = args
+                    .get("window_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "xcp_win_{}_{}",
+                            idx,
+                            &uuid::Uuid::new_v4().to_string()[..4]
+                        )
+                    });
+                let default_title = match kind {
+                    XcpSubWindowKind::Measure => format!("Measure Window [{}]", idx),
+                    XcpSubWindowKind::Calibration => format!("Calibration Window [{}]", idx),
+                    XcpSubWindowKind::Oscilloscope => format!("YT Oscilloscope [{}]", idx),
+                };
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&default_title)
+                    .to_string();
+                let mut items = Vec::new();
+                if let Some(arr) = args.get("symbols").and_then(|v| v.as_array()) {
+                    for (i, s) in arr.iter().enumerate() {
+                        if let Some(sym) = s.as_str() {
+                            items.push(XcpWindowItem {
+                                symbol: sym.to_string(),
+                                acq_mode: parse_acq_mode_opt(args.get("acq_mode").and_then(|v| v.as_str())),
+                                event_channel: args.get("event_channel").and_then(|v| v.as_u64()).map(|n| n as u16),
+                                prescaler: args.get("prescaler").and_then(|v| v.as_u64()).map(|n| n.clamp(1, 255) as u8),
+                                polling_period_ms: args.get("polling_period_ms").and_then(|v| v.as_u64()).map(|n| n.max(10) as u32),
+                                color: Some(SCOPE_COLORS[i % SCOPE_COLORS.len()].to_string()),
+                                visible: true,
+                                show_slider: args.get("show_slider").and_then(|v| v.as_bool()).unwrap_or(false),
+                                format: None,
+                            });
+                        }
+                    }
+                }
+                let max_z = cfg.panel.windows.iter().map(|w| w.z_index).max().unwrap_or(0);
+                let (dw, dh) = match kind {
+                    XcpSubWindowKind::Oscilloscope => (720.0, 320.0),
+                    XcpSubWindowKind::Calibration => (420.0, (92.0 + items.len() as f64 * 34.0).clamp(160.0, 420.0)),
+                    XcpSubWindowKind::Measure => (400.0, (80.0 + items.len() as f64 * 28.0).clamp(140.0, 420.0)),
+                };
+                cfg.panel.windows.push(XcpSubWindowConfig {
+                    id: wid,
+                    kind,
+                    title,
+                    x: args.get("x").and_then(|v| v.as_f64()).unwrap_or(16.0 + ((idx - 1) % 3) as f64 * 36.0),
+                    y: args.get("y").and_then(|v| v.as_f64()).unwrap_or(16.0 + ((idx - 1) % 3) as f64 * 36.0),
+                    w: args.get("w").and_then(|v| v.as_f64()).unwrap_or(dw),
+                    h: args.get("h").and_then(|v| v.as_f64()).unwrap_or(dh),
+                    z_index: max_z + 1,
+                    minimized: false,
+                    items,
+                    scope_options: if kind == XcpSubWindowKind::Oscilloscope {
+                        Some(XcpScopeWindowOptions::default())
+                    } else {
+                        None
+                    },
+                });
+            }
+            "update_window" => {
+                if let Some(wid) = args.get("window_id").and_then(|v| v.as_str()) {
+                    if let Some(w) = cfg.panel.windows.iter_mut().find(|w| w.id == wid) {
+                        if let Some(t) = args.get("title").and_then(|v| v.as_str()) { w.title = t.to_string(); }
+                        if let Some(x) = args.get("x").and_then(|v| v.as_f64()) { w.x = x; }
+                        if let Some(y) = args.get("y").and_then(|v| v.as_f64()) { w.y = y; }
+                        if let Some(wv) = args.get("w").and_then(|v| v.as_f64()) { w.w = wv.max(220.0); }
+                        if let Some(hv) = args.get("h").and_then(|v| v.as_f64()) { w.h = hv.max(100.0); }
+                        if let Some(m) = args.get("minimized").and_then(|v| v.as_bool()) { w.minimized = m; }
+                    }
+                }
+            }
+            "remove_window" => {
+                if let Some(wid) = args.get("window_id").and_then(|v| v.as_str()) {
+                    cfg.panel.windows.retain(|w| w.id != wid);
+                }
+            }
+            "add_item" => {
+                if let Some(wid) = args.get("window_id").and_then(|v| v.as_str()) {
+                    if let Some(w) = cfg.panel.windows.iter_mut().find(|w| w.id == wid) {
+                        let mut to_add = Vec::new();
+                        if let Some(s) = args.get("symbol").and_then(|v| v.as_str()) {
+                            to_add.push(s.to_string());
+                        }
+                        if let Some(arr) = args.get("symbols").and_then(|v| v.as_array()) {
+                            for v in arr {
+                                if let Some(s) = v.as_str() {
+                                    to_add.push(s.to_string());
+                                }
+                            }
+                        }
+                        let acq_mode = parse_acq_mode_opt(args.get("acq_mode").and_then(|v| v.as_str()));
+                        let ev = args.get("event_channel").and_then(|v| v.as_u64()).map(|n| n as u16);
+                        let presc = args.get("prescaler").and_then(|v| v.as_u64()).map(|n| n.clamp(1, 255) as u8);
+                        let poll_ms = args.get("polling_period_ms").and_then(|v| v.as_u64()).map(|n| n.max(10) as u32);
+                        let slider = args.get("show_slider").and_then(|v| v.as_bool()).unwrap_or(false);
+                        for sym in to_add {
+                            if !w.items.iter().any(|i| i.symbol == sym) {
+                                let c = SCOPE_COLORS[w.items.len() % SCOPE_COLORS.len()].to_string();
+                                w.items.push(XcpWindowItem {
+                                    symbol: sym,
+                                    acq_mode,
+                                    event_channel: ev,
+                                    prescaler: presc,
+                                    polling_period_ms: poll_ms,
+                                    color: Some(c),
+                                    visible: true,
+                                    show_slider: slider,
+                                    format: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "update_item" => {
+                if let Some(wid) = args.get("window_id").and_then(|v| v.as_str()) {
+                    if let Some(w) = cfg.panel.windows.iter_mut().find(|w| w.id == wid) {
+                        let target_sym = args.get("symbol").and_then(|v| v.as_str());
+                        for it in &mut w.items {
+                            if target_sym.map(|s| s == it.symbol).unwrap_or(true) {
+                                if let Some(m) = args.get("acq_mode") {
+                                    it.acq_mode = parse_acq_mode_opt(m.as_str());
+                                }
+                                if let Some(ev) = args.get("event_channel").and_then(|v| v.as_u64()) {
+                                    it.event_channel = Some(ev as u16);
+                                }
+                                if let Some(pr) = args.get("prescaler").and_then(|v| v.as_u64()) {
+                                    it.prescaler = Some(pr.clamp(1, 255) as u8);
+                                }
+                                if let Some(pm) = args.get("polling_period_ms").and_then(|v| v.as_u64()) {
+                                    it.polling_period_ms = Some(pm.max(10) as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "remove_item" => {
+                if let Some(wid) = args.get("window_id").and_then(|v| v.as_str()) {
+                    if let Some(sym) = args.get("symbol").and_then(|v| v.as_str()) {
+                        if let Some(w) = cfg.panel.windows.iter_mut().find(|w| w.id == wid) {
+                            w.items.retain(|i| i.symbol != sym);
+                        }
+                    }
+                }
+            }
+            "auto_layout" => {
+                auto_optimize_xcp_panel_layout(&mut cfg.panel);
+            }
+            "replace_panel" => {
+                if let Some(p) = args
+                    .get("panel")
+                    .and_then(|v| serde_json::from_value::<XcpExperimentPanelConfig>(v.clone()).ok())
+                {
+                    cfg.panel = p;
+                }
+            }
+            _ => {}
+        })?;
+
+        Ok(cfg.panel)
+    }
+
+    /// Central async MCP tool dispatcher for all `xcp_*` tools.
+    pub async fn xcp_mcp_dispatch(
+        &self,
+        tool_name: &str,
+        args: Value,
+        allow_real_hw: bool,
+    ) -> Result<Value, String> {
+        let node_id = args
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let node_id = node_id.as_str();
+        let check_real_hw_write = |nid: &str| -> Result<(), String> {
+            let proj = self.project.read();
+            let buses = proj.connected_buses(nid);
+            let real = buses.iter().any(|b| proj.bus_has_real_hardware(b));
+            if real && !allow_real_hw {
+                Err("Safe Mode 保护：该 XCP 模块连接到真实硬件 CAN 总线，请在顶栏解锁 Safe Mode 后再通过 AI MCP 执行在线写入操作。".to_string())
+            } else {
+                Ok(())
+            }
+        };
+
+        match tool_name {
+            "xcp_get_status" => {
+                if node_id.is_empty() {
+                    Ok(serde_json::to_value(self.xcp_list_statuses()).unwrap_or(Value::Null))
+                } else {
+                    let st = self.xcp_get_status(node_id)?;
+                    Ok(serde_json::to_value(st).unwrap_or(Value::Null))
+                }
+            }
+            "xcp_configure" => {
+                if let Some(a2l) = args.get("a2l_path").and_then(|v| v.as_str()) {
+                    if !a2l.trim().is_empty() {
+                        let _ = self.xcp_load_a2l(node_id, a2l, true)?;
+                    }
+                }
+                if let Some(hex) = args.get("hex_path").and_then(|v| v.as_str()) {
+                    if !hex.trim().is_empty() {
+                        let _ = self.xcp_load_hex(node_id, hex)?;
+                    }
+                }
+                if let Some(dll) = args.get("seed_key_dll_path").and_then(|v| v.as_str()) {
+                    if !dll.trim().is_empty() {
+                        let _ = self.xcp_inspect_seedkey_dll(node_id, dll)?;
+                    }
+                }
+                if let Some(patch) = args.get("protocol").cloned() {
+                    let (_, cur) = self.find_xcp_node(node_id)?;
+                    let mut base = serde_json::to_value(cur.protocol).map_err(|e| e.to_string())?;
+                    merge_json_patch(&mut base, patch);
+                    let updated: XcpProtocolConfig =
+                        serde_json::from_value(base).map_err(|e| e.to_string())?;
+                    self.update_xcp_node_config(node_id, |c| {
+                        c.protocol = updated;
+                    })?;
+                }
+                Ok(serde_json::to_value(self.xcp_get_status(node_id)?).unwrap_or(Value::Null))
+            }
+            "xcp_search_symbols" => {
+                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let kind = args.get("kind").and_then(|v| v.as_str());
+                let group = args.get("group").and_then(|v| v.as_str());
+                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).min(200) as usize;
+                let (total, items) = self.xcp_search_symbols(node_id, q, kind, group, offset, limit)?;
+                Ok(json!({ "total": total, "offset": offset, "limit": limit, "items": items }))
+            }
+            "xcp_connect" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("connect");
+                let st = match action {
+                    "connect" => self.xcp_connect(node_id).await?,
+                    "disconnect" => self.xcp_disconnect(node_id).await?,
+                    "unlock" => {
+                        let res = args.get("resource").and_then(|v| v.as_u64()).unwrap_or(RES_CAL_PAG as u64) as u8;
+                        self.xcp_unlock(node_id, res).await?
+                    }
+                    "switch_page" => {
+                        let page = args.get("page").and_then(|v| v.as_str()).unwrap_or("wp");
+                        self.xcp_switch_page(node_id, page).await?
+                    }
+                    other => return Err(format!("Unknown xcp_connect action: {}", other)),
+                };
+                Ok(serde_json::to_value(st).unwrap_or(Value::Null))
+            }
+            "xcp_daq_control" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("start");
+                let syms = args.get("symbols").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+                });
+                let st = match action {
+                    "start" => self.xcp_start_daq(node_id, syms).await?,
+                    "stop" => self.xcp_stop_daq(node_id).await?,
+                    other => return Err(format!("Unknown xcp_daq_control action: {}", other)),
+                };
+                Ok(serde_json::to_value(st).unwrap_or(Value::Null))
+            }
+            "xcp_read_measurement" => {
+                let sess = self.ensure_xcp_session(node_id)?;
+                let syms: Vec<String> = args
+                    .get("symbols")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                if syms.is_empty() {
+                    Ok(serde_json::to_value(sess.live_values_snapshot(None)).unwrap_or(Value::Null))
+                } else {
+                    let mut out = Vec::new();
+                    for s in syms {
+                        match sess.read_measurement_now(&s).await {
+                            Ok(v) => out.push(v),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(serde_json::to_value(out).unwrap_or(Value::Null))
+                }
+            }
+            "xcp_read_characteristic" => {
+                let sym = args.get("symbol").and_then(|v| v.as_str()).ok_or("Missing 'symbol'")?;
+                let val = self.xcp_read_characteristic(node_id, sym).await?;
+                Ok(serde_json::to_value(val).unwrap_or(Value::Null))
+            }
+            "xcp_write_characteristic" => {
+                check_real_hw_write(node_id)?;
+                let sym = args.get("symbol").and_then(|v| v.as_str()).ok_or("Missing 'symbol'")?;
+                let raw_val = args.get("value").cloned().ok_or("Missing 'value'")?;
+                let cval: CharacteristicValue = if let Some(n) = raw_val.as_f64() {
+                    CharacteristicValue::Scalar {
+                        physical: n,
+                        raw: n,
+                        text: None,
+                    }
+                } else if let Some(b) = raw_val.as_bool() {
+                    let n = if b { 1.0 } else { 0.0 };
+                    CharacteristicValue::Scalar {
+                        physical: n,
+                        raw: n,
+                        text: None,
+                    }
+                } else {
+                    serde_json::from_value(raw_val).map_err(|e| format!("Invalid CharacteristicValue: {}", e))?
+                };
+                let updated = self.xcp_write_characteristic(node_id, sym, cval).await?;
+                Ok(serde_json::to_value(updated).unwrap_or(Value::Null))
+            }
+            "xcp_check_consistency" => {
+                let mode = args.get("mode").and_then(|v| v.as_str()).map(|s| match s {
+                    "panel_vars" => XcpCompareMode::PanelVars,
+                    "full_segment" => XcpCompareMode::FullSegment,
+                    _ => XcpCompareMode::Hybrid,
+                });
+                let st = self.xcp_check_consistency(node_id, mode).await?;
+                Ok(serde_json::to_value(st).unwrap_or(Value::Null))
+            }
+            "xcp_sync_calibration" => {
+                let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("");
+                match dir {
+                    "hex_to_ecu" => {
+                        check_real_hw_write(node_id)?;
+                        let st = self.xcp_sync_hex_to_ecu(node_id).await?;
+                        Ok(serde_json::to_value(st).unwrap_or(Value::Null))
+                    }
+                    "ecu_to_panel" => {
+                        let st = self.xcp_sync_ecu_to_panel(node_id).await?;
+                        Ok(serde_json::to_value(st).unwrap_or(Value::Null))
+                    }
+                    "save_hex" => {
+                        let out_p = args
+                            .get("output_path")
+                            .and_then(|v| v.as_str())
+                            .ok_or("Missing 'output_path'")?;
+                        let bytes = self.xcp_save_hex(node_id, out_p)?;
+                        Ok(json!({ "saved": true, "output_path": out_p, "bytes": bytes }))
+                    }
+                    other => Err(format!("Unknown sync direction: {}", other)),
+                }
+            }
+            "xcp_raw_cto" => {
+                let bytes: Vec<u8> = args
+                    .get("bytes")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect())
+                    .unwrap_or_default();
+                if matches!(bytes.first().copied(), Some(0xED..=0xF0 | 0xEC | 0xEB | 0xE4)) {
+                    check_real_hw_write(node_id)?;
+                }
+                let (resp, rtt_ms) = self.xcp_raw_cto(node_id, bytes).await?;
+                Ok(json!({
+                    "response_bytes": resp,
+                    "response_hex": resp.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" "),
+                    "rtt_ms": rtt_ms,
+                }))
+            }
+            "xcp_recording_control" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("start");
+                let st = match action {
+                    "start" => {
+                        let out_p = args.get("output_path").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        let syms = args.get("symbols").and_then(|v| v.as_array()).map(|arr| {
+                            arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+                        });
+                        self.xcp_start_recording(node_id, out_p, syms)?
+                    }
+                    "stop" => self.xcp_stop_recording(node_id)?,
+                    other => return Err(format!("Unknown recording action: {}", other)),
+                };
+                Ok(serde_json::to_value(st).unwrap_or(Value::Null))
+            }
+            "xcp_panel_get" => {
+                let (_, cfg) = self.find_xcp_node(node_id)?;
+                Ok(serde_json::to_value(cfg.panel).unwrap_or(Value::Null))
+            }
+            "xcp_panel_edit" => {
+                let panel = self.xcp_edit_panel(node_id, args)?;
+                Ok(serde_json::to_value(panel).unwrap_or(Value::Null))
+            }
+            "xcp_sysvar_bind" => {
+                let sym = args.get("symbol").and_then(|v| v.as_str()).ok_or("Missing 'symbol'")?;
+                let kind = args.get("symbol_kind").and_then(|v| v.as_str()).map(|s| {
+                    if s == "characteristic" {
+                        XcpSymbolKind::Characteristic
+                    } else {
+                        XcpSymbolKind::Measurement
+                    }
+                });
+                let sv_name = args.get("sysvar_name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let group = args.get("group").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let binding = self.xcp_bind_sysvar(node_id, sym, kind, sv_name, group)?;
+                Ok(serde_json::to_value(binding).unwrap_or(Value::Null))
+            }
+            "xcp_sysvar_unbind" => {
+                let sym = args.get("symbol").and_then(|v| v.as_str());
+                let sv = args.get("sysvar_name").and_then(|v| v.as_str());
+                let removed = self.xcp_unbind_sysvar(node_id, sym, sv)?;
+                Ok(json!({ "removed": removed }))
+            }
+            "xcp_sysvar_list" => {
+                let (_, cfg) = self.find_xcp_node(node_id)?;
+                Ok(serde_json::to_value(cfg.sysvar_bindings).unwrap_or(Value::Null))
+            }
+            "xcp_config_export" => {
+                let out_p = args
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing 'output_path'")?;
+                let path = self.xcp_export_config(node_id, out_p)?;
+                Ok(json!({ "exported": true, "path": path }))
+            }
+            "xcp_config_import" => {
+                let in_p = args
+                    .get("input_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing 'input_path'")?;
+                let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("replace");
+                self.xcp_import_config(node_id, in_p, mode)
+            }
+            other => Err(format!("Unknown XCP MCP tool: {}", other)),
+        }
+    }
+}
+
+/// Automatically compute optimal width/height for every non-minimized XCP sub-window and tile them cleanly.
+pub fn auto_optimize_xcp_panel_layout(panel: &mut XcpExperimentPanelConfig) {
+    let mut non_scope = Vec::new();
+    let mut scopes = Vec::new();
+
+    for (idx, w) in panel.windows.iter_mut().enumerate() {
+        if w.minimized {
+            continue;
+        }
+        match w.kind {
+            XcpSubWindowKind::Measure => {
+                let max_name_len = w.items.iter().map(|i| i.symbol.len()).max().unwrap_or(16);
+                w.w = ((max_name_len as f64) * 7.6 + 380.0).clamp(480.0, 860.0);
+                w.h = (96.0 + (w.items.len().max(1) as f64) * 28.0).clamp(140.0, 460.0);
+                non_scope.push(idx);
+            }
+            XcpSubWindowKind::Calibration => {
+                let max_name_len = w.items.iter().map(|i| i.symbol.len()).max().unwrap_or(16);
+                let slider_extra: f64 = w.items.iter().filter(|i| i.show_slider).count() as f64 * 24.0;
+                w.w = ((max_name_len as f64) * 7.6 + 250.0).clamp(360.0, 720.0);
+                w.h = (78.0 + (w.items.len().max(1) as f64) * 32.0 + slider_extra).clamp(130.0, 480.0);
+                non_scope.push(idx);
+            }
+            XcpSubWindowKind::Oscilloscope => {
+                w.w = w.w.clamp(680.0, 1120.0);
+                w.h = (220.0 + (w.items.len().min(6) as f64) * 28.0).clamp(260.0, 460.0);
+                scopes.push(idx);
+            }
+        }
+    }
+
+    // Tile Measure & Calibration windows in clean non-overlapping rows above oscilloscopes
+    let canvas_w = 1280.0;
+    let gap = 12.0;
+    let mut cx = gap;
+    let mut cy = gap;
+    let mut row_max_h = 0.0f64;
+
+    for idx in non_scope {
+        let w = &mut panel.windows[idx];
+        if cx > gap && cx + w.w > canvas_w {
+            cx = gap;
+            cy += row_max_h + gap;
+            row_max_h = 0.0;
+        }
+        w.x = cx;
+        w.y = cy;
+        cx += w.w + gap;
+        row_max_h = row_max_h.max(w.h);
+    }
+
+    if row_max_h > 0.0 {
+        cy += row_max_h + gap;
+    }
+
+    for idx in scopes {
+        let w = &mut panel.windows[idx];
+        w.x = gap;
+        w.y = cy;
+        cy += w.h + gap;
+    }
+}
+
+fn parse_acq_mode_opt(s: Option<&str>) -> Option<XcpAcquisitionMode> {
+    match s.map(|x| x.to_ascii_lowercase()).as_deref() {
+        Some("daq") => Some(XcpAcquisitionMode::Daq),
+        Some("polling") => Some(XcpAcquisitionMode::Polling),
+        Some("auto") => Some(XcpAcquisitionMode::Auto),
+        _ => None,
+    }
+}
+
+fn merge_json_patch(base: &mut Value, patch: Value) {
+    match (base, patch) {
+        (Value::Object(b), Value::Object(p)) => {
+            for (k, v) in p {
+                merge_json_patch(b.entry(k).or_insert(Value::Null), v);
+            }
+        }
+        (slot, v) => *slot = v,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canx_core::{BusMode, CanBusConfig, NodePosition, TopologyEdge, TopologyNode};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn test_xcp_engine_sysvar_mcp_panel_edit_and_config_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("canx_xcp_e2e_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a2l_path = dir.join("demo.a2l");
+        std::fs::write(
+            &a2l_path,
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT Demo ""
+  /begin MODULE INV_Demo ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin IF_DATA XCP
+      /begin XCP_ON_CAN CAN_ID_MASTER 0x620 CAN_ID_SLAVE 0x621 /end XCP_ON_CAN
+    /end IF_DATA
+    /begin RECORD_LAYOUT RL_F32 FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT /end RECORD_LAYOUT
+    /begin MEASUREMENT MotorSpd "Speed" SWORD NO_COMPU_METHOD 0 0 -10000 10000 ECU_ADDRESS 0x70001000 /end MEASUREMENT
+    /begin CHARACTERISTIC IqLimit_C "Current limit" VALUE 0x80020000 RL_F32 0 NO_COMPU_METHOD 0 500 /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#,
+        )
+        .unwrap();
+
+        let mut hex = canx_xcp::HexImage::new();
+        hex.write_bytes(0x8002_0000, &150.0f32.to_le_bytes());
+        let hex_path = dir.join("demo.hex");
+        hex.write_intel_hex(&hex_path).unwrap();
+
+        let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("python");
+        let eng = CanxEngine::new(dir.clone(), sdk);
+
+        // 1. Add Live Bus, Replay Bus, and XCP Master node
+        eng.update_node(TopologyNode {
+            id: "bus_live".into(),
+            name: "Live_CAN".into(),
+            position: NodePosition { x: 0.0, y: 0.0 },
+            kind: NodeKind::CanBus(CanBusConfig {
+                mode: BusMode::Live,
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "bus_rep".into(),
+            name: "Replay_CAN".into(),
+            position: NodePosition { x: 0.0, y: 200.0 },
+            kind: NodeKind::CanBus(CanBusConfig {
+                mode: BusMode::Replay,
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "xcp_1".into(),
+            name: "INV_XCP".into(),
+            position: NodePosition { x: 100.0, y: 0.0 },
+            kind: NodeKind::XcpMaster(XcpMasterConfig::default()),
+        })
+        .unwrap();
+
+        // Replay bus MUST reject XCP Master; Live bus MUST accept it
+        assert!(eng
+            .add_edge(TopologyEdge {
+                id: "e_bad".into(),
+                source: "xcp_1".into(),
+                source_handle: None,
+                target: "bus_rep".into(),
+                target_handle: None,
+                bus_tap_ratio: None,
+            })
+            .is_err());
+        eng.add_edge(TopologyEdge {
+            id: "e_ok".into(),
+            source: "xcp_1".into(),
+            source_handle: None,
+            target: "bus_live".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+
+        // 2. Load A2L + HEX via MCP xcp_configure and verify CAN IDs auto-extracted from A2L
+        let st_val = eng
+            .xcp_mcp_dispatch(
+                "xcp_configure",
+                json!({
+                    "node_id": "xcp_1",
+                    "a2l_path": a2l_path.to_string_lossy(),
+                    "hex_path": hex_path.to_string_lossy(),
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_val["hex_loaded"], true);
+        let (_, cfg) = eng.find_xcp_node("xcp_1").unwrap();
+        assert_eq!(cfg.protocol.master_can_id, 0x620);
+        assert_eq!(cfg.protocol.slave_can_id, 0x621);
+
+        // 3. Edit Experiment Panel via MCP (add measure, calibration, scope, then auto_layout)
+        let panel = eng
+            .xcp_mcp_dispatch(
+                "xcp_panel_edit",
+                json!({
+                    "node_id": "xcp_1",
+                    "action": "add_window",
+                    "kind": "measure",
+                    "title": "Measure Window [1]",
+                    "symbols": ["MotorSpd"]
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(panel["windows"].as_array().unwrap().len(), 1);
+
+        eng.xcp_mcp_dispatch(
+            "xcp_panel_edit",
+            json!({
+                "node_id": "xcp_1",
+                "action": "add_window",
+                "kind": "calibration",
+                "title": "Calibration Window [1]",
+                "symbols": ["IqLimit_C"]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let laid_out = eng
+            .xcp_mcp_dispatch(
+                "xcp_panel_edit",
+                json!({ "node_id": "xcp_1", "action": "auto_layout" }),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(laid_out["windows"].as_array().unwrap().len(), 2);
+
+        // 4. Bind Measurement & Characteristic to global SysVars via MCP and verify external SysVar write updates WP HEX!
+        eng.xcp_mcp_dispatch(
+            "xcp_sysvar_bind",
+            json!({
+                "node_id": "xcp_1",
+                "symbol": "IqLimit_C",
+                "symbol_kind": "characteristic",
+                "sysvar_name": "XCP::INV::IqLimit_C"
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            eng.sysvars.get("XCP::INV::IqLimit_C"),
+            Some(SysVarValue::Float(150.0))
+        );
+
+        // External module modifies bound Characteristic SysVar -> triggers XCP write into Working HEX
+        eng.handle_external_sysvar_for_xcp("XCP::INV::IqLimit_C", &SysVarValue::Float(220.0), "python")
+            .await;
+        let read_back = eng.xcp_read_characteristic("xcp_1", "IqLimit_C").await.unwrap();
+        match read_back {
+            CharacteristicValue::Scalar { physical, .. } => assert!((physical - 220.0).abs() < 1e-4),
+            _ => panic!("expected scalar"),
+        }
+
+        // 5. Export & re-import XCP config bundle
+        let export_path = dir.join("export.xcpcfg.json");
+        eng.xcp_mcp_dispatch(
+            "xcp_config_export",
+            json!({ "node_id": "xcp_1", "output_path": export_path.to_string_lossy() }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(export_path.exists());
+
+        // Delete SysVar via MCP unbind -> verify removed from global SysVarStore
+        eng.xcp_mcp_dispatch(
+            "xcp_sysvar_unbind",
+            json!({ "node_id": "xcp_1", "sysvar_name": "XCP::INV::IqLimit_C" }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(eng.sysvars.get("XCP::INV::IqLimit_C").is_none());
+
+        // Re-import config -> restores windows AND recreates the XCP SysVar!
+        let imp = eng
+            .xcp_mcp_dispatch(
+                "xcp_config_import",
+                json!({ "node_id": "xcp_1", "input_path": export_path.to_string_lossy(), "mode": "replace" }),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(imp["imported_windows"], 2);
+        assert_eq!(imp["imported_sysvars"], 1);
+        assert!(eng.sysvars.get("XCP::INV::IqLimit_C").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
