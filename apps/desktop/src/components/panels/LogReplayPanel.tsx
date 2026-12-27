@@ -1,13 +1,22 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Disc3, FolderOpen, Pause, Play, Repeat, Square } from "lucide-react";
+import { AlertTriangle, Disc3, FolderOpen, Pause, Play, Repeat, Square } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { TopologyNode } from "../../types/canx";
+import { useModuleUiState } from "../../utils/useModuleUiState";
 
 interface LogReplayPanelProps {
   nodeId?: string;
 }
+
+interface LogReplayUiState {
+  pathDraft: string | null;
+}
+
+const DEFAULT_LOG_REPLAY_UI_STATE: LogReplayUiState = {
+  pathDraft: null,
+};
 
 export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
@@ -21,19 +30,32 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
   const activeNode =
     (nodeId ? replayNodes.find((n) => n.id === nodeId) : replayNodes[0]) ?? null;
 
+  const uiKey = activeNode ? `panel::${activeNode.id}` : nodeId ? `panel::${nodeId}` : "";
+  const [uiState, setUiState] = useModuleUiState<LogReplayUiState>(
+    uiKey,
+    DEFAULT_LOG_REPLAY_UI_STATE
+  );
+  const setPathDraftUi = useCallback(
+    (v: string | null) => setUiState((prev) => (prev.pathDraft === v ? prev : { ...prev, pathDraft: v })),
+    [setUiState]
+  );
+
   const activeLogPath = activeNode && activeNode.kind === "log_replay" ? activeNode.config.log_path : "";
-  const [pathDraft, setPathDraft] = useState(activeLogPath);
+  const pathDraft = uiState.pathDraft ?? activeLogPath;
   const [scrubSec, setScrubSec] = useState<number | null>(null);
 
   useEffect(() => {
-    setPathDraft(activeLogPath);
-  }, [activeLogPath, activeNode?.id]);
+    if (uiState.pathDraft !== null && uiState.pathDraft === activeLogPath) {
+      setPathDraftUi(null);
+    }
+  }, [activeLogPath, uiState.pathDraft, setPathDraftUi]);
 
   if (!activeNode || activeNode.kind !== "log_replay") {
     return <div className="empty-state">未找到对应的 Log Replay 模块。</div>;
   }
 
   const cfg = activeNode.config;
+  const isDisabled = cfg.enabled === false;
   const status = replays.find((r) => r.node_id === activeNode.id);
 
   const updateCfg = async (patch: Partial<typeof cfg>) => {
@@ -49,6 +71,7 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
     if (trimmed !== cfg.log_path) {
       await updateCfg({ log_path: trimmed });
     }
+    setPathDraftUi(null);
   };
 
   const cmd = async (action: string, value?: number) => {
@@ -89,6 +112,26 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
         )}
       </div>
 
+      {isDisabled && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "6px 10px",
+            background: "#fef3c7",
+            border: "1px solid #f59e0b",
+            borderRadius: "var(--radius-sm)",
+            color: "#92400e",
+            fontSize: 11.5,
+            fontWeight: 600,
+          }}
+        >
+          <AlertTriangle size={14} color="#d97706" style={{ flexShrink: 0 }} />
+          <span>模组已停用 — 日志回放已暂停且无法启动播放，可在主画布选中后按 Space 或右键启用。</span>
+        </div>
+      )}
+
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="field">
           <label>日志文件路径（.asc / .csv）</label>
@@ -97,7 +140,7 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
               className="input"
               style={{ flex: 1, fontFamily: "var(--font-mono)" }}
               value={pathDraft}
-              onChange={(e) => setPathDraft(e.target.value)}
+              onChange={(e) => setPathDraftUi(e.target.value)}
               onBlur={() => {
                 void commitPath();
               }}
@@ -120,7 +163,7 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
                 if (typeof picked === "string" && picked) {
                   try {
                     const rel = await api.importProjectAsset(picked, "log", true);
-                    setPathDraft(rel);
+                    setPathDraftUi(null);
                     await updateCfg({ log_path: rel });
                     pushToast("success", `已加载回放日志：${rel}`);
                   } catch (e) {
@@ -135,7 +178,12 @@ export const LogReplayPanel: React.FC<LogReplayPanelProps> = ({ nodeId }) => {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <button className="btn btn-run btn-sm" onClick={() => cmd("play")}>
+          <button
+            className="btn btn-run btn-sm"
+            disabled={isDisabled}
+            title={isDisabled ? "模组已停用 — 请先在主画布启用后再播放" : undefined}
+            onClick={() => cmd("play")}
+          >
             <Play size={12} /> 播放
           </button>
           <button className="btn btn-sm" onClick={() => cmd("pause")}>

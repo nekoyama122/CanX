@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
@@ -14,10 +14,21 @@ import {
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { BusDbcFileInfo, BusMode, TopologyNode } from "../../types/canx";
+import { useModuleUiState } from "../../utils/useModuleUiState";
 
 interface CanBusPanelProps {
   nodeId?: string;
 }
+
+interface CanBusUiState {
+  newDbcPath: string;
+  selectedDbcPath: string | null;
+}
+
+const DEFAULT_CAN_BUS_UI_STATE: CanBusUiState = {
+  newDbcPath: "databases/demo_pt.dbc",
+  selectedDbcPath: null,
+};
 
 export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
@@ -29,7 +40,23 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
   const busNodes = (project?.nodes ?? []).filter((n) => n.kind === "can_bus");
   const activeBus = (nodeId ? busNodes.find((n) => n.id === nodeId) : busNodes[0]) ?? null;
 
-  const [newDbcPath, setNewDbcPath] = useState("databases/demo_pt.dbc");
+  const uiKey = activeBus ? `panel::${activeBus.id}` : nodeId ? `panel::${nodeId}` : "";
+  const [uiState, setUiState] = useModuleUiState<CanBusUiState>(
+    uiKey,
+    DEFAULT_CAN_BUS_UI_STATE
+  );
+  const { newDbcPath, selectedDbcPath } = uiState;
+
+  const setNewDbcPath = useCallback(
+    (v: string) => setUiState((prev) => (prev.newDbcPath === v ? prev : { ...prev, newDbcPath: v })),
+    [setUiState]
+  );
+  const setSelectedDbcPath = useCallback(
+    (v: string | null) =>
+      setUiState((prev) => (prev.selectedDbcPath === v ? prev : { ...prev, selectedDbcPath: v })),
+    [setUiState]
+  );
+
   const [dbcFilesInfo, setDbcFilesInfo] = useState<BusDbcFileInfo[]>([]);
 
   useEffect(() => {
@@ -75,6 +102,26 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
           {cfg.mode === "live" ? "LIVE 实时总线" : "REPLAY 独立回放总线"}
         </span>
       </div>
+
+      {cfg.enabled === false && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "6px 10px",
+            background: "#fef3c7",
+            border: "1px solid #f59e0b",
+            borderRadius: "var(--radius-sm)",
+            color: "#92400e",
+            fontSize: 11.5,
+            fontWeight: 600,
+          }}
+        >
+          <AlertTriangle size={14} color="#d97706" style={{ flexShrink: 0 }} />
+          <span>模组已停用 — 该 CAN 总线已停用，报文收发将被拦截，可在主画布选中后按 Space 或右键启用。</span>
+        </div>
+      )}
 
       <div className="card">
         <div className="form-grid">
@@ -275,6 +322,12 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
                 <div
                   key={file}
                   className="dbc-mounted-item"
+                  style={
+                    selectedDbcPath === file
+                      ? { borderColor: "#005fb8", background: "#f0f7ff" }
+                      : undefined
+                  }
+                  onClick={() => setSelectedDbcPath(file)}
                   onDoubleClick={() => openDbcViewerWindow(activeBus.id, activeBus.name, file)}
                   title="双击打开独立 DBC 解析窗口 (CANdb++ Overall View)"
                 >

@@ -1,51 +1,3 @@
-- name: Test::MuteBMS
-  group: FaultInjection
-  value:
-    type: bool
-    value: false
-  initial_value:
-    type: bool
-    value: false
-  unit: ''
-  description: Fault injection flag to silence BMS_Status frames
-  min: null
-  max: null
-- name: Test::OverrideSOC
-  group: FaultInjection
-  value:
-    type: float
-    value: 80.0
-  initial_value:
-    type: float
-    value: 78.5
-  unit: '%'
-  description: Override BMS PackSOC immediately
-  min: 0.0
-  max: 100.0
-- name: Vehicle::Charging
-  group: Vehicle
-  value:
-    type: bool
-    value: false
-  initial_value:
-    type: bool
-    value: false
-  unit: ''
-  description: Battery charging mode active
-  min: null
-  max: null
-- name: Vehicle::ThrottlePct
-  group: Vehicle
-  value:
-    type: float
-    value: 35.0
-  initial_value:
-    type: float
-    value: 35.0
-  unit: '%'
-  description: Driver accelerator pedal position (0-100%)
-  min: 0.0
-  max: 100.0
 - name: Powertrain::MotorState
   group: Powertrain
   value:
@@ -83,23 +35,75 @@
   min: null
   max: null
   fields:
-    - name: enabled
-      unit: ''
-      description: Inverter enable status
-      min: null
-      max: null
-    - name: rpm
-      unit: rpm
-      description: Target/actual motor speed
-      min: 0.0
-      max: 12000.0
-    - name: temp_c
-      unit: °C
-      description: Stator temperature
-      min: -40.0
-      max: 180.0
-    - name: torque_nm
-      unit: Nm
-      description: Motor torque
-      min: -300.0
-      max: 300.0
+  - name: enabled
+    unit: ''
+    description: Inverter enable status
+    min: null
+    max: null
+  - name: rpm
+    unit: rpm
+    description: Target/actual motor speed
+    min: 0.0
+    max: 12000.0
+  - name: temp_c
+    unit: °C
+    description: Stator temperature
+    min: -40.0
+    max: 180.0
+  - name: torque_nm
+    unit: Nm
+    description: Motor torque
+    min: -300.0
+    max: 300.0
+- name: Test::MuteBMS
+  group: FaultInjection
+  value:
+    type: bool
+    value: false
+  initial_value:
+    type: bool
+    value: false
+  unit: ''
+  description: Fault injection flag to silence BMS_Status frames
+  min: null
+  max: null
+  fields: []
+- name: Test::OverrideSOC
+  group: FaultInjection
+  value:
+    type: float
+    value: 80.0
+  initial_value:
+    type: float
+    value: 78.5
+  unit: '%'
+  description: Override BMS PackSOC immediately
+  min: 0.0
+  max: 100.0
+  fields: []
+- name: Vehicle::Charging
+  group: Vehicle
+  value:
+    type: bool
+    value: false
+  initial_value:
+    type: bool
+    value: false
+  unit: ''
+  description: Battery charging mode active
+  min: null
+  max: null
+  fields: []
+- name: Vehicle::ThrottlePct
+  group: Vehicle
+  value:
+    type: float
+    value: 35.0
+  initial_value:
+    type: float
+    value: 35.0
+  unit: '%'
+  description: Driver accelerator pedal position (0-100%)
+  min: 0.0
+  max: 100.0
+  fields: []

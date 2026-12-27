@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, CheckSquare, Database, Plus, Search, Square, Variable, X } from "lucide-react";
 import { api } from "../../api/client";
 import type { DbcMessageSummary, SysVarDef } from "../../types/canx";
+import { matchesWildcardTargets } from "../../utils/wildcardSearch";
 
 export interface SignalCandidate {
   key: string;
@@ -34,34 +35,18 @@ interface SignalSearchModalProps {
   onAddSignals: (items: SignalCandidate[]) => void;
 }
 
-function escapeRegExpChar(ch: string): string {
-  return ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-}
-
-function globToAnchoredRegex(pattern: string): RegExp {
-  let expr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === "*") expr += ".*";
-    else if (ch === "?") expr += ".";
-    else expr += escapeRegExpChar(ch);
-  }
-  expr += "$";
-  return new RegExp(expr, "i");
-}
-
 /**
  * Matches a candidate against a search string supporting `*` and `?` wildcards.
  * - Tokens separated by whitespace are combined with AND.
- * - Tokens containing `*` or `?` perform anchored glob matching against signal name,
- *   message name, `Message.Signal`, `Bus::Message.Signal`, CAN ID hex, and full key.
+ * - Tokens containing `*` or `?` perform wildcard matching (with `*aaaa` == `*aaaa*`)
+ *   against signal name, message name, `Message.Signal`, `Bus::Message.Signal`,
+ *   CAN ID hex, and full key.
  * - Plain tokens (no wildcards) perform case-insensitive substring matching.
  */
 export function matchesWildcardQuery(query: string, item: SignalCandidate): boolean {
   const trimmed = query.trim();
   if (!trimmed) return true;
 
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
   const msgSig = item.messageName ? `${item.messageName}.${item.signalName}` : item.signalName;
   const busMsgSig = item.busName ? `${item.busName}::${msgSig}` : item.key;
 
@@ -76,18 +61,7 @@ export function matchesWildcardQuery(query: string, item: SignalCandidate): bool
     item.unit ?? "",
   ];
 
-  const haystack = targets.join(" ").toLowerCase();
-
-  for (const tok of tokens) {
-    if (tok.includes("*") || tok.includes("?")) {
-      const re = globToAnchoredRegex(tok);
-      const matched = targets.some((t) => t.length > 0 && re.test(t));
-      if (!matched) return false;
-    } else {
-      if (!haystack.includes(tok.toLowerCase())) return false;
-    }
-  }
-  return true;
+  return matchesWildcardTargets(targets, trimmed);
 }
 
 export const SignalSearchModal: React.FC<SignalSearchModalProps> = ({

@@ -184,6 +184,20 @@ pub enum CoreToPyMessage {
         action: String,
         payload: serde_json::Value,
     },
+    #[serde(rename = "set_node_enabled")]
+    SetNodeEnabled {
+        node_id: String,
+        enabled: bool,
+    },
+    #[serde(rename = "update_node_buses")]
+    UpdateNodeBuses {
+        node_id: String,
+        buses: Vec<String>,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +206,8 @@ pub struct PyNodeDescriptor {
     pub name: String,
     pub script_path: String,
     pub buses: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 /// Messages sent from Python Worker -> Rust Core
@@ -513,4 +529,52 @@ pub fn resolve_python_executable(project_root: &Path, configured: Option<&str>) 
         return venv_unix.to_string_lossy().to_string();
     }
     "python".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn py_node_descriptor_defaults_enabled_true() {
+        let json = r#"{"node_id":"n1","name":"N1","script_path":"n1.py","buses":["bus_a"]}"#;
+        let desc: PyNodeDescriptor = serde_json::from_str(json).expect("deserialize descriptor");
+        assert!(desc.enabled);
+        assert_eq!(desc.buses, vec!["bus_a"]);
+
+        let json_disabled =
+            r#"{"node_id":"n2","name":"N2","script_path":"n2.py","buses":[],"enabled":false}"#;
+        let desc_disabled: PyNodeDescriptor =
+            serde_json::from_str(json_disabled).expect("deserialize disabled descriptor");
+        assert!(!desc_disabled.enabled);
+        assert!(desc_disabled.buses.is_empty());
+    }
+
+    #[test]
+    fn core_to_py_message_renames_preserved_and_added() {
+        let enable_msg = CoreToPyMessage::SetNodeEnabled {
+            node_id: "ecu_1".to_string(),
+            enabled: false,
+        };
+        let v1: serde_json::Value = serde_json::to_value(&enable_msg).unwrap();
+        assert_eq!(v1["type"], "set_node_enabled");
+        assert_eq!(v1["node_id"], "ecu_1");
+        assert_eq!(v1["enabled"], false);
+
+        let buses_msg = CoreToPyMessage::UpdateNodeBuses {
+            node_id: "ecu_1".to_string(),
+            buses: vec!["bus_1".to_string(), "bus_2".to_string()],
+        };
+        let v2: serde_json::Value = serde_json::to_value(&buses_msg).unwrap();
+        assert_eq!(v2["type"], "update_node_buses");
+        assert_eq!(v2["node_id"], "ecu_1");
+        assert_eq!(v2["buses"], serde_json::json!(["bus_1", "bus_2"]));
+
+        let sv_msg = CoreToPyMessage::SysVarChanged {
+            name: "G::X".to_string(),
+            value: SysVarValue::Int(42),
+        };
+        let v3: serde_json::Value = serde_json::to_value(&sv_msg).unwrap();
+        assert_eq!(v3["type"], "sysvar_changed");
+    }
 }

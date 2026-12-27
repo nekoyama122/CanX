@@ -87,9 +87,29 @@ class ReceivedFrame:
 
 
 class BusHandle:
-    def __init__(self, ctx: "Context", bus_id: str):
+    def __init__(self, ctx: "Context", bus_id: str, connected: bool = True):
         self._ctx = ctx
         self.bus_id = bus_id
+        self._connected = bool(connected)
+
+    def _is_tx_allowed(self) -> bool:
+        if not self._connected:
+            return False
+        if not getattr(self._ctx, "_enabled", True):
+            return False
+        return self.bus_id in self._ctx.buses
+
+    async def _warn_blocked_tx(self) -> None:
+        if not getattr(self._ctx, "_enabled", True):
+            reason = "module is disabled"
+        else:
+            reason = "module is not connected to CAN bus"
+        await self._ctx._send_rpc({
+            "type": "log",
+            "node_id": self._ctx.node_id,
+            "level": "warn",
+            "message": f"[disconnected] ignored TX on {self.bus_id}: {reason}",
+        })
 
     async def send_frame(
         self,
@@ -98,6 +118,9 @@ class BusHandle:
         is_extended: bool = False,
         is_fd: bool = False,
     ) -> None:
+        if not self._is_tx_allowed():
+            await self._warn_blocked_tx()
+            return
         raw = list(data)
         await self._ctx._send_rpc({
             "type": "send_frame",
@@ -110,6 +133,9 @@ class BusHandle:
         })
 
     async def send_signal(self, message: str, **signals: float) -> None:
+        if not self._is_tx_allowed():
+            await self._warn_blocked_tx()
+            return
         await self._ctx._send_rpc({
             "type": "send_signal",
             "node_id": self._ctx.node_id,
@@ -224,9 +250,11 @@ class Context:
         sysvars: Dict[str, Any],
         send_rpc: Callable[[Dict[str, Any]], Awaitable[None]],
         sysvar_groups: Optional[Dict[str, str]] = None,
+        enabled: bool = True,
     ):
         self.node_id = node_id
-        self.buses = buses
+        self.buses = list(buses)
+        self._enabled = bool(enabled)
         self._sysvars = sysvars
         self._sysvar_groups = sysvar_groups if sysvar_groups is not None else {}
         self._port_values: Dict[str, Any] = {}
@@ -238,13 +266,25 @@ class Context:
         self._frame_waiters: List[Tuple[Callable[[ReceivedFrame], Tuple[bool, Any]], asyncio.Future[Any]]] = []
 
     def bus(self, bus_id: Optional[str] = None) -> BusHandle:
-        target = bus_id or (self.buses[0] if self.buses else "bus_live_1")
-        return BusHandle(self, target)
+        if not self._enabled:
+            target = bus_id if bus_id is not None else (self.buses[0] if self.buses else "<unconnected>")
+            return BusHandle(self, target, connected=False)
+        if bus_id is None:
+            if not self.buses:
+                return BusHandle(self, "<unconnected>", connected=False)
+            return BusHandle(self, self.buses[0], connected=True)
+        if bus_id not in self.buses:
+            return BusHandle(self, bus_id, connected=False)
+        return BusHandle(self, bus_id, connected=True)
 
     async def sleep_ms(self, ms: float) -> None:
         await asyncio.sleep(ms / 1000.0)
 
     def _notify_frame(self, frame: ReceivedFrame) -> None:
+        if not getattr(self, "_enabled", True):
+            return
+        if frame.bus_id not in self.buses:
+            return
         if not self._frame_waiters:
             return
         remaining: List[Tuple[Callable[[ReceivedFrame], Tuple[bool, Any]], asyncio.Future[Any]]] = []
@@ -274,6 +314,10 @@ class Context:
         fut: asyncio.Future[float] = loop.create_future()
 
         def _matcher(frame: ReceivedFrame) -> Tuple[bool, Any]:
+            if not getattr(self, "_enabled", True):
+                return False, None
+            if frame.bus_id not in self.buses:
+                return False, None
             if bus_id and frame.bus_id != bus_id:
                 return False, None
             if frame.message_name == message and signal in frame.signals:

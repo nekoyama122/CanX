@@ -16,6 +16,7 @@ nodes:
     logical_channel: 1
     enabled: true
     silent: false
+    self_ack: false
     mapping:
       driver_kind: virtual_vn1630
       device_serial: VN1630-VIRT-0001
@@ -32,6 +33,7 @@ nodes:
     y: 191.0
   kind: can_bus
   config:
+    enabled: true
     mode: live
     is_fd: true
     bitrate: 500000
@@ -55,6 +57,8 @@ nodes:
     enabled: true
     auto_start: true
     args: {}
+    disabled_case_ids: []
+    stop_on_fail: false
 - id: ecu_mcu
   name: MCU_Sim
   position:
@@ -66,6 +70,8 @@ nodes:
     enabled: true
     auto_start: true
     args: {}
+    disabled_case_ids: []
+    stop_on_fail: false
 - id: auto_smoke
   name: Smoke Test
   position:
@@ -77,6 +83,8 @@ nodes:
     enabled: true
     auto_start: false
     args: {}
+    disabled_case_ids: []
+    stop_on_fail: false
 - id: trace_live
   name: Trace (Live)
   position:
@@ -84,6 +92,7 @@ nodes:
     y: 267.0
   kind: trace
   config:
+    enabled: true
     max_entries: 100000
     display_mode: chronological
     auto_record_path: null
@@ -94,7 +103,8 @@ nodes:
     y: 283.0
   kind: oscilloscope
   config:
-    time_window_sec: 0.61
+    enabled: true
+    time_window_sec: 15.0
     signals:
     - key: bus_pt_live::BMS_Status.PackSOC
       label: Live PackSOC
@@ -115,6 +125,7 @@ nodes:
     y: 391.0
   kind: log_replay
   config:
+    enabled: true
     log_path: logs/sample_drive.asc
     speed: 1.0
     loop_playback: true
@@ -127,6 +138,7 @@ nodes:
     y: 484.0
   kind: can_bus
   config:
+    enabled: true
     mode: replay
     is_fd: false
     bitrate: 500000
@@ -146,6 +158,7 @@ nodes:
     y: 589.0
   kind: trace
   config:
+    enabled: true
     max_entries: 100000
     display_mode: chronological
     auto_record_path: null
@@ -156,6 +169,7 @@ nodes:
     y: 267.0
   kind: custom_module
   config:
+    enabled: true
     module_dir: modules/cm_vcu_cockpit
     description: Powertrain VCU Cockpit & Health Telemetry Monitor (CAN-FD + Ports + Panel/HTML Dual UI)
     ui_mode: panel
@@ -398,3 +412,60 @@ edges:
   target: bus_pt_live
   target_handle: null
   bus_tap_ratio: null
+module_ui_states:
+  window::win_custom_cm_vcu_cockpit:
+    height: 546
+    width: 788
+    x: 76
+    y: 76
+  panel::trace_live:
+    activeBusTab: ''
+    changedOnly: false
+    filterActive: false
+    filterWidth: 214
+    mode: chronological
+    passFilterEnabled: true
+    passItems: []
+    paused: false
+    pinnedStatItems: []
+    relativeTime: false
+    searchText: ''
+    showFilterPane: false
+    showStatsPane: false
+    showTxBar: false
+    statsMode: all
+    statsUnit: ms
+    statsWidth: 356
+    stopFilterEnabled: true
+    stopItems: []
+  panel::scope_main:
+    activeCursor: c1
+    cursor1T: null
+    cursor2T: null
+    cursorMode: false
+    layoutMode: separate
+    leftWidth: 340
+    manualViewRange: null
+    paused: false
+    scrollMode: roll
+    selectedKey: bus_pt_live::BMS_Status.PackSOC
+    showGrid: true
+    showPoints: true
+    snapToSample: false
+    stepMode: true
+    windowSec: 15
+  window::win_test_auto_smoke:
+    height: 680
+    width: 980
+    x: 152
+    y: 152
+  window::win_trace_trace_live:
+    height: 680
+    width: 1240
+    x: 304
+    y: 304
+  window::win_scope_scope_main:
+    height: 640
+    width: 1040
+    x: 931
+    y: 425

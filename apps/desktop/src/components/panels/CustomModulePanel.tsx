@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
+import { useModuleUiState } from "../../utils/useModuleUiState";
 import type {
   CustomModuleConfig,
   CustomModuleEvent,
@@ -161,25 +162,150 @@ function buildInjectedHtml(rawHtml: string, bridgeToken: string): string {
   const portCbs = [];
   const stateCbs = [];
   const svCbs = [];
+  let controlsRestored = false;
+  const userTouchedControls = {};
 
   function post(type, payload) {
     window.parent.postMessage({ __canx_token: TOKEN, type, payload }, "*");
   }
 
+  function getControlKey(el, idx) {
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    const type = (el.type || "").toLowerCase();
+    if (
+      tag === "input" &&
+      (type === "hidden" ||
+        type === "password" ||
+        type === "file" ||
+        type === "submit" ||
+        type === "button" ||
+        type === "reset")
+    ) {
+      return null;
+    }
+    if (el.id) return "id:" + el.id;
+    if (el.name) return (type === "radio" ? "radio:" : "name:") + el.name;
+    return "idx:" + idx;
+  }
+
+  function captureControls() {
+    const out = {};
+    const els = document.querySelectorAll("input, select, textarea");
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      const key = getControlKey(el, i);
+      if (!key) continue;
+      const tag = el.tagName.toLowerCase();
+      const type = (el.type || "").toLowerCase();
+      if (type === "checkbox") {
+        out[key] = !!el.checked;
+      } else if (type === "radio") {
+        if (el.id) out[key] = !!el.checked;
+        else if (el.checked) out[key] = el.value;
+      } else if (tag === "select" && el.multiple) {
+        const vals = [];
+        for (let j = 0; j < el.options.length; j++) {
+          if (el.options[j].selected) vals.push(el.options[j].value);
+        }
+        out[key] = vals;
+      } else {
+        out[key] = el.value;
+      }
+    }
+    return out;
+  }
+
+  function applyControls(controls) {
+    if (!controls || typeof controls !== "object") return;
+    const els = document.querySelectorAll("input, select, textarea");
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      const key = getControlKey(el, i);
+      if (!key || !(key in controls) || userTouchedControls[key]) continue;
+      const val = controls[key];
+      const tag = el.tagName.toLowerCase();
+      const type = (el.type || "").toLowerCase();
+      if (type === "checkbox") {
+        el.checked = !!val;
+      } else if (type === "radio") {
+        if (el.id) el.checked = !!val;
+        else el.checked = el.value === String(val);
+      } else if (tag === "select" && el.multiple && Array.isArray(val)) {
+        for (let j = 0; j < el.options.length; j++) {
+          el.options[j].selected = val.indexOf(el.options[j].value) >= 0;
+        }
+      } else if (val !== undefined && val !== null) {
+        el.value = String(val);
+      }
+    }
+    controlsRestored = true;
+  }
+
+  function handleControlActivity(ev) {
+    const target = ev && ev.target;
+    if (!target || !target.matches || !target.matches("input, select, textarea")) return;
+    const els = document.querySelectorAll("input, select, textarea");
+    for (let i = 0; i < els.length; i++) {
+      if (els[i] === target) {
+        const key = getControlKey(target, i);
+        if (key) userTouchedControls[key] = true;
+        break;
+      }
+    }
+    post("iframe_controls", { controls: captureControls() });
+  }
+
+  function flushControlsOnHide() {
+    if (Object.keys(userTouchedControls).length > 0) {
+      post("iframe_controls", { controls: captureControls() });
+    }
+  }
+
+  document.addEventListener("input", handleControlActivity, true);
+  document.addEventListener("change", handleControlActivity, true);
+  window.addEventListener("pagehide", flushControlsOnHide);
+  document.addEventListener("visibilitychange", function() {
+    if (document.visibilityState === "hidden") {
+      flushControlsOnHide();
+    }
+  });
+
   window.addEventListener("message", function(ev) {
     const d = ev.data;
     if (!d || d.__canx_token !== TOKEN) return;
     if (d.type === "snapshot") {
+      const wasReady = state.ready;
+      const prevUiJson = wasReady ? JSON.stringify(state.ui_state) : null;
       state.meta = d.payload.meta || state.meta;
       state.ports = d.payload.ports || {};
       state.sysvars = d.payload.sysvars || {};
       state.can_signals = d.payload.can_signals || {};
-      state.ui_state = d.payload.ui_state;
+      if (d.payload.ui_state !== undefined) {
+        state.ui_state = d.payload.ui_state;
+      }
       if (!state.ready) {
         state.ready = true;
         readyCbs.forEach(fn => { try { fn(state.meta); } catch (e) { console.error(e); } });
+      } else if (
+        d.payload.ui_state !== undefined &&
+        d.payload.ui_state !== null &&
+        JSON.stringify(d.payload.ui_state) !== prevUiJson
+      ) {
+        stateCbs.forEach(fn => { try { fn(state.ui_state); } catch (e) {} });
+      }
+      if (!controlsRestored && d.payload.iframe_controls && typeof d.payload.iframe_controls === "object") {
+        const savedControls = d.payload.iframe_controls;
+        applyControls(savedControls);
+        setTimeout(function() { applyControls(savedControls); }, 50);
       }
       svCbs.forEach(fn => { try { fn(state.sysvars); } catch (e) {} });
+    } else if (d.type === "restore_controls") {
+      applyControls(d.payload);
+    } else if (d.type === "request_controls") {
+      post("iframe_controls_sync", {
+        controls: captureControls(),
+        reqId: d.payload && d.payload.reqId
+      });
     } else if (d.type === "port_event") {
       const { port, value } = d.payload;
       state.ports[port] = value;
@@ -203,6 +329,11 @@ function buildInjectedHtml(rawHtml: string, bridgeToken: string): string {
       post("emit_port", { port, value });
     },
     sendAction: (action, payload) => post("ui_action", { action, payload: payload ?? null }),
+    getUiState: () => state.ui_state,
+    setUiState: (nextState) => {
+      state.ui_state = nextState;
+      post("set_ui_state", { ui_state: nextState });
+    },
     getSysVars: () => Object.assign({}, state.sysvars),
     getSysVar: (name) => {
       if (name in state.sysvars) return state.sysvars[name];
@@ -688,6 +819,24 @@ const PanelNumberInputWidget: React.FC<{
   );
 };
 
+interface CustomModuleUiState {
+  tab: TabMode;
+  eventLogOpen: boolean;
+  designerZoom: number;
+  selectedWidgetId: string | null;
+  showSdkRef: boolean;
+  iframe_controls: Record<string, unknown>;
+}
+
+const DEFAULT_CUSTOM_UI_STATE: CustomModuleUiState = {
+  tab: "run",
+  eventLogOpen: false,
+  designerZoom: 1,
+  selectedWidgetId: null,
+  showSdkRef: false,
+  iframe_controls: {},
+};
+
 export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
   const sysvars = useCanxStore((s) => s.sysvars);
@@ -704,15 +853,54 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     return found && found.kind === "custom_module" ? found : null;
   }, [project, nodeId]);
 
+  const isDisabled = node?.config.enabled === false;
+  const effectiveNodeId = node?.id ?? nodeId ?? "";
+
+  const [uiState, setUiState, { loaded: uiLoaded, flush: flushUiState }] =
+    useModuleUiState<CustomModuleUiState>(
+      effectiveNodeId ? `panel::${effectiveNodeId}` : "",
+      DEFAULT_CUSTOM_UI_STATE,
+      { handleWindowClose: false }
+    );
+
+  const { tab, eventLogOpen, designerZoom, selectedWidgetId, showSdkRef, iframe_controls } = uiState;
+
+  const setUiField = useCallback(
+    <K extends keyof CustomModuleUiState>(
+      field: K,
+      valOrFn: CustomModuleUiState[K] | ((prev: CustomModuleUiState[K]) => CustomModuleUiState[K])
+    ) => {
+      setUiState((prev) => {
+        const nextVal =
+          typeof valOrFn === "function"
+            ? (valOrFn as (p: CustomModuleUiState[K]) => CustomModuleUiState[K])(prev[field])
+            : valOrFn;
+        if (Object.is(prev[field], nextVal)) return prev;
+        return { ...prev, [field]: nextVal };
+      });
+    },
+    [setUiState]
+  );
+
+  const setTab = useCallback((v: TabMode) => setUiField("tab", v), [setUiField]);
+  const setEventLogOpen = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("eventLogOpen", v), [setUiField]);
+  const setDesignerZoom = useCallback((v: number | ((p: number) => number)) => setUiField("designerZoom", v), [setUiField]);
+  const setSelectedWidgetId = useCallback(
+    (v: string | null | ((p: string | null) => string | null)) => setUiField("selectedWidgetId", v),
+    [setUiField]
+  );
+  const setShowSdkRef = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("showSdkRef", v), [setUiField]);
+
   const anyReplayPlaying = useMemo(
     () => replays.some((r) => r.state === "playing"),
     [replays]
   );
 
-  const [tab, setTab] = useState<TabMode>("run");
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
   const [savingBeforeLeave, setSavingBeforeLeave] = useState(false);
   const [runtime, setRuntime] = useState<CustomRuntimeSnapshot | null>(null);
+  const [persistedIframeUiState, setPersistedIframeUiState] = useState<unknown>(null);
+  const [customUiLoaded, setCustomUiLoaded] = useState(false);
   const [eventLog, setEventLog] = useState<string[]>([]);
   const [availableSignals, setAvailableSignals] = useState<string[]>([]);
 
@@ -720,14 +908,15 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
   const [htmlCode, setHtmlCode] = useState<string>("");
   const [savedHtmlCode, setSavedHtmlCode] = useState<string>("");
   const [iframeKey, setIframeKey] = useState(1);
-  const [showSdkRef, setShowSdkRef] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const iframeReadyRef = useRef(false);
   const designerCanvasRef = useRef<HTMLDivElement | null>(null);
+  const closingWindowRef = useRef(false);
+  const pendingControlsSyncRef = useRef<{ reqId: string; resolve: () => void } | null>(null);
   const bridgeToken = useMemo(() => `canx_${nodeId ?? "cm"}_${Math.random().toString(36).slice(2, 8)}`, [nodeId]);
 
   // Panel Designer local editable draft
   const [draftWidgets, setDraftWidgets] = useState<PanelWidget[]>([]);
-  const [selectedWidgetId, setSelectedWidgetId] = useState<string | null>(null);
 
   // Ports & Meta draft
   const [draftName, setDraftName] = useState("");
@@ -784,13 +973,16 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
 
   useEffect(() => {
     if (!node) return;
-    const isNewNode = lastSyncedNodeIdRef.current !== node.id;
+    const prevNodeId = lastSyncedNodeIdRef.current;
+    const isNewNode = prevNodeId !== node.id;
     if (isNewNode) {
       lastSyncedNodeIdRef.current = node.id;
       prevSavedWidgetsRef.current = savedWidgetsJson;
       prevSavedPortsRef.current = savedPortsBaselineJson;
       setDraftWidgets(node.config.panel_widgets ?? []);
-      setSelectedWidgetId(null);
+      if (prevNodeId !== null) {
+        setSelectedWidgetId(null);
+      }
       setDraftName(node.name);
       setDraftDesc(node.config.description ?? "");
       setDraftUiMode(node.config.ui_mode ?? "panel");
@@ -851,9 +1043,33 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
   }, [node, pushToast]);
 
   useEffect(() => {
-    if (node) {
-      reloadHtml();
+    iframeReadyRef.current = false;
+  }, [iframeKey, tab, node?.config.ui_mode, node?.id]);
+
+  useEffect(() => {
+    if (!node) {
+      setCustomUiLoaded(false);
+      return;
     }
+    let cancelled = false;
+    setCustomUiLoaded(false);
+    reloadHtml();
+    api
+      .getModuleUiState(node.id)
+      .then((raw) => {
+        if (!cancelled) {
+          setPersistedIframeUiState(raw ?? null);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setCustomUiLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [node?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Fetch available DBC/SysVar signals only when needed (project change or entering Designer) — never in hot poll loop
@@ -887,7 +1103,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     let cancelled = false;
     let timerId: number | null = null;
     const isLiveActive = measurementState === "running" || anyReplayPlaying;
-    const shouldPoll = isLiveActive && tab === "run";
+    const shouldPoll = !isDisabled && isLiveActive && tab === "run";
 
     const scheduleNext = () => {
       if (cancelled || !shouldPoll) return;
@@ -920,7 +1136,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
       if (timerId !== null) window.clearTimeout(timerId);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [node, tab, measurementState, anyReplayPlaying, refreshRuntimeSnapshot]);
+  }, [node, tab, isDisabled, measurementState, anyReplayPlaying, refreshRuntimeSnapshot]);
 
   // Real-time CustomModuleEvent subscription (port_rx / port_tx / ui_state)
   useEffect(() => {
@@ -946,6 +1162,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
           "*"
         );
       } else if (payload.kind === "ui_state") {
+        setPersistedIframeUiState(payload.value);
         setRuntime((prev) => (prev ? { ...prev, ui_state: payload.value } : prev));
         iframeRef.current?.contentWindow?.postMessage(
           { __canx_token: bridgeToken, type: "ui_state", payload: payload.value },
@@ -961,16 +1178,57 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     };
   }, [node, bridgeToken]);
 
-  // Intercept standalone window close when unsaved changes exist
+  const captureAndFlushBeforeClose = useCallback(async () => {
+    const iframeWin = iframeRef.current?.contentWindow;
+    if (iframeWin) {
+      const reqId = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          if (pendingControlsSyncRef.current?.reqId === reqId) {
+            pendingControlsSyncRef.current = null;
+          }
+          resolve();
+        }, 120);
+        pendingControlsSyncRef.current = {
+          reqId,
+          resolve: () => {
+            window.clearTimeout(timer);
+            resolve();
+          },
+        };
+        try {
+          iframeWin.postMessage({ __canx_token: bridgeToken, type: "request_controls", payload: { reqId } }, "*");
+        } catch {
+          window.clearTimeout(timer);
+          pendingControlsSyncRef.current = null;
+          resolve();
+        }
+      });
+    }
+    await flushUiState();
+  }, [bridgeToken, flushUiState]);
+
+  const captureAndFlushRef = useRef(captureAndFlushBeforeClose);
+  captureAndFlushRef.current = captureAndFlushBeforeClose;
+
+  // Intercept standalone window close: flush UI state cleanly & prompt if unsaved edits exist
   useEffect(() => {
     let unlistenClose: (() => void) | undefined;
     try {
       const win = getCurrentWindow();
       win
-        .onCloseRequested((event) => {
+        .onCloseRequested(async (event) => {
+          if (closingWindowRef.current) return;
+          event.preventDefault();
           if (anyDirtyRef.current) {
-            event.preventDefault();
             setPendingNav({ kind: "close" });
+            return;
+          }
+          closingWindowRef.current = true;
+          try {
+            await captureAndFlushRef.current();
+          } finally {
+            await win.destroy().catch(() => {});
           }
         })
         .then((fn) => {
@@ -982,6 +1240,9 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     }
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!closingWindowRef.current) {
+        void flushUiState();
+      }
       if (!anyDirtyRef.current) return;
       e.preventDefault();
       e.returnValue = "";
@@ -992,11 +1253,19 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
       if (unlistenClose) unlistenClose();
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, []);
+  }, [flushUiState]);
 
-  // Push latest snapshot into HTML sandbox iframe
+  // Push latest snapshot into HTML sandbox iframe only once both iframe & persisted UI states are ready
   const pushSnapshotToIframe = useCallback(() => {
-    if (!node || !iframeRef.current?.contentWindow) return;
+    if (
+      !node ||
+      !iframeRef.current?.contentWindow ||
+      !iframeReadyRef.current ||
+      !customUiLoaded ||
+      !uiLoaded
+    ) {
+      return;
+    }
     const svMap: Record<string, unknown> = {};
     for (const sv of sysvars) {
       svMap[sv.name] = sysVarToPrimitive(sv.value);
@@ -1015,12 +1284,13 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
           ports: runtime?.ports ?? {},
           sysvars: svMap,
           can_signals: runtime?.can_signals ?? {},
-          ui_state: runtime?.ui_state ?? null,
+          ui_state: runtime?.ui_state ?? persistedIframeUiState ?? null,
+          iframe_controls: iframe_controls,
         },
       },
       "*"
     );
-  }, [node, runtime, sysvars, bridgeToken]);
+  }, [node, runtime, sysvars, bridgeToken, persistedIframeUiState, customUiLoaded, uiLoaded, iframe_controls]);
 
   useEffect(() => {
     pushSnapshotToIframe();
@@ -1034,7 +1304,31 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
       if (!d || d.__canx_token !== bridgeToken) return;
       try {
         if (d.type === "iframe_ready") {
+          iframeReadyRef.current = true;
           pushSnapshotToIframe();
+        } else if (d.type === "iframe_controls") {
+          const controls = d.payload?.controls;
+          if (controls && typeof controls === "object") {
+            setUiField("iframe_controls", controls as Record<string, unknown>);
+          }
+        } else if (d.type === "iframe_controls_sync") {
+          const controls = d.payload?.controls;
+          if (controls && typeof controls === "object") {
+            setUiField("iframe_controls", controls as Record<string, unknown>);
+          }
+          if (
+            pendingControlsSyncRef.current &&
+            (!d.payload?.reqId || pendingControlsSyncRef.current.reqId === d.payload.reqId)
+          ) {
+            const done = pendingControlsSyncRef.current.resolve;
+            pendingControlsSyncRef.current = null;
+            done();
+          }
+        } else if (d.type === "set_ui_state") {
+          const nextUi = d.payload?.ui_state ?? null;
+          setPersistedIframeUiState(nextUi);
+          setRuntime((prev) => (prev ? { ...prev, ui_state: nextUi } : prev));
+          await api.setModuleUiState(node.id, nextUi);
         } else if (d.type === "emit_port") {
           await api.emitCustomPort(node.id, d.payload.port, d.payload.value);
         } else if (d.type === "ui_action") {
@@ -1058,7 +1352,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [node, bridgeToken, pushSnapshotToIframe, pushToast]);
+  }, [node, bridgeToken, pushSnapshotToIframe, pushToast, setUiField]);
 
   const injectedSrcDoc = useMemo(
     () => buildInjectedHtml(htmlCode, bridgeToken),
@@ -1158,7 +1452,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
   };
 
   const requestTabChange = useCallback(
-    (nextTab: TabMode) => {
+    async (nextTab: TabMode) => {
       if (nextTab === tab) return;
       if (
         (tab === "designer" && designerDirty) ||
@@ -1168,12 +1462,19 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
         setPendingNav({ kind: "tab", fromTab: tab, toTab: nextTab });
         return;
       }
+      if (tab === "run") {
+        await captureAndFlushBeforeClose();
+      } else {
+        await flushUiState();
+      }
       setTab(nextTab);
     },
-    [tab, designerDirty, htmlDirty, portsDirty]
+    [tab, designerDirty, htmlDirty, portsDirty, captureAndFlushBeforeClose, flushUiState, setTab]
   );
 
   const closeStandaloneWindowNow = async () => {
+    closingWindowRef.current = true;
+    await captureAndFlushBeforeClose();
     try {
       await getCurrentWindow().destroy();
     } catch {
@@ -1436,8 +1737,9 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
     let lastH = origH;
 
     const onMove = (ev: PointerEvent) => {
-      const dx = ev.clientX - startX;
-      const dy = ev.clientY - startY;
+      const scale = Math.max(0.25, designerZoom || 1);
+      const dx = (ev.clientX - startX) / scale;
+      const dy = (ev.clientY - startY) / scale;
       if (mode === "move") {
         const nx = snap8(origX + dx);
         const ny = snap8(origY + dy);
@@ -1642,6 +1944,13 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button
+            className={`btn btn-sm ${eventLogOpen ? "btn-primary" : ""}`}
+            onClick={() => setEventLogOpen((v) => !v)}
+            title="展开/折叠底部端口事件日志"
+          >
+            事件日志 ({eventLog.length})
+          </button>
           <span style={{ fontSize: 11, color: "var(--text-muted)" }}>运行UI:</span>
           <select
             className="select"
@@ -1661,6 +1970,26 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
           </button>
         </div>
       </div>
+
+      {isDisabled && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "5px 10px",
+            background: "#fef3c7",
+            borderBottom: "1px solid #f59e0b",
+            color: "#92400e",
+            fontSize: 11.5,
+            fontWeight: 600,
+            flexShrink: 0,
+          }}
+        >
+          <AlertTriangle size={14} color="#d97706" style={{ flexShrink: 0 }} />
+          <span>模组已停用 — 运行态端口与脚本通信已暂停，可在主画布选中后按 Space 或右键启用。</span>
+        </div>
+      )}
 
       {/* TAB 1: LIVE RUN VIEW (Panel Mode OR Sandboxed HTML Mode) */}
       {tab === "run" && (
@@ -1775,7 +2104,31 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
             <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
               点击左侧添加控件 · 拖动移动 (8px 网格) · 拖动右下角缩放 · 选中按 <b>Del</b> 删除 · <b>Ctrl+S</b> 保存
             </div>
-            <div style={{ display: "flex", gap: 6 }}>
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 3, marginRight: 4 }}>
+                <button
+                  className="btn btn-sm"
+                  title="缩小设计器画布"
+                  onClick={() => setDesignerZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(2))))}
+                >
+                  −
+                </button>
+                <button
+                  className="btn btn-sm"
+                  title="重置缩放为 100%"
+                  style={{ minWidth: 46, justifyContent: "center", fontFamily: "var(--font-mono)" }}
+                  onClick={() => setDesignerZoom(1)}
+                >
+                  {Math.round(designerZoom * 100)}%
+                </button>
+                <button
+                  className="btn btn-sm"
+                  title="放大设计器画布"
+                  onClick={() => setDesignerZoom((z) => Math.min(2.0, Number((z + 0.1).toFixed(2))))}
+                >
+                  +
+                </button>
+              </div>
               <button className="btn btn-sm" onClick={handleExportPanelToHtml} title="将当前拖拽布局生成独立的 HTML/JS 源码">
                 <Download size={12} /> 导出为 HTML
               </button>
@@ -1826,7 +2179,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
                 backgroundColor: "#fafbfd",
                 backgroundImage:
                   "linear-gradient(to right, #e5e9f0 1px, transparent 1px), linear-gradient(to bottom, #e5e9f0 1px, transparent 1px)",
-                backgroundSize: "16px 16px",
+                backgroundSize: `${16 * designerZoom}px ${16 * designerZoom}px`,
               }}
               onPointerDown={() => {
                 const active = document.activeElement as HTMLElement | null;
@@ -1837,73 +2190,83 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
               }}
               onClick={() => setSelectedWidgetId(null)}
             >
-              {draftWidgets.map((w) => {
-                const sel = w.id === selectedWidgetId;
-                return (
-                  <div
-                    key={w.id}
-                    onPointerDown={(e) => startDragWidget(w, "move", e)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedWidgetId(w.id);
-                    }}
-                    style={{
-                      position: "absolute",
-                      left: w.x,
-                      top: w.y,
-                      width: w.w,
-                      height: w.h,
-                      background: w.kind === "label" ? "rgba(255,255,255,0.65)" : "#ffffff",
-                      border: sel ? "2px solid #005fb8" : "1px solid #aeb8c6",
-                      borderRadius: 3,
-                      cursor: "move",
-                      userSelect: "none",
-                      boxShadow: sel ? "0 0 0 2px rgba(0,95,184,0.18)" : "none",
-                    }}
-                  >
-                    {renderWidgetContent(w, false)}
-                    {/* Binding tag overlay */}
-                    {w.binding_kind !== "none" && (
-                      <div
-                        style={{
-                          position: "absolute",
-                          top: w.y >= 18 ? -15 : 2,
-                          left: w.y >= 18 ? 0 : 2,
-                          maxWidth: w.y >= 18 ? "100%" : "calc(100% - 4px)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          fontSize: 9,
-                          fontFamily: "var(--font-mono)",
-                          background: "#005fb8",
-                          color: "#fff",
-                          padding: "0 4px",
-                          borderRadius: 2,
-                          pointerEvents: "none",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {w.binding_kind}:{w.binding_target || "(未绑定)"}
-                      </div>
-                    )}
-                    {/* Bottom-right resize handle */}
-                    {sel && (
-                      <div
-                        onPointerDown={(e) => startDragWidget(w, "resize", e)}
-                        style={{
-                          position: "absolute",
-                          right: -4,
-                          bottom: -4,
-                          width: 10,
-                          height: 10,
-                          background: "#005fb8",
-                          border: "1px solid #fff",
-                          cursor: "nwse-resize",
-                        }}
-                      />
-                    )}
-                  </div>
-                );
-              })}
+              <div
+                style={{
+                  position: "relative",
+                  minWidth: "100%",
+                  minHeight: "100%",
+                  transform: `scale(${designerZoom})`,
+                  transformOrigin: "top left",
+                }}
+              >
+                {draftWidgets.map((w) => {
+                  const sel = w.id === selectedWidgetId;
+                  return (
+                    <div
+                      key={w.id}
+                      onPointerDown={(e) => startDragWidget(w, "move", e)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedWidgetId(w.id);
+                      }}
+                      style={{
+                        position: "absolute",
+                        left: w.x,
+                        top: w.y,
+                        width: w.w,
+                        height: w.h,
+                        background: w.kind === "label" ? "rgba(255,255,255,0.65)" : "#ffffff",
+                        border: sel ? "2px solid #005fb8" : "1px solid #aeb8c6",
+                        borderRadius: 3,
+                        cursor: "move",
+                        userSelect: "none",
+                        boxShadow: sel ? "0 0 0 2px rgba(0,95,184,0.18)" : "none",
+                      }}
+                    >
+                      {renderWidgetContent(w, false)}
+                      {/* Binding tag overlay */}
+                      {w.binding_kind !== "none" && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            top: w.y >= 18 ? -15 : 2,
+                            left: w.y >= 18 ? 0 : 2,
+                            maxWidth: w.y >= 18 ? "100%" : "calc(100% - 4px)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            fontSize: 9,
+                            fontFamily: "var(--font-mono)",
+                            background: "#005fb8",
+                            color: "#fff",
+                            padding: "0 4px",
+                            borderRadius: 2,
+                            pointerEvents: "none",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {w.binding_kind}:{w.binding_target || "(未绑定)"}
+                        </div>
+                      )}
+                      {/* Bottom-right resize handle */}
+                      {sel && (
+                        <div
+                          onPointerDown={(e) => startDragWidget(w, "resize", e)}
+                          style={{
+                            position: "absolute",
+                            right: -4,
+                            bottom: -4,
+                            width: 10,
+                            height: 10,
+                            background: "#005fb8",
+                            border: "1px solid #fff",
+                            cursor: "nwse-resize",
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Right Property Inspector */}
@@ -2188,6 +2551,7 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
               <b>window.canx SDK:</b>{" "}
               <code>emitPort(port, value)</code> · <code>onPort(port|"*", (port, val) =&gt; ...)</code> ·{" "}
               <code>getPort(port)</code> · <code>sendAction(action, payload)</code> ·{" "}
+              <code>getUiState()</code> · <code>setUiState(state)</code> ·{" "}
               <code>onState(st =&gt; ...)</code> · <code>setSysVar(name, val)</code> ·{" "}
               <code>getCanSignals()</code> · <code>sendCanSignal(busId, msg, &#123;Sig: val&#125;)</code>
             </div>
@@ -2415,6 +2779,63 @@ export const CustomModulePanel: React.FC<{ nodeId?: string }> = ({ nodeId }) => 
               </table>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Collapsible Event Log Drawer */}
+      {eventLogOpen && (
+        <div
+          style={{
+            height: 118,
+            flexShrink: 0,
+            display: "flex",
+            flexDirection: "column",
+            borderTop: "1px solid var(--border-strong)",
+            background: "#161c24",
+            color: "#e2e8f0",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "3px 8px",
+              background: "#1e293b",
+              fontSize: 11,
+              borderBottom: "1px solid #334155",
+            }}
+          >
+            <span style={{ fontWeight: 600 }}>端口事件日志 ({eventLog.length})</span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                className="btn btn-sm btn-ghost"
+                style={{ color: "#cbd5e1", height: 20, fontSize: 10.5 }}
+                onClick={() => setEventLog([])}
+              >
+                清空
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                style={{ color: "#cbd5e1", height: 20, fontSize: 10.5 }}
+                onClick={() => setEventLogOpen(false)}
+              >
+                收起
+              </button>
+            </div>
+          </div>
+          <pre
+            style={{
+              flex: 1,
+              margin: 0,
+              padding: "4px 8px",
+              fontFamily: "var(--font-mono)",
+              fontSize: 10.5,
+              overflow: "auto",
+            }}
+          >
+            {eventLog.length > 0 ? eventLog.join("\n") : "暂无端口 RX/TX 事件..."}
+          </pre>
         </div>
       )}
 

@@ -1184,6 +1184,37 @@ impl VectorXlProbe {
 // Active Real Vector XL Channel Session (Full CAN & CAN-FD TX/RX)
 // ============================================================================
 
+/// Returns `true` if a `CanFrame` uses CAN-FD features (EDL, BRS, ESI, or >8 data bytes)
+/// and therefore MUST NOT be transmitted onto a CAN 2.0-only channel.
+#[inline]
+pub fn frame_requires_can_fd(frame: &CanFrame) -> bool {
+    frame.is_fd || frame.brs || frame.esi || frame.data.len() > 8
+}
+
+/// Validate that a `CanFrame` is permitted on a channel configured as `is_fd_mode`.
+#[inline]
+pub(crate) fn validate_can20_guard(
+    is_fd_mode: bool,
+    channel_label: &str,
+    frame: &CanFrame,
+) -> Result<(), HalError> {
+    if !is_fd_mode && frame_requires_can_fd(frame) {
+        return Err(HalError::ApiError {
+            code: -3,
+            msg: format!(
+                "{} 当前配置为 CAN 2.0，拒绝发送 CAN-FD 帧 0x{:X} (is_fd={}, brs={}, esi={}, len={})",
+                channel_label,
+                frame.id,
+                frame.is_fd,
+                frame.brs,
+                frame.esi,
+                frame.data.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub struct VectorXlChannelSession {
     api: Arc<VectorXlApi>,
     port_handle: Mutex<XlPortHandle>,
@@ -1450,6 +1481,14 @@ impl VectorXlChannelSession {
             });
         }
 
+        if !self.is_fd_mode {
+            validate_can20_guard(
+                false,
+                &format!("Vector XL {} CH{}", self.device_serial, self.hw_channel),
+                frame,
+            )?;
+        }
+
         let raw_id = if frame.is_extended {
             (frame.id & 0x1FFF_FFFF) | XL_CAN_EXT_MSG_ID
         } else {
@@ -1463,7 +1502,8 @@ impl VectorXlChannelSession {
             })?;
 
             let mut msg_flags = 0u32;
-            if frame.is_fd || frame.data.len() > 8 {
+            let is_fd_frame = frame_requires_can_fd(frame);
+            if is_fd_frame {
                 msg_flags |= XL_CAN_TXMSG_FLAG_EDL;
                 if frame.brs {
                     msg_flags |= XL_CAN_TXMSG_FLAG_BRS;
@@ -1473,7 +1513,11 @@ impl VectorXlChannelSession {
                 msg_flags |= XL_CAN_TXMSG_FLAG_RTR;
             }
 
-            let dlc = len_to_dlc(frame.data.len(), (msg_flags & XL_CAN_TXMSG_FLAG_EDL) != 0);
+            let dlc = if frame.is_rtr && frame.data.is_empty() {
+                frame.dlc.min(8)
+            } else {
+                len_to_dlc(frame.data.len(), is_fd_frame)
+            };
             let mut data = [0u8; XL_CAN_MAX_DATA_LEN];
             let copy_len = frame.data.len().min(XL_CAN_MAX_DATA_LEN);
             data[..copy_len].copy_from_slice(&frame.data[..copy_len]);
@@ -2005,5 +2049,33 @@ mod tests {
             "Built-in Virtual VN1630 must always be present"
         );
         assert!(!scan.vector_xl.tried_paths.is_empty());
+    }
+
+    #[test]
+    fn test_vector_xl_can20_guard_rejects_fd_frames() {
+        let cc_frame = CanFrame::new_data("bus", 0x123, vec![1, 2, 3, 4], false, false, "test");
+        assert!(validate_can20_guard(false, "XL CH1", &cc_frame).is_ok());
+
+        let fd_flag_frame = CanFrame::new_fd_data("bus", 0x6B2, vec![0xFD], false, false, "xcp");
+        let err1 = validate_can20_guard(false, "XL CH1", &fd_flag_frame).unwrap_err();
+        assert!(matches!(err1, HalError::ApiError { code: -3, .. }));
+
+        let mut brs_only = cc_frame.clone();
+        brs_only.brs = true;
+        assert!(matches!(
+            validate_can20_guard(false, "XL CH1", &brs_only),
+            Err(HalError::ApiError { code: -3, .. })
+        ));
+
+        let mut long_payload = cc_frame.clone();
+        long_payload.data = vec![0xAA; 12];
+        assert!(matches!(
+            validate_can20_guard(false, "XL CH1", &long_payload),
+            Err(HalError::ApiError { code: -3, .. })
+        ));
+
+        // FD-enabled channel accepts all of them
+        assert!(validate_can20_guard(true, "XL CH1", &fd_flag_frame).is_ok());
+        assert!(validate_can20_guard(true, "XL CH1", &long_payload).is_ok());
     }
 }

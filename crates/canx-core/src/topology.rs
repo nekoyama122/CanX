@@ -118,6 +118,8 @@ fn default_bus_length() -> f64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanBusConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub mode: BusMode,
     pub is_fd: bool,
     /// Arbitration phase bitrate in bps (e.g. 500_000)
@@ -145,6 +147,7 @@ pub struct CanBusConfig {
 impl Default for CanBusConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             mode: BusMode::Live,
             is_fd: true,
             bitrate: 500_000,
@@ -163,6 +166,7 @@ impl Default for CanBusConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptNodeConfig {
     pub script_path: String,
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub auto_start: bool,
@@ -178,6 +182,8 @@ pub struct ScriptNodeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceNodeConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub max_entries: usize,
     pub display_mode: String, // "chronological" | "fixed"
     #[serde(default)]
@@ -186,6 +192,8 @@ pub struct TraceNodeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScopeNodeConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub time_window_sec: f64,
     #[serde(default)]
     pub signals: Vec<ScopeSignalBinding>,
@@ -210,6 +218,8 @@ pub struct ScopeSignalBinding {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogReplayConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub log_path: String,
     pub speed: f64,
     pub loop_playback: bool,
@@ -349,6 +359,8 @@ pub struct PanelWidget {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomModuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub module_dir: String,
     #[serde(default)]
     pub description: String,
@@ -373,6 +385,7 @@ fn default_true() -> bool {
 impl Default for CustomModuleConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             module_dir: "modules/custom_module".to_string(),
             description: String::new(),
             ui_mode: CustomUiMode::Panel,
@@ -470,6 +483,8 @@ pub struct XcpProtocolConfig {
     #[serde(default)]
     pub is_fd: bool,
     #[serde(default)]
+    pub brs: bool,
+    #[serde(default)]
     pub max_dlc_required: bool,
     #[serde(default = "default_max_cto")]
     pub max_cto: u8,
@@ -513,6 +528,7 @@ impl Default for XcpProtocolConfig {
             broadcast_can_id: None,
             is_extended: false,
             is_fd: false,
+            brs: false,
             max_dlc_required: false,
             max_cto: default_max_cto(),
             max_dto: default_max_dto(),
@@ -646,14 +662,20 @@ impl Default for XcpRecordingConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XcpMasterConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub a2l_path: String,
     #[serde(default)]
     pub hex_path: String,
     #[serde(default)]
     pub seed_key_dll_path: String,
+    #[serde(default)]
+    pub selected_variant_index: Option<usize>,
+    #[serde(default)]
+    pub selected_variant_name: Option<String>,
     #[serde(default)]
     pub protocol: XcpProtocolConfig,
     #[serde(default)]
@@ -662,6 +684,23 @@ pub struct XcpMasterConfig {
     pub sysvar_bindings: Vec<XcpSysVarBinding>,
     #[serde(default)]
     pub recording: XcpRecordingConfig,
+}
+
+impl Default for XcpMasterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            a2l_path: String::new(),
+            hex_path: String::new(),
+            seed_key_dll_path: String::new(),
+            selected_variant_index: None,
+            selected_variant_name: None,
+            protocol: XcpProtocolConfig::default(),
+            panel: XcpExperimentPanelConfig::default(),
+            sysvar_bindings: Vec::new(),
+            recording: XcpRecordingConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -709,6 +748,34 @@ pub struct TopologyNode {
     pub kind: NodeKind,
 }
 
+impl TopologyNode {
+    pub fn is_enabled(&self) -> bool {
+        match &self.kind {
+            NodeKind::CanChannel(c) => c.enabled,
+            NodeKind::CanBus(c) => c.enabled,
+            NodeKind::EcuNode(c) | NodeKind::AutomationScript(c) => c.enabled,
+            NodeKind::Trace(c) => c.enabled,
+            NodeKind::Oscilloscope(c) => c.enabled,
+            NodeKind::LogReplay(c) => c.enabled,
+            NodeKind::CustomModule(c) => c.enabled,
+            NodeKind::XcpMaster(c) => c.enabled,
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        match &mut self.kind {
+            NodeKind::CanChannel(c) => c.enabled = enabled,
+            NodeKind::CanBus(c) => c.enabled = enabled,
+            NodeKind::EcuNode(c) | NodeKind::AutomationScript(c) => c.enabled = enabled,
+            NodeKind::Trace(c) => c.enabled = enabled,
+            NodeKind::Oscilloscope(c) => c.enabled = enabled,
+            NodeKind::LogReplay(c) => c.enabled = enabled,
+            NodeKind::CustomModule(c) => c.enabled = enabled,
+            NodeKind::XcpMaster(c) => c.enabled = enabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopologyEdge {
     pub id: String,
@@ -753,6 +820,8 @@ pub struct CanxProject {
     pub ide: IdeSettings,
     pub nodes: Vec<TopologyNode>,
     pub edges: Vec<TopologyEdge>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub module_ui_states: HashMap<String, serde_json::Value>,
 }
 
 impl CanxProject {
@@ -1110,6 +1179,7 @@ mod tests {
                     name: "Log Replay".into(),
                     position: NodePosition { x: 0.0, y: 200.0 },
                     kind: NodeKind::LogReplay(LogReplayConfig {
+                        enabled: true,
                         log_path: "drive.asc".into(),
                         speed: 1.0,
                         loop_playback: true,
@@ -1122,6 +1192,7 @@ mod tests {
                     name: "Scope".into(),
                     position: NodePosition { x: 300.0, y: 100.0 },
                     kind: NodeKind::Oscilloscope(ScopeNodeConfig {
+                        enabled: true,
                         time_window_sec: 10.0,
                         signals: vec![],
                         layout_mode: None,
@@ -1130,6 +1201,7 @@ mod tests {
                 },
             ],
             edges: vec![],
+            module_ui_states: HashMap::new(),
         };
 
         // Allowed Live & Replay connections
@@ -1236,6 +1308,7 @@ mod tests {
                 target_handle: Some("p_in".into()),
                 bus_tap_ratio: None,
             }],
+            module_ui_states: HashMap::new(),
         };
 
         // Peer-to-peer Signal Output -> Input works!
@@ -1496,6 +1569,42 @@ mod tests {
                 .expect("round-tripped config must deserialize");
         assert!(round_tripped.self_ack);
         assert_eq!(round_tripped.logical_channel, 1);
+    }
+
+    #[test]
+    fn test_node_enabled_and_xcp_defaults() {
+        let mut node = TopologyNode {
+            id: "xcp1".into(),
+            name: "XCP".into(),
+            position: NodePosition { x: 0.0, y: 0.0 },
+            kind: NodeKind::XcpMaster(XcpMasterConfig::default()),
+        };
+        assert!(node.is_enabled());
+        assert!(!XcpProtocolConfig::default().brs);
+        node.set_enabled(false);
+        assert!(!node.is_enabled());
+        node.set_enabled(true);
+        assert!(node.is_enabled());
+
+        let mut bus_node = TopologyNode {
+            id: "bus1".into(),
+            name: "Bus".into(),
+            position: NodePosition { x: 0.0, y: 0.0 },
+            kind: NodeKind::CanBus(CanBusConfig::default()),
+        };
+        assert!(bus_node.is_enabled());
+        bus_node.set_enabled(false);
+        assert!(!bus_node.is_enabled());
+
+        let mut cm_node = TopologyNode {
+            id: "cm1".into(),
+            name: "CM".into(),
+            position: NodePosition { x: 0.0, y: 0.0 },
+            kind: NodeKind::CustomModule(CustomModuleConfig::default()),
+        };
+        assert!(cm_node.is_enabled());
+        cm_node.set_enabled(false);
+        assert!(!cm_node.is_enabled());
     }
 }
 

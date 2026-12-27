@@ -11,6 +11,7 @@ import {
   FileCode2,
   FolderOpen,
   Gauge,
+  Info,
   KeyRound,
   LayoutGrid,
   Link2,
@@ -32,13 +33,59 @@ import { useCanxStore } from "../../store/useCanxStore";
 import type {
   A2lSymbolSummary,
   TopologyNode,
+  XcpCanVariant,
   XcpMasterConfig,
   XcpProtocolConfig,
   XcpSessionStatus,
 } from "../../types/canx";
+import { useModuleUiState } from "../../utils/useModuleUiState";
+import { matchesWildcardTargets, normalizeWildcardPattern } from "../../utils/wildcardSearch";
+import "./xcpPanelOverrides.css";
 
 interface XcpConfigPanelProps {
   nodeId?: string;
+}
+
+interface XcpConfigUiState {
+  activeTab: "config" | "symbols" | "diff" | "console";
+  symQuery: string;
+  symKind: "all" | "measurement" | "characteristic";
+  rawCtoHex: string;
+}
+
+const DEFAULT_XCP_CFG_UI_STATE: XcpConfigUiState = {
+  activeTab: "config",
+  symQuery: "",
+  symKind: "all",
+  rawCtoHex: "FF 00",
+};
+
+function normalizeSearchQuery(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => (tok.includes("*") || tok.includes("?") ? normalizeWildcardPattern(tok) : tok))
+    .join(" ");
+}
+
+function isVariantMatchedByProto(v: XcpCanVariant, proto: XcpProtocolConfig): boolean {
+  return (
+    v.master_can_id === proto.master_can_id &&
+    v.slave_can_id === proto.slave_can_id &&
+    v.is_fd === proto.is_fd &&
+    v.max_cto === proto.max_cto
+  );
+}
+
+function formatBaudrateShort(hz?: number | null): string {
+  if (!hz || hz <= 0) return "—";
+  if (hz >= 1_000_000) {
+    const m = hz / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)} Mbps`;
+  }
+  return `${Math.round(hz / 1000)} kbps`;
 }
 
 export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
@@ -56,17 +103,46 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
     [project, nodeId]
   );
 
+  const connectedBus = useMemo(() => {
+    if (!project || !node) return undefined;
+    const busIds = new Set<string>();
+    for (const edge of project.edges) {
+      if (edge.source === node.id) busIds.add(edge.target);
+      if (edge.target === node.id) busIds.add(edge.source);
+    }
+    return project.nodes.find((n) => busIds.has(n.id) && n.kind === "can_bus") as
+      | Extract<TopologyNode, { kind: "can_bus" }>
+      | undefined;
+  }, [project, node]);
+
   const [status, setStatus] = useState<XcpSessionStatus | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"config" | "symbols" | "diff" | "console">("config");
-  const [symQuery, setSymQuery] = useState("");
-  const [symKind, setSymKind] = useState<"all" | "measurement" | "characteristic">("all");
+  const [uiState, setUiState] = useModuleUiState<XcpConfigUiState>(
+    nodeId ? `panel::${nodeId}::config` : "",
+    DEFAULT_XCP_CFG_UI_STATE
+  );
+  const activeTab = uiState.activeTab;
+  const symQuery = uiState.symQuery;
+  const symKind = uiState.symKind;
+  const rawCtoHex = uiState.rawCtoHex;
+
+  const setActiveTab = (tab: XcpConfigUiState["activeTab"]) =>
+    setUiState((prev) => ({ ...prev, activeTab: tab }));
+  const setSymQuery = (q: string) =>
+    setUiState((prev) => ({ ...prev, symQuery: q }));
+  const setSymKind = (k: XcpConfigUiState["symKind"]) =>
+    setUiState((prev) => ({ ...prev, symKind: k }));
+  const setRawCtoHex = (hex: string) =>
+    setUiState((prev) => ({ ...prev, rawCtoHex: hex }));
+
   const [symResults, setSymResults] = useState<{ total: number; items: A2lSymbolSummary[] }>({
     total: 0,
     items: [],
   });
-  const [rawCtoHex, setRawCtoHex] = useState("FF 00");
   const [rawCtoLog, setRawCtoLog] = useState<string[]>([]);
+  const [masterIdDraft, setMasterIdDraft] = useState<string | null>(null);
+  const [slaveIdDraft, setSlaveIdDraft] = useState<string | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
 
   const fetchStatus = useCallback(async () => {
     if (!nodeId) return;
@@ -105,21 +181,154 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
 
   useEffect(() => {
     if (activeTab !== "symbols" || !nodeId) return;
+    const normalized = normalizeSearchQuery(symQuery);
     const timer = window.setTimeout(() => {
       api
-        .xcpSearchSymbols(nodeId, symQuery, symKind, undefined, 0, 150)
-        .then(setSymResults)
+        .xcpSearchSymbols(nodeId, normalized, symKind, undefined, 0, 150)
+        .then((res) => {
+          // Ensure client-side wildcard equivalence (*aaaa == *aaaa*) as defense-in-depth
+          if (!symQuery.trim()) {
+            setSymResults(res);
+          } else {
+            const filtered = res.items.filter((it) =>
+              matchesWildcardTargets([it.name, it.description, it.address_hex, it.unit], symQuery)
+            );
+            setSymResults({
+              total: filtered.length === res.items.length ? res.total : filtered.length,
+              items: filtered,
+            });
+          }
+        })
         .catch(() => {});
     }, 120);
     return () => window.clearTimeout(timer);
   }, [activeTab, nodeId, symQuery, symKind, status?.a2l?.source_path]);
 
+  // Pre-connect protocol configuration & cross-variant validation
+  const protocolValidation = useMemo(() => {
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const variantDiffs: string[] = [];
+    if (!node) return { errors, warnings, variantDiffs };
+
+    const p = node.config.protocol;
+    const variants = status?.a2l?.can_variants ?? [];
+    const brsEnabled = Boolean(p.brs);
+
+    if ((p.master_can_id & 0xe0000000) !== 0 || (p.slave_can_id & 0xe0000000) !== 0) {
+      errors.push(
+        `CAN ID 包含未剥离的 ASAM 标志位 (Master=0x${p.master_can_id.toString(16).toUpperCase()}, Slave=0x${p.slave_can_id.toString(16).toUpperCase()})；请使用纯 11-bit/29-bit ID（如 0x6B2 / 0x6B3）并通过下方 STD/EXT 与 CAN-FD 选项控制帧格式。`
+      );
+    }
+    if (!p.is_extended && (p.master_can_id > 0x7ff || p.slave_can_id > 0x7ff)) {
+      errors.push(
+        `11-bit 标准帧 CAN ID 不能大于 0x7FF（当前 Master=0x${p.master_can_id.toString(16).toUpperCase()}, Slave=0x${p.slave_can_id.toString(16).toUpperCase()}），请勾选 29-bit 扩展帧或修正 ID。`
+      );
+    }
+    if (!p.is_fd && (p.max_cto > 8 || p.max_dto > 8 || brsEnabled)) {
+      errors.push(
+        `经典 CAN 2.0 模式下不允许 MaxCTO(${p.max_cto})/MaxDTO(${p.max_dto}) > 8 或开启 BRS (${brsEnabled})。`
+      );
+    }
+    if (
+      p.is_fd &&
+      p.max_cto <= 8 &&
+      p.max_dto <= 8 &&
+      variants.some((v) => v.is_fd && v.max_cto > 8)
+    ) {
+      errors.push(
+        `已开启 CAN-FD 传输但 MaxCTO=${p.max_cto} / MaxDTO=${p.max_dto} 仍为经典 8 字节，与 A2L CAN-FD 变体不匹配。`
+      );
+    }
+
+    if (variants.length > 0) {
+      const idMatches = variants.filter(
+        (v) => v.master_can_id === p.master_can_id && v.slave_can_id === p.slave_can_id
+      );
+      const fullMatches = idMatches.filter(
+        (v) => v.is_fd === p.is_fd && v.max_cto === p.max_cto
+      );
+
+      if (idMatches.length > 0 && fullMatches.length === 0) {
+        const expected = idMatches[0];
+        errors.push(
+          `非法混合配置：CAN ID (0x${p.master_can_id.toString(16).toUpperCase()}/0x${p.slave_can_id.toString(16).toUpperCase()}) 属于 A2L 变体 "${expected.name}"（${expected.is_fd ? "CAN-FD" : "CAN 2.0"}, CTO=${expected.max_cto}, DTO=${expected.max_dto}），但当前协议却设为 ${p.is_fd ? "CAN-FD" : "CAN 2.0"} / CTO=${p.max_cto} / DTO=${p.max_dto}。`
+        );
+      } else if (idMatches.length === 0) {
+        errors.push(
+          `当前 CAN ID (0x${p.master_can_id.toString(16).toUpperCase()}/0x${p.slave_can_id.toString(16).toUpperCase()}) 与已加载 A2L 中的任何 XCP_ON_CAN 变体均不匹配。`
+        );
+      } else {
+        const matched = fullMatches[0];
+        const variantExt = matched.master_is_extended || matched.slave_is_extended;
+        if (p.is_extended !== variantExt) {
+          warnings.push(
+            `已手动覆盖帧格式为 ${p.is_extended ? "29-bit EXT" : "11-bit STD"}（A2L 变体 "${matched.name}" 标注为 ${variantExt ? "EXT" : "STD"}）。`
+          );
+        }
+      }
+
+      if (fullMatches.length === 0) {
+        for (const v of variants) {
+          const diffs: string[] = [];
+          if (v.master_can_id !== p.master_can_id || v.slave_can_id !== p.slave_can_id) {
+            diffs.push(
+              `ID: 当前 0x${p.master_can_id.toString(16).toUpperCase()}/0x${p.slave_can_id.toString(16).toUpperCase()} vs 变体 0x${v.master_can_id.toString(16).toUpperCase()}/0x${v.slave_can_id.toString(16).toUpperCase()}`
+            );
+          }
+          if (v.is_fd !== p.is_fd) {
+            diffs.push(`FD: 当前 ${p.is_fd} vs 变体 ${v.is_fd}`);
+          }
+          if (v.max_cto !== p.max_cto || v.max_dto !== p.max_dto) {
+            diffs.push(`CTO/DTO: 当前 ${p.max_cto}/${p.max_dto} vs 变体 ${v.max_cto}/${v.max_dto}`);
+          }
+          variantDiffs.push(`[${v.name}] ${diffs.join("；")}`);
+        }
+      }
+    }
+
+    if (connectedBus && !connectedBus.config.is_fd && p.is_fd) {
+      warnings.push(
+        `所连接的 CAN 总线 "${connectedBus.name}" 当前为 CAN 2.0 模式，发送 CAN-FD XCP 帧将被总线保护拦截；如需经典 XCP 请切换至 CAN 2.0 变体，或保持 CAN 2.0 保护。`
+      );
+    }
+
+    return { errors, warnings, variantDiffs };
+  }, [node, status?.a2l?.can_variants, connectedBus]);
+
+  const variants = status?.a2l?.can_variants ?? [];
+  const activeVariantIdx = useMemo(() => {
+    if (!node || variants.length === 0) return null;
+    const nodeCfg = node.config;
+    const nodeProto = nodeCfg.protocol;
+    if (
+      nodeCfg.selected_variant_index != null &&
+      variants[nodeCfg.selected_variant_index] &&
+      isVariantMatchedByProto(variants[nodeCfg.selected_variant_index], nodeProto)
+    ) {
+      return nodeCfg.selected_variant_index;
+    }
+    const matched = variants.find((v) => isVariantMatchedByProto(v, nodeProto));
+    return matched ? matched.index : null;
+  }, [node, variants]);
+
   if (!node) {
-    return <div className="empty-state">未找到对应的 XCP 模块节点（{nodeId ?? "未知"}）。</div>;
+    return (
+      <div className="empty-state">
+        未找到对应的 XCP 模块节点（{nodeId ?? "未知"}），该模组可能已被删除。
+      </div>
+    );
   }
 
+  const isNodeDisabled = node.config.enabled === false;
   const cfg: XcpMasterConfig = node.config;
   const proto: XcpProtocolConfig = cfg.protocol;
+
+  const needsVariantConfirmation =
+    variants.length > 1 &&
+    (cfg.selected_variant_index == null ||
+      !variants[cfg.selected_variant_index] ||
+      !isVariantMatchedByProto(variants[cfg.selected_variant_index], proto));
 
   const updateConfig = async (patch: Partial<XcpMasterConfig>, newName?: string) => {
     await upsertNode({
@@ -133,6 +342,25 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
     await updateConfig({ protocol: { ...proto, ...patch } });
   };
 
+  const handleSelectVariant = async (v: XcpCanVariant) => {
+    setBusy(`正在应用传输变体 ${v.name}...`);
+    try {
+      const st = await api.xcpSelectA2lVariant(node.id, v.index);
+      setStatus(st);
+      setMasterIdDraft(null);
+      setSlaveIdDraft(null);
+      setDismissedError(null);
+      pushToast(
+        "success",
+        `已应用 XCP 变体 "${v.name}" (0x${v.master_can_id.toString(16).toUpperCase()}/0x${v.slave_can_id.toString(16).toUpperCase()}, ${v.is_fd ? `CAN-FD${v.brs ? "+BRS" : ""}` : "CAN 2.0"}, CTO=${v.max_cto})`
+      );
+    } catch (e) {
+      pushToast("error", `应用 A2L 变体失败: ${String(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleBrowseA2l = async () => {
     const selected = await openDialog({
       title: "选择 A2L 描述文件",
@@ -144,10 +372,20 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
     try {
       const rel = await api.importProjectAsset(selected, "a2l", true);
       const summary = await api.xcpLoadA2l(node.id, rel, true);
-      pushToast(
-        "success",
-        `已加载 A2L：${summary.measurement_count} 个观测量，${summary.characteristic_count} 个标定量`
-      );
+      const varCount = summary.can_variants?.length ?? 0;
+      if (varCount > 1) {
+        pushToast(
+          "info",
+          `已加载 A2L（检测到 ${varCount} 个 XCP_ON_CAN 传输变体，请在下方列表确认选择要使用的变体）`
+        );
+      } else {
+        pushToast(
+          "success",
+          `已加载 A2L：${summary.measurement_count} 个观测量，${summary.characteristic_count} 个标定量`
+        );
+      }
+      setMasterIdDraft(null);
+      setSlaveIdDraft(null);
       await fetchStatus();
     } catch (e) {
       pushToast("error", `加载 A2L 失败: ${String(e)}`);
@@ -224,7 +462,17 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
 
   const handleConnectToggle = async () => {
     const connected = status?.state === "connected" || status?.state === "measuring";
+    if (!connected && isNodeDisabled) {
+      pushToast("error", "XCP 模组已停用，请先在主拓扑画布中启用后再连接 ECU。");
+      return;
+    }
+    if (!connected && protocolValidation.errors.length > 0) {
+      pushToast("error", protocolValidation.errors[0]);
+      setActiveTab("config");
+      return;
+    }
     setBusy(connected ? "正在断开..." : "正在连接 ECU...");
+    setDismissedError(null);
     try {
       const st = connected ? await api.xcpDisconnect(node.id) : await api.xcpConnect(node.id);
       setStatus(st);
@@ -381,7 +629,7 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
         <div className="toolbar-group" style={{ flexWrap: "wrap" }}>
           <button
             className={`btn btn-sm ${isConnected ? "btn-stop" : "btn-run"}`}
-            disabled={Boolean(busy)}
+            disabled={Boolean(busy) || (isNodeDisabled && !isConnected)}
             onClick={handleConnectToggle}
           >
             {isConnected ? <Unlink size={12} /> : <Link2 size={12} />}
@@ -390,7 +638,7 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
 
           <button
             className="btn btn-sm"
-            disabled={!isConnected || Boolean(busy)}
+            disabled={!isConnected || Boolean(busy) || isNodeDisabled}
             onClick={handleDaqToggle}
           >
             {isMeasuring ? <Square size={11} /> : <Play size={11} />}
@@ -399,6 +647,7 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
 
           <button
             className={`btn btn-sm ${status?.recording.active ? "btn-stop" : ""}`}
+            disabled={isNodeDisabled && !status?.recording.active}
             onClick={handleRecordingToggle}
             title="录制 XCP 观测量至 MDF4 (.mf4)，与实验面板实时同步"
           >
@@ -429,6 +678,34 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
           </button>
         </div>
       </div>
+
+      {/* Disabled Module Notice */}
+      {isNodeDisabled && (
+        <div className="xcp-disabled-banner">
+          <AlertTriangle size={14} color="#d97706" />
+          <span>
+            此 XCP Master 模组当前已停用（Disabled），连接 ECU 与数据采集已禁用；请在主拓扑画布选中后按 Space 或右键启用。
+          </span>
+        </div>
+      )}
+
+      {/* Rich Connection Failure / Timeout Diagnostics */}
+      {status?.last_error && status.last_error !== dismissedError && (
+        <div className="xcp-diag-box error" style={{ flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <AlertTriangle size={14} /> XCP 连接 / 通信诊断详情
+            </span>
+            <button
+              className="btn btn-xs"
+              onClick={() => setDismissedError(status.last_error ?? null)}
+            >
+              收起
+            </button>
+          </div>
+          <pre className="xcp-diag-pre">{status.last_error}</pre>
+        </div>
+      )}
 
       {/* Consistency Lock Banner (when HEX != ECU) */}
       {status?.calibration_locked && (
@@ -659,7 +936,7 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
                     </button>
                     <button
                       className="btn btn-sm"
-                      disabled={!isConnected || !cfg.seed_key_dll_path}
+                      disabled={!isConnected || !cfg.seed_key_dll_path || isNodeDisabled}
                       onClick={() =>
                         api
                           .xcpUnlock(node.id, 0x01)
@@ -693,12 +970,136 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
               </div>
             </div>
 
+            {/* Section 1.5: A2L XCP_ON_CAN Variant Selector (when A2L provides candidates) */}
+            {variants.length > 0 && (
+              <div className="card">
+                <div className="xcp-sec-title">
+                  <Settings2 size={14} color="#005fb8" />
+                  <span>
+                    A2L XCP_ON_CAN 传输配置变体（共 {variants.length} 个候选）
+                  </span>
+                  {cfg.selected_variant_name && (
+                    <span className="pill pill-blue" style={{ marginLeft: "auto" }}>
+                      已选变体: {cfg.selected_variant_name}
+                    </span>
+                  )}
+                </div>
+
+                {needsVariantConfirmation && (
+                  <div className="xcp-variant-prompt">
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Info size={14} />
+                      <span>
+                        <strong>检测到多套 XCP_ON_CAN 配置：</strong>
+                        请选择或确认下方要应用到协议栈的传输配置（不会混用不同块字段，也不会修改 CAN 总线配置）。
+                      </span>
+                    </span>
+                  </div>
+                )}
+
+                <div className="xcp-variant-list">
+                  {variants.map((v) => {
+                    const isSelected = activeVariantIdx === v.index;
+                    const isExt = v.master_is_extended || v.slave_is_extended;
+                    return (
+                      <div
+                        key={`${v.index}-${v.name}`}
+                        className={`xcp-variant-card ${isSelected ? "active" : ""}`}
+                        onClick={() => handleSelectVariant(v)}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ fontWeight: 700, fontSize: 12 }}>
+                            #{v.index + 1} · {v.name}
+                          </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                            {isSelected ? (
+                              <span className="pill pill-green">当前已应用</span>
+                            ) : (
+                              <button
+                                className="btn btn-xs btn-primary"
+                                disabled={Boolean(busy)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSelectVariant(v);
+                                }}
+                              >
+                                应用此配置
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="xcp-file-meta">
+                          <span className="pill pill-slate mono">
+                            CRO 0x{v.master_can_id.toString(16).toUpperCase()} / DTO 0x
+                            {v.slave_can_id.toString(16).toUpperCase()}
+                          </span>
+                          <span className={`pill ${isExt ? "pill-purple" : "pill-blue"}`}>
+                            {isExt ? "EXT 29-bit" : "STD 11-bit"}
+                          </span>
+                          <span className={`pill ${v.is_fd ? "pill-green" : "pill-slate"}`}>
+                            {v.is_fd ? (v.brs ? "CAN-FD + BRS" : "CAN-FD") : "CAN 2.0"}
+                          </span>
+                          <span className="pill pill-slate mono">
+                            CTO {v.max_cto} / DTO {v.max_dto}
+                          </span>
+                          {v.max_dlc_required && (
+                            <span className="pill pill-amber">MAX_DLC_REQ</span>
+                          )}
+                        </div>
+
+                        {(v.baudrate_hz || v.data_baudrate_hz) && (
+                          <div style={{ fontSize: 10.5, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
+                            A2L 参考波特率: {formatBaudrateShort(v.baudrate_hz)}
+                            {v.sample_point_pct != null ? ` (SP ${v.sample_point_pct}%)` : ""}
+                            {v.is_fd && v.data_baudrate_hz
+                              ? ` · Data: ${formatBaudrateShort(v.data_baudrate_hz)}${
+                                  v.data_sample_point_pct != null ? ` (SP ${v.data_sample_point_pct}%)` : ""
+                                }`
+                              : ""}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Section 2: XCP Protocol Parameters */}
             <div className="card">
               <div className="xcp-sec-title">
                 <Settings2 size={14} color="#005fb8" />
                 <span>XCP on CAN / CAN-FD 协议参数</span>
               </div>
+
+              {protocolValidation.errors.length > 0 && (
+                <div className="xcp-diag-box error" style={{ marginBottom: 10 }}>
+                  <div style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
+                    <AlertTriangle size={14} />
+                    <span>检测到非法或冲突的 XCP 协议配置（连接前已拦截）：</span>
+                  </div>
+                  {protocolValidation.errors.map((err, i) => (
+                    <div key={i}>• {err}</div>
+                  ))}
+                  {protocolValidation.variantDiffs.length > 0 && (
+                    <pre className="xcp-diag-pre">
+                      {`与 A2L 候选变体差异:\n${protocolValidation.variantDiffs.join("\n")}`}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {protocolValidation.warnings.length > 0 && (
+                <div className="xcp-diag-box warn" style={{ marginBottom: 10 }}>
+                  {protocolValidation.warnings.map((w, i) => (
+                    <div key={i} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <Info size={13} />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="xcp-proto-grid">
                 <div className="field">
@@ -714,11 +1115,21 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
                   <input
                     className="input"
                     style={{ fontFamily: "var(--font-mono)" }}
-                    value={`0x${proto.master_can_id.toString(16).toUpperCase()}`}
+                    value={
+                      masterIdDraft !== null
+                        ? masterIdDraft
+                        : `0x${proto.master_can_id.toString(16).toUpperCase()}`
+                    }
                     onChange={(e) => {
-                      const v = parseInt(e.target.value.replace(/^0x/i, ""), 16);
-                      if (!Number.isNaN(v)) updateProto({ master_can_id: v });
+                      const raw = e.target.value;
+                      setMasterIdDraft(raw);
+                      const cleaned = raw.trim().replace(/^0x/i, "");
+                      if (/^[0-9a-fA-F]+$/.test(cleaned)) {
+                        const v = parseInt(cleaned, 16);
+                        if (!Number.isNaN(v)) updateProto({ master_can_id: v });
+                      }
                     }}
+                    onBlur={() => setMasterIdDraft(null)}
                   />
                 </div>
                 <div className="field">
@@ -726,12 +1137,33 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
                   <input
                     className="input"
                     style={{ fontFamily: "var(--font-mono)" }}
-                    value={`0x${proto.slave_can_id.toString(16).toUpperCase()}`}
+                    value={
+                      slaveIdDraft !== null
+                        ? slaveIdDraft
+                        : `0x${proto.slave_can_id.toString(16).toUpperCase()}`
+                    }
                     onChange={(e) => {
-                      const v = parseInt(e.target.value.replace(/^0x/i, ""), 16);
-                      if (!Number.isNaN(v)) updateProto({ slave_can_id: v });
+                      const raw = e.target.value;
+                      setSlaveIdDraft(raw);
+                      const cleaned = raw.trim().replace(/^0x/i, "");
+                      if (/^[0-9a-fA-F]+$/.test(cleaned)) {
+                        const v = parseInt(cleaned, 16);
+                        if (!Number.isNaN(v)) updateProto({ slave_can_id: v });
+                      }
                     }}
+                    onBlur={() => setSlaveIdDraft(null)}
                   />
+                </div>
+                <div className="field">
+                  <label>CAN ID 帧格式 (STD / EXT)</label>
+                  <select
+                    className="select"
+                    value={proto.is_extended ? "ext" : "std"}
+                    onChange={(e) => updateProto({ is_extended: e.target.value === "ext" })}
+                  >
+                    <option value="std">标准帧 11-bit (STD)</option>
+                    <option value="ext">扩展帧 29-bit (EXT)</option>
+                  </select>
                 </div>
                 <div className="field">
                   <label>字节序 (Byte Order)</label>
@@ -923,15 +1355,29 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
                     checked={proto.is_extended}
                     onChange={(e) => updateProto({ is_extended: e.target.checked })}
                   />
-                  29-bit 扩展帧
+                  29-bit 扩展帧 (is_extended)
                 </label>
                 <label className="xcp-check-item">
                   <input
                     type="checkbox"
                     checked={proto.is_fd}
-                    onChange={(e) => updateProto({ is_fd: e.target.checked })}
+                    onChange={(e) =>
+                      updateProto({
+                        is_fd: e.target.checked,
+                        brs: e.target.checked ? Boolean(proto.brs) : false,
+                      })
+                    }
                   />
-                  CAN-FD 传输
+                  CAN-FD 传输 (is_fd)
+                </label>
+                <label className="xcp-check-item">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(proto.brs)}
+                    disabled={!proto.is_fd && !proto.brs}
+                    onChange={(e) => updateProto({ brs: e.target.checked })}
+                  />
+                  CAN-FD BRS 速率切换 (brs)
                 </label>
                 <label className="xcp-check-item">
                   <input
@@ -959,6 +1405,14 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
                   />
                   连接时自动校验 HEX/ECU 一致性
                 </label>
+              </div>
+
+              <div className="xcp-decouple-note">
+                <Info size={13} color="#005fb8" />
+                <span>
+                  XCP 协议层 <code className="mono">protocol.is_fd</code> / <code className="mono">brs</code>{" "}
+                  与拓扑中 CAN 总线节点的 FD 开关及总线时序（500k / 2M, SP 80% / 75%, SJW=1）相互解耦；切换经典或 FD 变体均不会改动 CAN 总线配置。
+                </span>
               </div>
             </div>
 
@@ -1257,8 +1711,9 @@ export const XcpConfigPanel: React.FC<XcpConfigPanelProps> = ({ nodeId }) => {
         </span>
         <span style={{ fontFamily: "var(--font-mono)" }}>
           CRO 0x{proto.master_can_id.toString(16).toUpperCase()} / DTO 0x
-          {proto.slave_can_id.toString(16).toUpperCase()} ·{" "}
-          {proto.is_fd ? "CAN-FD" : "CAN 2.0"} · {proto.byte_order.toUpperCase()}
+          {proto.slave_can_id.toString(16).toUpperCase()} ({proto.is_extended ? "EXT" : "STD"}) ·{" "}
+          {proto.is_fd ? (proto.brs ? "CAN-FD+BRS" : "CAN-FD") : "CAN 2.0"} ·{" "}
+          {proto.byte_order.toUpperCase()}
         </span>
       </div>
     </div>

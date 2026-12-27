@@ -36,12 +36,14 @@ from canx_sdk import (
 
 
 class RunningNode:
-    def __init__(self, node_id: str, instance: EcuNode, ctx: Context):
+    def __init__(self, node_id: str, instance: EcuNode, ctx: Context, enabled: bool = True):
         self.node_id = node_id
         self.instance = instance
         self.ctx = ctx
         self.hooks = instance.collect_hooks()
         self.tasks: List[asyncio.Task[Any]] = []
+        self.enabled = bool(enabled)
+        self.started = False
 
 
 class ActiveAutomationRun:
@@ -269,11 +271,89 @@ class CanxWorker:
             await self.dispatch_port_rx(msg["node_id"], msg["port"], msg.get("value"))
         elif mtype == "ui_action":
             await self.dispatch_ui_action(msg["node_id"], msg["action"], msg.get("payload"))
+        elif mtype == "set_node_enabled":
+            await self.set_node_enabled(msg["node_id"], bool(msg.get("enabled", True)))
+        elif mtype == "update_node_buses":
+            self.update_node_buses(msg["node_id"], list(msg.get("buses", [])))
+
+    async def _activate_node(self, rn: RunningNode) -> None:
+        rn.enabled = True
+        rn.ctx._enabled = True
+        if not rn.started:
+            for fn, _ in rn.hooks["on_start"]:
+                if not rn.enabled:
+                    return
+                res = fn(rn.ctx)
+                if inspect.isawaitable(res):
+                    await res
+            if not rn.enabled:
+                return
+            rn.started = True
+
+        if not rn.tasks:
+            for fn, opts in rn.hooks["on_timer"]:
+                period_sec = max(0.002, opts["period_ms"] / 1000.0)
+                rn.tasks.append(asyncio.create_task(self._timer_loop(rn.node_id, fn, rn.ctx, period_sec)))
+
+    async def _deactivate_node(self, rn: RunningNode) -> None:
+        rn.enabled = False
+        rn.ctx._enabled = False
+        tasks = list(rn.tasks)
+        rn.tasks.clear()
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if rn.started:
+            for fn, _ in rn.hooks["on_stop"]:
+                try:
+                    res = fn(rn.ctx)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    await self.send_rpc({
+                        "type": "log",
+                        "node_id": rn.node_id,
+                        "level": "error",
+                        "message": f"on_stop error:\n{traceback.format_exc()}",
+                    })
+            rn.started = False
+
+    async def set_node_enabled(self, node_id: str, enabled: bool) -> None:
+        rn = self.nodes.get(node_id)
+        if rn is None:
+            return
+        if enabled:
+            if rn.enabled and rn.started:
+                return
+            try:
+                await self._activate_node(rn)
+            except Exception:
+                await self.send_rpc({
+                    "type": "log",
+                    "node_id": node_id,
+                    "level": "error",
+                    "message": f"Failed to enable node {node_id}:\n{traceback.format_exc()}",
+                })
+        else:
+            if not rn.enabled and not rn.tasks and not rn.started:
+                return
+            await self._deactivate_node(rn)
+
+    def update_node_buses(self, node_id: str, buses: List[str]) -> None:
+        clean_buses = list(buses)
+        rn = self.nodes.get(node_id)
+        if rn is not None:
+            rn.ctx.buses = clean_buses
+        for ctx in self.auto_contexts.values():
+            if ctx.node_id == node_id:
+                ctx.buses = list(clean_buses)
 
     async def start_ecu_node(self, desc: Dict[str, Any]) -> None:
         node_id = desc["node_id"]
         script_path = desc["script_path"]
-        buses = desc.get("buses", [])
+        buses = list(desc.get("buses", []))
+        enabled = bool(desc.get("enabled", True))
         try:
             module = _load_fresh_module(
                 self.project_dir,
@@ -296,18 +376,18 @@ class CanxWorker:
                 return
 
             instance = ecu_cls()
-            ctx = Context(node_id=node_id, buses=buses, sysvars=self.sysvars, send_rpc=self.send_rpc)
-            rn = RunningNode(node_id=node_id, instance=instance, ctx=ctx)
+            ctx = Context(
+                node_id=node_id,
+                buses=buses,
+                sysvars=self.sysvars,
+                send_rpc=self.send_rpc,
+                enabled=enabled,
+            )
+            rn = RunningNode(node_id=node_id, instance=instance, ctx=ctx, enabled=enabled)
             self.nodes[node_id] = rn
 
-            for fn, _ in rn.hooks["on_start"]:
-                res = fn(ctx)
-                if inspect.isawaitable(res):
-                    await res
-
-            for fn, opts in rn.hooks["on_timer"]:
-                period_sec = max(0.002, opts["period_ms"] / 1000.0)
-                rn.tasks.append(asyncio.create_task(self._timer_loop(node_id, fn, ctx, period_sec)))
+            if enabled:
+                await self._activate_node(rn)
 
         except Exception:
             await self.send_rpc({
@@ -321,10 +401,12 @@ class CanxWorker:
         try:
             loop = asyncio.get_running_loop()
             next_due = loop.time()
-            while True:
+            while getattr(ctx, "_enabled", True):
                 res = fn(ctx)
                 if inspect.isawaitable(res):
                     await res
+                if not getattr(ctx, "_enabled", True):
+                    break
                 next_due += period_sec
                 now = loop.time()
                 delay = next_due - now
@@ -347,10 +429,14 @@ class CanxWorker:
 
     async def dispatch_frame(self, rf: ReceivedFrame) -> None:
         for rn in list(self.nodes.values()):
-            if rn.ctx.buses and rf.bus_id not in rn.ctx.buses:
+            if not rn.enabled:
+                continue
+            if rf.bus_id not in rn.ctx.buses:
                 continue
             rn.ctx._notify_frame(rf)
             for fn, opts in rn.hooks["on_message"]:
+                if not rn.enabled:
+                    break
                 if opts.get("bus") and opts["bus"] != rf.bus_id:
                     continue
                 if opts.get("message") and opts["message"] != rf.message_name:
@@ -370,13 +456,19 @@ class CanxWorker:
                     })
 
         for ctx in list(self.auto_contexts.values()):
-            if ctx.buses and rf.bus_id not in ctx.buses:
+            if not getattr(ctx, "_enabled", True):
+                continue
+            if rf.bus_id not in ctx.buses:
                 continue
             ctx._notify_frame(rf)
 
     async def dispatch_sysvar(self, name: str, val: Any) -> None:
         for rn in list(self.nodes.values()):
+            if not rn.enabled:
+                continue
             for fn, opts in rn.hooks["on_sysvar_change"]:
+                if not rn.enabled:
+                    break
                 if opts.get("name") == name:
                     try:
                         res = fn(rn.ctx, val)
@@ -392,10 +484,12 @@ class CanxWorker:
 
     async def dispatch_port_rx(self, node_id: str, port: str, value: Any) -> None:
         rn = self.nodes.get(node_id)
-        if rn is None:
+        if rn is None or not rn.enabled:
             return
         rn.ctx._port_values[port] = value
         for fn, opts in rn.hooks["on_port"]:
+            if not rn.enabled:
+                break
             target_port = opts.get("port")
             if target_port == port or target_port == "*":
                 try:
@@ -416,9 +510,11 @@ class CanxWorker:
 
     async def dispatch_ui_action(self, node_id: str, action: str, payload: Any) -> None:
         rn = self.nodes.get(node_id)
-        if rn is None:
+        if rn is None or not rn.enabled:
             return
         for fn, opts in rn.hooks["on_ui_action"]:
+            if not rn.enabled:
+                break
             target_act = opts.get("action")
             if target_act == action or target_act == "*":
                 try:
@@ -753,15 +849,7 @@ class CanxWorker:
             if ctrl.current_case_task and not ctrl.current_case_task.done():
                 ctrl.current_case_task.cancel()
         for rn in list(self.nodes.values()):
-            for t in rn.tasks:
-                t.cancel()
-            for fn, _ in rn.hooks["on_stop"]:
-                try:
-                    res = fn(rn.ctx)
-                    if inspect.isawaitable(res):
-                        await res
-                except Exception:
-                    pass
+            await self._deactivate_node(rn)
         self.nodes.clear()
 
 

@@ -1,0 +1,412 @@
+/* Milestone 6 overrides & additions for XCP Config, Measure Window, and YT Oscilloscope */
+
+.xcp-measure-body {
+  outline: none;
+  position: relative;
+}
+
+.xcp-measure-body:focus-visible,
+.xcp-measure-body:focus-within {
+  box-shadow: inset 0 0 0 1px rgba(0, 95, 184, 0.35);
+}
+
+.xcp-presc-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 2px;
+  background: #e2e8f0;
+  border: 1px solid #cbd5e1;
+  color: #334155;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+
+.xcp-val-cell,
+.xcp-scope-cursor-strip,
+.xcp-scope-y-input,
+.xcp-legend-val {
+  font-variant-numeric: tabular-nums;
+}
+
+.xcp-measure-footer-hint {
+  margin-top: auto;
+  padding: 3px 8px;
+  font-size: 10px;
+  color: #64748b;
+  background: #e8edf4;
+  border-top: 1px solid #d5dce6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+/* Portal Context Menu (not clipped by .xcp-mdi-win overflow:hidden) */
+.xcp-ctx-menu {
+  position: fixed;
+  z-index: 12000;
+  min-width: 220px;
+  max-width: 290px;
+  background: #ffffff;
+  border: 1px solid #94a3b8;
+  border-radius: 3px;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.22);
+  padding: 4px 0;
+  font-size: 11.5px;
+  color: #1e293b;
+  user-select: none;
+}
+
+.xcp-ctx-hdr {
+  padding: 3px 10px 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #475569;
+  font-family: var(--font-mono);
+  border-bottom: 1px solid #e2e8f0;
+  margin-bottom: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xcp-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font-size: 11.5px;
+  color: #1e293b;
+  cursor: pointer;
+}
+
+.xcp-ctx-item:hover:not(:disabled) {
+  background: #e6f0fc;
+  color: #004c94;
+}
+
+.xcp-ctx-item.danger {
+  color: #b91c1c;
+}
+
+.xcp-ctx-item.danger:hover:not(:disabled) {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.xcp-ctx-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.xcp-ctx-shortcut {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #64748b;
+}
+
+.xcp-ctx-sep {
+  height: 1px;
+  background: #e2e8f0;
+  margin: 3px 0;
+}
+
+.xcp-ctx-section-label {
+  padding: 3px 10px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.xcp-ctx-presc-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 10px 5px;
+}
+
+.xcp-ctx-presc-chip {
+  height: 20px;
+  min-width: 30px;
+  padding: 0 5px;
+  border: 1px solid #cbd5e1;
+  border-radius: 2px;
+  background: #f8fafc;
+  color: #334155;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.xcp-ctx-presc-chip:hover {
+  border-color: #005fb8;
+  background: #eff6ff;
+  color: #005fb8;
+}
+
+.xcp-ctx-presc-chip.active {
+  background: #005fb8;
+  border-color: #004c94;
+  color: #ffffff;
+  font-weight: 700;
+}
+
+/* YT Oscilloscope Axis & Cursor Controls */
+.xcp-scope-toolbar {
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px 6px;
+}
+
+.xcp-scope-sep {
+  width: 1px;
+  height: 14px;
+  background: #94a3b8;
+  margin: 0 2px;
+}
+
+.xcp-scope-btn {
+  height: 19px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 2px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.xcp-scope-btn:hover {
+  background: #cbd5e1;
+  color: #0f172a;
+}
+
+.xcp-scope-btn.active {
+  background: #005fb8;
+  border-color: #004c94;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.xcp-scope-y-input {
+  width: 54px;
+  height: 19px;
+  padding: 0 4px;
+  border: 1px solid #94a3b8;
+  border-radius: 2px;
+  background: #ffffff;
+  color: #0f172a;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-align: right;
+  outline: none;
+}
+
+.xcp-scope-y-input:focus {
+  border-color: #005fb8;
+}
+
+.xcp-scope-legend-row.selected {
+  background: #cfe2fa;
+  box-shadow: inset 2px 0 0 #005fb8;
+}
+
+.xcp-scope-cursor-strip {
+  background: #0c1824;
+  border-top: 1px solid #1e3246;
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  flex-shrink: 0;
+  max-height: 112px;
+  overflow-y: auto;
+}
+
+.xcp-scope-cursor-hdr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 3px 8px;
+  background: #102131;
+  border-bottom: 1px solid #1e3246;
+}
+
+.xcp-cursor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  border: 1px solid #334155;
+  background: #0b1620;
+  color: #cbd5e1;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.xcp-cursor-pill.active-c1 {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  font-weight: 700;
+}
+
+.xcp-cursor-pill.active-c2 {
+  border-color: #fb923c;
+  background: rgba(251, 146, 60, 0.16);
+  color: #fdba74;
+  font-weight: 700;
+}
+
+.xcp-cursor-dt {
+  color: #38bdf8;
+  font-weight: 700;
+  margin-left: auto;
+}
+
+.xcp-scope-cursor-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+}
+
+.xcp-scope-cursor-table th,
+.xcp-scope-cursor-table td {
+  padding: 2px 7px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.xcp-scope-cursor-table th:first-child,
+.xcp-scope-cursor-table td:first-child {
+  text-align: left;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.xcp-scope-cursor-table th {
+  color: #94a3b8;
+  font-weight: 600;
+  background: #0b1723;
+}
+
+/* XCP Config Panel: Variants, Diagnostics & Disabled Banner */
+.xcp-disabled-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #fff8eb;
+  border: 1px solid #f59e0b;
+  border-radius: 2px;
+  color: #92400e;
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.xcp-variant-prompt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  border-radius: 2px;
+  color: #1e40af;
+  font-size: 11.5px;
+  margin-bottom: 8px;
+}
+
+.xcp-variant-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 8px;
+}
+
+.xcp-variant-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.xcp-variant-card:hover {
+  border-color: #005fb8;
+  background: #f1f7fe;
+}
+
+.xcp-variant-card.active {
+  border-color: #005fb8;
+  box-shadow: inset 3px 0 0 #005fb8;
+  background: #edf5ff;
+}
+
+.xcp-diag-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 2px;
+  font-size: 11.5px;
+}
+
+.xcp-diag-box.error {
+  background: #fef2f2;
+  border: 1px solid #fca5a5;
+  color: #991b1b;
+}
+
+.xcp-diag-box.warn {
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e;
+}
+
+.xcp-diag-pre {
+  margin: 0;
+  padding: 6px 8px;
+  background: rgba(15, 23, 42, 0.05);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.xcp-decouple-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 5px 8px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 2px;
+  font-size: 11px;
+  color: #334155;
+}

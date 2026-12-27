@@ -231,8 +231,10 @@ impl CanxEngine {
             sess.update_binding(bus_id, cfg.protocol.clone());
             if !cfg.a2l_path.trim().is_empty() && sess.a2l.read().is_none() {
                 let p = resolve_path(&root, &cfg.a2l_path);
-                if p.exists() {
-                    let _ = sess.load_a2l(&p);
+                if p.exists() && sess.load_a2l(&p).is_ok() {
+                    if let Some(idx) = cfg.selected_variant_index {
+                        let _ = sess.select_a2l_variant(idx);
+                    }
                 }
             }
             if !cfg.hex_path.trim().is_empty() && sess.wp_hex.read().is_none() {
@@ -256,57 +258,89 @@ impl CanxEngine {
         raw_path: &str,
         apply_xcp_params: bool,
     ) -> Result<A2lSummary, String> {
+        let (_, prev_cfg) = self.find_xcp_node(node_id)?;
         let sess = self.ensure_xcp_session(node_id)?;
         let root = self.project_root.read().clone();
         let abs = resolve_path(&root, raw_path);
-        let summary = sess.load_a2l(&abs)?;
+        let loaded_summary = sess.load_a2l(&abs)?;
+
+        let variant_idx = if !loaded_summary.can_variants.is_empty() {
+            if prev_cfg.a2l_path == raw_path || prev_cfg.a2l_path.trim().is_empty() {
+                prev_cfg
+                    .selected_variant_index
+                    .filter(|&i| i < loaded_summary.can_variants.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let summary = if !loaded_summary.can_variants.is_empty() {
+            sess.select_a2l_variant(variant_idx)?
+        } else {
+            loaded_summary
+        };
+
+        let selected_name = summary
+            .can_variants
+            .get(variant_idx)
+            .map(|v| v.name.clone());
+
         self.update_xcp_node_config(node_id, |cfg| {
             cfg.a2l_path = raw_path.to_string();
+            if !summary.can_variants.is_empty() {
+                cfg.selected_variant_index = Some(variant_idx);
+                cfg.selected_variant_name = selected_name.clone();
+            } else {
+                cfg.selected_variant_index = None;
+                cfg.selected_variant_name = None;
+            }
             if apply_xcp_params {
-                if let Some(xp) = &summary.xcp_params {
-                    if let Some(m) = xp.master_can_id {
-                        cfg.protocol.master_can_id = m;
-                    }
-                    if let Some(s) = xp.slave_can_id {
-                        cfg.protocol.slave_can_id = s;
-                    }
-                    if let Some(b) = xp.broadcast_can_id {
-                        cfg.protocol.broadcast_can_id = Some(b);
-                    }
-                    cfg.protocol.is_extended = xp.is_extended;
-                    if xp.is_fd {
-                        cfg.protocol.is_fd = true;
-                    }
-                    cfg.protocol.max_dlc_required = xp.max_dlc_required;
-                    if let Some(mc) = xp.max_cto {
-                        cfg.protocol.max_cto = mc;
-                    }
-                    if let Some(md) = xp.max_dto {
-                        cfg.protocol.max_dto = md;
-                    }
-                    if let Some(bo) = xp.byte_order {
-                        cfg.protocol.byte_order = bo;
-                    }
-                    if let Some(ag) = xp.addr_granularity {
-                        cfg.protocol.addr_granularity = ag;
-                    }
-                    if let Some(first_ev) = xp.events.first() {
-                        cfg.protocol.default_event_channel = first_ev.channel;
-                    }
-                } else {
-                    cfg.protocol.byte_order = summary.byte_order;
-                }
+                apply_a2l_params_to_protocol(&mut cfg.protocol, &summary);
             }
         })?;
         self.push_log(
             node_id,
             "info",
             format!(
-                "已加载 A2L: {} (观测量 {}, 标定量 {})",
-                raw_path, summary.measurement_count, summary.characteristic_count
+                "已加载 A2L: {} (观测量 {}, 标定量 {}, XCP_ON_CAN 变体 {})",
+                raw_path,
+                summary.measurement_count,
+                summary.characteristic_count,
+                summary.can_variants.len()
             ),
         );
         Ok(summary)
+    }
+
+    pub fn xcp_select_a2l_variant(
+        &self,
+        node_id: &str,
+        variant_index: usize,
+    ) -> Result<XcpSessionStatus, String> {
+        let sess = self.ensure_xcp_session(node_id)?;
+        let summary = sess.select_a2l_variant(variant_index)?;
+        let v_name = summary
+            .can_variants
+            .get(variant_index)
+            .map(|v| v.name.clone());
+        self.update_xcp_node_config(node_id, |cfg| {
+            cfg.selected_variant_index = Some(variant_index);
+            cfg.selected_variant_name = v_name.clone();
+            apply_a2l_params_to_protocol(&mut cfg.protocol, &summary);
+        })?;
+        self.push_log(
+            node_id,
+            "info",
+            format!(
+                "已切换 XCP A2L 变体 #{}: {}",
+                variant_index,
+                v_name.as_deref().unwrap_or("default")
+            ),
+        );
+        Ok(sess.status())
     }
 
     pub fn xcp_load_hex(&self, node_id: &str, raw_path: &str) -> Result<XcpSessionStatus, String> {
@@ -406,6 +440,22 @@ impl CanxEngine {
 
     pub async fn xcp_connect(&self, node_id: &str) -> Result<XcpSessionStatus, String> {
         let (_, mut cfg) = self.find_xcp_node(node_id)?;
+        if !cfg.enabled {
+            return Err(format!("XCP Master '{}' 已停用，请先启用后再连接", node_id));
+        }
+        {
+            let proj = self.project.read();
+            if let Some(bid) = proj.connected_buses(node_id).first() {
+                if let Some(bnode) = proj.nodes.iter().find(|n| n.id == *bid) {
+                    if !bnode.is_enabled() {
+                        return Err(format!(
+                            "连接的 CAN 总线 '{}' 已停用，无法连接 XCP",
+                            bnode.name
+                        ));
+                    }
+                }
+            }
+        }
         let root = self.project_root.read().clone();
         if !cfg.seed_key_dll_path.trim().is_empty() {
             cfg.seed_key_dll_path = resolve_path(&root, &cfg.seed_key_dll_path)
@@ -1108,6 +1158,9 @@ impl CanxEngine {
                         let _ = self.xcp_load_a2l(node_id, a2l, true)?;
                     }
                 }
+                if let Some(vi) = args.get("variant_index").and_then(|v| v.as_u64()) {
+                    let _ = self.xcp_select_a2l_variant(node_id, vi as usize)?;
+                }
                 if let Some(hex) = args.get("hex_path").and_then(|v| v.as_str()) {
                     if !hex.trim().is_empty() {
                         let _ = self.xcp_load_hex(node_id, hex)?;
@@ -1395,6 +1448,39 @@ pub fn auto_optimize_xcp_panel_layout(panel: &mut XcpExperimentPanelConfig) {
     }
 }
 
+fn apply_a2l_params_to_protocol(protocol: &mut XcpProtocolConfig, summary: &A2lSummary) {
+    if let Some(xp) = &summary.xcp_params {
+        if let Some(m) = xp.master_can_id {
+            protocol.master_can_id = m;
+        }
+        if let Some(s) = xp.slave_can_id {
+            protocol.slave_can_id = s;
+        }
+        protocol.broadcast_can_id = xp.broadcast_can_id;
+        protocol.is_extended = xp.is_extended;
+        protocol.is_fd = xp.is_fd;
+        protocol.brs = xp.brs;
+        protocol.max_dlc_required = xp.max_dlc_required;
+        if let Some(mc) = xp.max_cto {
+            protocol.max_cto = mc;
+        }
+        if let Some(md) = xp.max_dto {
+            protocol.max_dto = md;
+        }
+        if let Some(bo) = xp.byte_order {
+            protocol.byte_order = bo;
+        }
+        if let Some(ag) = xp.addr_granularity {
+            protocol.addr_granularity = ag;
+        }
+        if let Some(first_ev) = xp.events.first() {
+            protocol.default_event_channel = first_ev.channel;
+        }
+    } else {
+        protocol.byte_order = summary.byte_order;
+    }
+}
+
 fn parse_acq_mode_opt(s: Option<&str>) -> Option<XcpAcquisitionMode> {
     match s.map(|x| x.to_ascii_lowercase()).as_deref() {
         Some("daq") => Some(XcpAcquisitionMode::Daq),
@@ -1627,6 +1713,160 @@ ASAP2_VERSION 1 71
         assert_eq!(imp["imported_windows"], 2);
         assert_eq!(imp["imported_sysvars"], 1);
         assert!(eng.sysvars.get("XCP::INV::IqLimit_C").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_xcp_a2l_variant_switch_decoupled_from_can_bus_fd_and_timing() {
+        let dir = std::env::temp_dir().join(format!("canx_xcp_var_bus_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a2l_path = dir.join("multi.a2l");
+        std::fs::write(
+            &a2l_path,
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT P ""
+  /begin MODULE M ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin IF_DATA XCP
+      /begin PROTOCOL_LAYER 0x0100 0x07D0 0x2710 0 0 0 0 0 8 8 BYTE_ORDER_MSB_LAST ADDRESS_GRANULARITY_BYTE /end PROTOCOL_LAYER
+      /begin XCP_ON_CAN
+        CAN_ID_MASTER 0x6B0
+        CAN_ID_SLAVE 0x6B1
+        TRANSPORT_LAYER_INSTANCE "CAN1"
+        BAUDRATE 250000
+        SAMPLE_POINT 85
+      /end XCP_ON_CAN
+      /begin XCP_ON_CAN
+        CAN_ID_MASTER 0x400006B2
+        CAN_ID_SLAVE 0x400006B3
+        TRANSPORT_LAYER_INSTANCE "CAN1_FD"
+        /begin CAN_FD
+          MAX_DLC 64
+          CAN_FD_DATA_TRANSFER_BAUDRATE 5000000
+          SAMPLE_POINT 70
+        /end CAN_FD
+      /end XCP_ON_CAN
+    /end IF_DATA
+    /begin MEASUREMENT sigA "" UWORD NO_COMPU_METHOD 0 0 0 100 ECU_ADDRESS 0x1000 /end MEASUREMENT
+  /end MODULE
+/end PROJECT
+"#,
+        )
+        .unwrap();
+
+        let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("python");
+        let eng = CanxEngine::new(dir.clone(), sdk);
+
+        // Configure Live CAN Bus with standard CanX defaults: FD=true, 500k/2M, SP 80/75, SJW 1
+        eng.update_node(TopologyNode {
+            id: "bus_live".into(),
+            name: "Live_CAN".into(),
+            position: NodePosition { x: 0.0, y: 0.0 },
+            kind: NodeKind::CanBus(CanBusConfig::default()),
+        })
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "xcp_1".into(),
+            name: "XCP_1".into(),
+            position: NodePosition { x: 100.0, y: 0.0 },
+            kind: NodeKind::XcpMaster(XcpMasterConfig::default()),
+        })
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e1".into(),
+            source: "xcp_1".into(),
+            source_handle: None,
+            target: "bus_live".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+
+        // 1. Load multi-variant A2L -> auto-applies Variant 0 (CAN1 classic)
+        let summary = eng
+            .xcp_load_a2l("xcp_1", &a2l_path.to_string_lossy(), true)
+            .unwrap();
+        assert_eq!(summary.can_variants.len(), 2);
+        let (_, cfg0) = eng.find_xcp_node("xcp_1").unwrap();
+        assert_eq!(cfg0.selected_variant_index, Some(0));
+        assert_eq!(cfg0.selected_variant_name.as_deref(), Some("CAN1"));
+        assert_eq!(cfg0.protocol.master_can_id, 0x6B0);
+        assert_eq!(cfg0.protocol.slave_can_id, 0x6B1);
+        assert!(!cfg0.protocol.is_extended);
+        assert!(!cfg0.protocol.is_fd);
+        assert!(!cfg0.protocol.brs);
+        assert_eq!(cfg0.protocol.max_cto, 8);
+
+        // CAN bus FD & timing MUST remain untouched!
+        {
+            let proj = eng.project.read();
+            let bus = proj.nodes.iter().find(|n| n.id == "bus_live").unwrap();
+            let NodeKind::CanBus(bcfg) = &bus.kind else {
+                panic!("expected CanBus");
+            };
+            assert!(bcfg.is_fd, "Selecting classic XCP must NOT alter CAN bus is_fd");
+            assert_eq!(bcfg.bitrate, 500_000);
+            assert_eq!(bcfg.data_bitrate, 2_000_000);
+            assert_eq!(bcfg.sample_point, 80.0);
+            assert_eq!(bcfg.data_sample_point, 75.0);
+            assert_eq!(bcfg.sjw, 1);
+        }
+
+        // 2. Switch to Variant 1 (CAN1_FD) -> applies full FD config & updates session cache
+        let st1 = eng.xcp_select_a2l_variant("xcp_1", 1).unwrap();
+        let (_, cfg1) = eng.find_xcp_node("xcp_1").unwrap();
+        assert_eq!(cfg1.selected_variant_index, Some(1));
+        assert_eq!(cfg1.selected_variant_name.as_deref(), Some("CAN1_FD"));
+        assert_eq!(cfg1.protocol.master_can_id, 0x6B2);
+        assert_eq!(cfg1.protocol.slave_can_id, 0x6B3);
+        assert!(!cfg1.protocol.is_extended);
+        assert!(cfg1.protocol.is_fd);
+        assert!(cfg1.protocol.brs);
+        assert_eq!(cfg1.protocol.max_cto, 64);
+        assert_eq!(cfg1.protocol.max_dto, 64);
+        assert_eq!(
+            st1.a2l.as_ref().unwrap().xcp_params.as_ref().unwrap().master_can_id,
+            Some(0x6B2)
+        );
+
+        // 3. Switch back to Variant 0 (CAN1 classic) -> clears is_fd, brs, max_cto back to 8!
+        let st0 = eng.xcp_select_a2l_variant("xcp_1", 0).unwrap();
+        let (_, cfg_back) = eng.find_xcp_node("xcp_1").unwrap();
+        assert!(!cfg_back.protocol.is_fd);
+        assert!(!cfg_back.protocol.brs);
+        assert_eq!(cfg_back.protocol.max_cto, 8);
+        assert_eq!(cfg_back.protocol.master_can_id, 0x6B0);
+        assert_eq!(
+            st0.a2l.as_ref().unwrap().xcp_params.as_ref().unwrap().is_fd,
+            false
+        );
+
+        // CAN bus timing still untouched after all switches!
+        {
+            let proj = eng.project.read();
+            let bus = proj.nodes.iter().find(|n| n.id == "bus_live").unwrap();
+            let NodeKind::CanBus(bcfg) = &bus.kind else {
+                panic!("expected CanBus");
+            };
+            assert!(bcfg.is_fd);
+            assert_eq!(bcfg.bitrate, 500_000);
+            assert_eq!(bcfg.data_bitrate, 2_000_000);
+            assert_eq!(bcfg.sample_point, 80.0);
+            assert_eq!(bcfg.data_sample_point, 75.0);
+            assert_eq!(bcfg.sjw, 1);
+        }
+
+        // 4. Disabled XCP Master rejects xcp_connect cleanly
+        eng.set_nodes_enabled(&["xcp_1".into()], false).await.unwrap();
+        let dis_err = eng.xcp_connect("xcp_1").await.unwrap_err();
+        assert!(dis_err.contains("停用"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

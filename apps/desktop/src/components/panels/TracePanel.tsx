@@ -25,6 +25,8 @@ import {
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { DecodedSignal, FixedTraceRow, TraceEntry, TraceStatRow } from "../../types/canx";
+import { useModuleUiState } from "../../utils/useModuleUiState";
+import { matchesWildcardTargets } from "../../utils/wildcardSearch";
 
 const TRACE_ROW_H = 24;
 const TRACE_OVERSCAN = 12;
@@ -359,6 +361,50 @@ function isEditableElement(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
+interface TraceUiState {
+  mode: "chronological" | "fixed";
+  paused: boolean;
+  relativeTime: boolean;
+  showFilterPane: boolean;
+  showStatsPane: boolean;
+  filterWidth: number;
+  statsWidth: number;
+  statsMode: "all" | "custom";
+  statsUnit: "ms" | "s";
+  pinnedStatItems: FilterMsgItem[];
+  showTxBar: boolean;
+  filterActive: boolean;
+  passFilterEnabled: boolean;
+  stopFilterEnabled: boolean;
+  passItems: FilterMsgItem[];
+  stopItems: FilterMsgItem[];
+  changedOnly: boolean;
+  activeBusTab: string;
+  searchText: string;
+}
+
+const DEFAULT_TRACE_UI_STATE: TraceUiState = {
+  mode: "chronological",
+  paused: false,
+  relativeTime: false,
+  showFilterPane: true,
+  showStatsPane: true,
+  filterWidth: 214,
+  statsWidth: 356,
+  statsMode: "all",
+  statsUnit: "ms",
+  pinnedStatItems: [],
+  showTxBar: false,
+  filterActive: false,
+  passFilterEnabled: true,
+  stopFilterEnabled: true,
+  passItems: [],
+  stopItems: [],
+  changedOnly: false,
+  activeBusTab: "",
+  searchText: "",
+};
+
 export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
   const projectRoot = useCanxStore((s) => s.projectRoot);
@@ -368,22 +414,88 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const pushToast = useCanxStore((s) => s.pushToast);
 
   const traceNode = useMemo(
-    () => (project?.nodes ?? []).find((n) => n.id === nodeId && n.kind === "trace"),
+    () => (project?.nodes ?? []).find((n) => (nodeId ? n.id === nodeId && n.kind === "trace" : n.kind === "trace")),
     [project, nodeId]
   );
 
+  const isDisabled = traceNode?.kind === "trace" && traceNode.config.enabled === false;
+  const uiKey = traceNode ? `panel::${traceNode.id}` : nodeId ? `panel::${nodeId}` : "";
+  const [uiState, setUiState, { loaded: uiLoaded }] = useModuleUiState<TraceUiState>(
+    uiKey,
+    DEFAULT_TRACE_UI_STATE
+  );
+
+  const {
+    mode,
+    paused,
+    relativeTime,
+    showFilterPane,
+    showStatsPane,
+    filterWidth,
+    statsWidth,
+    statsMode,
+    statsUnit,
+    pinnedStatItems,
+    showTxBar,
+    filterActive,
+    passFilterEnabled,
+    stopFilterEnabled,
+    passItems,
+    stopItems,
+    changedOnly,
+    activeBusTab,
+    searchText,
+  } = uiState;
+
+  const setUiField = useCallback(
+    <K extends keyof TraceUiState>(
+      field: K,
+      valOrFn: TraceUiState[K] | ((prev: TraceUiState[K]) => TraceUiState[K])
+    ) => {
+      setUiState((prev) => {
+        const nextVal =
+          typeof valOrFn === "function"
+            ? (valOrFn as (p: TraceUiState[K]) => TraceUiState[K])(prev[field])
+            : valOrFn;
+        if (Object.is(prev[field], nextVal)) return prev;
+        return { ...prev, [field]: nextVal };
+      });
+    },
+    [setUiState]
+  );
+
+  const setMode = useCallback((v: "chronological" | "fixed") => setUiField("mode", v), [setUiField]);
+  const setPaused = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("paused", v), [setUiField]);
+  const setRelativeTime = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("relativeTime", v), [setUiField]);
+  const setShowFilterPane = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("showFilterPane", v), [setUiField]);
+  const setShowStatsPane = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("showStatsPane", v), [setUiField]);
+  const setFilterWidth = useCallback((v: number) => setUiField("filterWidth", v), [setUiField]);
+  const setStatsWidth = useCallback((v: number) => setUiField("statsWidth", v), [setUiField]);
+  const setStatsMode = useCallback((v: "all" | "custom") => setUiField("statsMode", v), [setUiField]);
+  const setStatsUnit = useCallback((v: "ms" | "s" | ((p: "ms" | "s") => "ms" | "s")) => setUiField("statsUnit", v), [setUiField]);
+  const setPinnedStatItems = useCallback((v: FilterMsgItem[] | ((p: FilterMsgItem[]) => FilterMsgItem[])) => setUiField("pinnedStatItems", v), [setUiField]);
+  const setShowTxBar = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("showTxBar", v), [setUiField]);
+  const setFilterActive = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("filterActive", v), [setUiField]);
+  const setPassFilterEnabled = useCallback((v: boolean) => setUiField("passFilterEnabled", v), [setUiField]);
+  const setStopFilterEnabled = useCallback((v: boolean) => setUiField("stopFilterEnabled", v), [setUiField]);
+  const setPassItems = useCallback((v: FilterMsgItem[] | ((p: FilterMsgItem[]) => FilterMsgItem[])) => setUiField("passItems", v), [setUiField]);
+  const setStopItems = useCallback((v: FilterMsgItem[] | ((p: FilterMsgItem[]) => FilterMsgItem[])) => setUiField("stopItems", v), [setUiField]);
+  const setChangedOnly = useCallback((v: boolean) => setUiField("changedOnly", v), [setUiField]);
+  const setActiveBusTab = useCallback((v: string) => setUiField("activeBusTab", v), [setUiField]);
+  const setSearchText = useCallback((v: string) => setUiField("searchText", v), [setUiField]);
+
   // Strictly compute ONLY connected CAN buses for this Trace module
   const connectedBuses = useMemo(() => {
-    if (!project || !nodeId) return [];
+    if (!project || !traceNode) return [];
     const busIds = new Set<string>();
     for (const e of project.edges) {
-      const peerId = e.source === nodeId ? e.target : e.target === nodeId ? e.source : null;
+      const peerId = e.source === traceNode.id ? e.target : e.target === traceNode.id ? e.source : null;
       if (peerId && project.nodes.some((n) => n.id === peerId && n.kind === "can_bus")) {
         busIds.add(peerId);
       }
     }
     return project.nodes.filter((n) => n.kind === "can_bus" && busIds.has(n.id));
-  }, [project, nodeId]);
+  }, [project, traceNode]);
 
   const connectedBusIds = useMemo(() => connectedBuses.map((b) => b.id), [connectedBuses]);
   const connectedBusSig = connectedBusIds.join(",");
@@ -401,31 +513,12 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     [connectedBuses]
   );
 
-  // Industrial Trace Controls
-  const [mode, setMode] = useState<"chronological" | "fixed">("chronological");
-  const [paused, setPaused] = useState(false);
+  // Transient UI states (not persisted)
   const [autoPaused, setAutoPaused] = useState(false);
-  const [relativeTime, setRelativeTime] = useState(false);
-  const [showFilterPane, setShowFilterPane] = useState(true);
-  const [showStatsPane, setShowStatsPane] = useState(true);
-  const [filterWidth, setFilterWidth] = useState(214);
-  const [statsWidth, setStatsWidth] = useState(356);
-  const [statsMode, setStatsMode] = useState<"all" | "custom">("all");
-  const [statsUnit, setStatsUnit] = useState<"ms" | "s">("ms");
   const [statRows, setStatRows] = useState<TraceStatRow[]>([]);
-  const [pinnedStatItems, setPinnedStatItems] = useState<FilterMsgItem[]>([]);
   const [selectedStatIds, setSelectedStatIds] = useState<Set<string>>(() => new Set());
-  const [expandedStats, setExpandedStats] = useState<Record<string, boolean>>({});
-  const [showTxBar, setShowTxBar] = useState(false);
-
-  // CANoe-style Drag-to-Filter Analysis Filter State
-  const [filterActive, setFilterActive] = useState(false);
-  const [passFilterEnabled, setPassFilterEnabled] = useState(true);
-  const [stopFilterEnabled, setStopFilterEnabled] = useState(true);
-  const [passItems, setPassItems] = useState<FilterMsgItem[]>([]);
-  const [stopItems, setStopItems] = useState<FilterMsgItem[]>([]);
   const [selectedFilterKeys, setSelectedFilterKeys] = useState<Set<string>>(() => new Set());
-  const [changedOnly, setChangedOnly] = useState(false);
+  const [expandedStats, setExpandedStats] = useState<Record<string, boolean>>({});
 
   // Pointer-based Drag & Drop state (ghost position updated via ref transform -> 0 table re-renders on mousemove!)
   const [dragState, setDragState] = useState<ActiveDragState | null>(null);
@@ -448,9 +541,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   const scrollRafRef = useRef<number | null>(null);
   const [manualRefreshTick, setManualRefreshTick] = useState(0);
 
-  // Search, sheet tab & selection
-  const [activeBusTab, setActiveBusTab] = useState<string>(""); // "" => All connected
-  const [searchText, setSearchText] = useState("");
+  // Transient selection & data state
   const [dbcOptions, setDbcOptions] = useState<DbcMsgOption[]>([]);
   const [entries, setEntries] = useState<TraceEntry[]>([]);
   const [fixedRows, setFixedRows] = useState<FixedTraceRow[]>([]);
@@ -812,10 +903,11 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
   }, [connectedBusSig, connectedDbcSig]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (!uiLoaded || project === null) return;
     if (activeBusTab && !connectedBusIds.includes(activeBusTab)) {
       setActiveBusTab("");
     }
-  }, [connectedBusIds, activeBusTab]);
+  }, [uiLoaded, project, connectedBusIds, activeBusTab, setActiveBusTab]);
 
   useEffect(() => {
     if (connectedLiveBuses.length > 0 && !connectedLiveBuses.some((b) => b.id === txBus)) {
@@ -846,7 +938,8 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     };
   }, []);
 
-  const hasActiveSource = measurementState === "running" || connectedReplayPlaying;
+  const hasActiveSource =
+    !isDisabled && (measurementState === "running" || connectedReplayPlaying);
 
   // Poll Trace backend:
   // - Strict in-flight guard + document.visibilityState gate (instant catch-up on visibilitychange)
@@ -863,6 +956,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
       lastQueryKeyRef.current = "";
       lastTraceSigRef.current = "";
       lastStatsSigRef.current = "";
+      return;
+    }
+
+    if (isDisabled) {
       return;
     }
 
@@ -1005,6 +1102,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     searchText,
     connectedBusIds,
     paused,
+    isDisabled,
     showStatsPane,
     hasActiveSource,
     replayRevision,
@@ -1042,14 +1140,19 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
 
   const filteredFixed = useMemo(() => {
     let list = fixedRows;
-    const q = searchText.trim().toLowerCase();
+    const q = searchText.trim();
     if (q) {
-      list = list.filter(
-        (r) =>
-          (r.entry.message_name ?? "").toLowerCase().includes(q) ||
-          r.entry.frame.id.toString(16).includes(q) ||
-          (r.entry.frame.is_error && ("error frame".includes(q) || q === "err")) ||
-          r.entry.signals.some((s) => s.name.toLowerCase().includes(q))
+      list = list.filter((r) =>
+        matchesWildcardTargets(
+          [
+            r.entry.message_name ?? "",
+            r.entry.frame.id.toString(16),
+            formatCanIdHex(r.entry.frame.id, r.entry.frame.is_extended),
+            r.entry.frame.is_error ? "Error Frame ERR" : "",
+            ...r.entry.signals.map((s) => s.name),
+          ],
+          q
+        )
       );
     }
     if (filterActive) {
@@ -1102,14 +1205,19 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     }
 
     let list = statRows;
-    const q = searchText.trim().toLowerCase();
+    const q = searchText.trim();
     if (q) {
-      list = list.filter(
-        (r) =>
-          (r.message_name ?? "").toLowerCase().includes(q) ||
-          r.id.toString(16).includes(q) ||
-          (Boolean(r.is_error) && ("error frame".includes(q) || q === "err")) ||
-          r.signals.some((s) => s.name.toLowerCase().includes(q))
+      list = list.filter((r) =>
+        matchesWildcardTargets(
+          [
+            r.message_name ?? "",
+            r.id.toString(16),
+            formatCanIdHex(r.id, r.is_extended),
+            r.is_error ? "Error Frame ERR" : "",
+            ...r.signals.map((s) => s.name),
+          ],
+          q
+        )
       );
     }
     if (filterActive) {
@@ -1725,6 +1833,14 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     );
   };
 
+  if (project !== null && nodeId && !traceNode) {
+    return (
+      <div className="empty-state">
+        未找到对应的 Trace 模块（可能已被删除）。
+      </div>
+    );
+  }
+
   return (
     <div
       style={{
@@ -1853,6 +1969,26 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
           </span>
         </div>
       </div>
+
+      {isDisabled && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "5px 10px",
+            background: "#fef3c7",
+            borderBottom: "1px solid #f59e0b",
+            color: "#92400e",
+            fontSize: 11.5,
+            fontWeight: 600,
+            flexShrink: 0,
+          }}
+        >
+          <AlertTriangle size={14} color="#d97706" style={{ flexShrink: 0 }} />
+          <span>模组已停用 — 实时报文采集已暂停，可在主画布选中后按 Space 或右键启用。</span>
+        </div>
+      )}
 
       {/* Main Split: Left Analysis Filter Pane | Statistics Pane | Right Trace Tree Grid */}
       <div style={{ flex: 1, display: "flex", minHeight: 0, overflow: "hidden" }}>

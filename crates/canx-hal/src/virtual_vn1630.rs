@@ -201,11 +201,28 @@ impl CanDriver for VirtualVn1630Driver {
 
     fn transmit(&self, channel: u8, mut frame: CanFrame) -> Result<Vec<CanFrame>, HalError> {
         let idx = channel_to_idx(channel)?;
-        if self.channels.read()[idx].silent {
-            return Err(HalError::ApiError {
-                code: -2,
-                msg: format!("Virtual CH{} is in Silent Mode (TX disabled)", channel),
-            });
+        {
+            let chs = self.channels.read();
+            if !chs[idx].timing.is_fd && crate::vector_xl::frame_requires_can_fd(&frame) {
+                return Err(HalError::ApiError {
+                    code: -3,
+                    msg: format!(
+                        "Virtual CH{} 当前配置为 CAN 2.0，拒绝发送 CAN-FD 帧 0x{:X} (is_fd={}, brs={}, esi={}, len={})",
+                        channel,
+                        frame.id,
+                        frame.is_fd,
+                        frame.brs,
+                        frame.esi,
+                        frame.data.len()
+                    ),
+                });
+            }
+            if chs[idx].silent {
+                return Err(HalError::ApiError {
+                    code: -2,
+                    msg: format!("Virtual CH{} is in Silent Mode (TX disabled)", channel),
+                });
+            }
         }
         if self.should_drop() {
             return Ok(Vec::new());
@@ -216,6 +233,20 @@ impl CanDriver for VirtualVn1630Driver {
         frame.channel = channel;
 
         let mut chs = self.channels.write();
+        if !chs[idx].timing.is_fd && crate::vector_xl::frame_requires_can_fd(&frame) {
+            return Err(HalError::ApiError {
+                code: -3,
+                msg: format!(
+                    "Virtual CH{} 当前配置为 CAN 2.0，拒绝发送 CAN-FD 帧 0x{:X} (is_fd={}, brs={}, esi={}, len={})",
+                    channel,
+                    frame.id,
+                    frame.is_fd,
+                    frame.brs,
+                    frame.esi,
+                    frame.data.len()
+                ),
+            });
+        }
         if chs[idx].silent {
             return Err(HalError::ApiError {
                 code: -2,
@@ -377,5 +408,38 @@ mod tests {
         assert!(st2.self_ack);
         assert_eq!(st2.tx_count, 2);
         assert_eq!(st2.rx_count, 1);
+    }
+
+    #[test]
+    fn test_virtual_vn1630_can20_blocks_fd_frames() {
+        let drv = VirtualVn1630Driver::new("VN1630-VIRT-CAN20");
+        drv.configure_channel(
+            1,
+            ChannelBitTiming {
+                is_fd: false,
+                bitrate: 500_000,
+                data_bitrate: 500_000,
+                sample_point: 80.0,
+                data_sample_point: 80.0,
+                sjw: 1,
+            },
+        )
+        .unwrap();
+        drv.start_channel(1).unwrap();
+
+        let cc_frame = CanFrame::new_data("bus_cc", 0x100, vec![1, 2, 3, 4], false, false, "test");
+        assert!(drv.transmit(1, cc_frame).is_ok());
+
+        let fd_frame = CanFrame::new_fd_data("bus_cc", 0x6B2, vec![0xFD], false, true, "xcp");
+        let err = drv.transmit(1, fd_frame).unwrap_err();
+        assert!(matches!(err, HalError::ApiError { code: -3, .. }));
+
+        let mut long_frame = CanFrame::new_data("bus_cc", 0x200, vec![0x55; 8], false, false, "test");
+        long_frame.data = vec![0x55; 12];
+        let err2 = drv.transmit(1, long_frame).unwrap_err();
+        assert!(matches!(err2, HalError::ApiError { code: -3, .. }));
+
+        let st = drv.channel_stats(1).unwrap();
+        assert_eq!(st.tx_count, 1);
     }
 }

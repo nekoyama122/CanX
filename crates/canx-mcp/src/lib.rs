@@ -27,7 +27,7 @@ pub trait McpBackend: Send + Sync + 'static {
     fn remove_sysvar(&self, name: &str) -> Result<Value, String>;
     fn add_topology_node(&self, args: Value) -> Result<Value, String>;
     fn update_topology_node(&self, args: Value) -> Result<Value, String>;
-    fn delete_topology_node(&self, node_id: &str) -> Result<Value, String>;
+    fn delete_topology_node(&self, node_id: &str) -> BoxFuture<'_, Result<Value, String>>;
     fn connect_topology_nodes(&self, args: Value) -> Result<Value, String>;
     fn disconnect_topology_edge(&self, args: Value) -> Result<Value, String>;
     fn control_measurement(&self, action: &str) -> BoxFuture<'_, Result<Value, String>>;
@@ -248,7 +248,7 @@ async fn dispatch_tool_call(
         "topology_update_node" => backend.update_topology_node(args),
         "topology_delete_node" => {
             let node_id = args.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
-            backend.delete_topology_node(node_id)
+            backend.delete_topology_node(node_id).await
         }
         "topology_connect" => backend.connect_topology_nodes(args),
         "topology_disconnect" => backend.disconnect_topology_edge(args),

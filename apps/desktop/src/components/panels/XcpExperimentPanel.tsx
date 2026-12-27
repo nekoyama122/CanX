@@ -36,12 +36,25 @@ import type {
   XcpSysVarBinding,
   XcpWindowItem,
 } from "../../types/canx";
+import { useModuleUiState } from "../../utils/useModuleUiState";
 import {
   CalibrationWindowBody,
+  DEFAULT_XCP_SCOPE_VIEW_PREFS,
   MeasureWindowBody,
   XCP_SCOPE_PALETTE,
+  type XcpScopeViewPrefs,
   YtOscilloscopeWindowBody,
 } from "./XcpSubWindows";
+
+interface XcpExperimentUiState {
+  selectedWinId: string | null;
+  scopePrefs: Record<string, XcpScopeViewPrefs>;
+}
+
+const DEFAULT_XCP_EXP_UI_STATE: XcpExperimentUiState = {
+  selectedWinId: null,
+  scopePrefs: {},
+};
 
 interface XcpExperimentPanelProps {
   nodeId?: string;
@@ -162,6 +175,10 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
   const [symbolMeta, setSymbolMeta] = useState<Record<string, A2lSymbolSummary>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [calRefreshTick, setCalRefreshTick] = useState(0);
+  const [uiState, setUiState] = useModuleUiState<XcpExperimentUiState>(
+    nodeId ? `panel::${nodeId}::experiment` : "",
+    DEFAULT_XCP_EXP_UI_STATE
+  );
 
   // Ref-backed transient drag/resize geometry so dragging is 60fps smooth with ZERO React re-renders,
   // and concurrent liveMap/bringToFront renders never overwrite el.style mid-drag.
@@ -387,14 +404,31 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
     [pushToast]
   );
 
+  const updateScopePrefs = useCallback(
+    (winId: string, patch: Partial<XcpScopeViewPrefs>) => {
+      setUiState((prev) => {
+        const cur = prev.scopePrefs?.[winId] ?? DEFAULT_XCP_SCOPE_VIEW_PREFS;
+        return {
+          ...prev,
+          scopePrefs: {
+            ...(prev.scopePrefs ?? {}),
+            [winId]: { ...cur, ...patch },
+          },
+        };
+      });
+    },
+    [setUiState]
+  );
+
   if (!node) {
     return (
       <div className="panel-empty">
-        未找到指定的 XCP 模块节点（{nodeId ?? "未知"}）。
+        未找到指定的 XCP 模块节点（{nodeId ?? "未知"}），该模组可能已被删除或移除。
       </div>
     );
   }
 
+  const isNodeDisabled = node.config.enabled === false;
   const panel: XcpExperimentPanelConfig = node.config.panel;
   const windows = panel.windows;
   const scopeWindows = windows.filter((w) => w.kind === "oscilloscope");
@@ -404,6 +438,9 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
   const nextZ = () => windows.reduce((m, w) => Math.max(m, w.z_index), 0) + 1;
 
   const bringToFront = (winId: string) => {
+    setUiState((prev) =>
+      prev.selectedWinId === winId ? prev : { ...prev, selectedWinId: winId }
+    );
     const target = windows.find((w) => w.id === winId);
     const maxZ = windows.reduce((m, w) => Math.max(m, w.z_index), 0);
     if (!target || target.z_index === maxZ) return;
@@ -445,10 +482,20 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
           ? { time_window_sec: 15, layout_mode: "separate", show_points: false }
           : null,
     };
+    setUiState((prev) => ({ ...prev, selectedWinId: id }));
     await commitPanel({ ...panel, windows: [...windows, newWin] });
   };
 
   const removeWindow = async (winId: string) => {
+    setUiState((prev) => {
+      const nextScopePrefs = { ...(prev.scopePrefs ?? {}) };
+      delete nextScopePrefs[winId];
+      return {
+        ...prev,
+        selectedWinId: prev.selectedWinId === winId ? null : prev.selectedWinId,
+        scopePrefs: nextScopePrefs,
+      };
+    });
     await commitPanel({
       ...panel,
       windows: windows.filter((w) => w.id !== winId),
@@ -731,7 +778,7 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
         <div className="xcp-exp-actions">
           <button
             className={`btn btn-xs ${isConnected ? "btn-stop" : "btn-run"}`}
-            disabled={Boolean(busy)}
+            disabled={Boolean(busy) || (isNodeDisabled && !isConnected)}
             onClick={() => {
               setBusy(isConnected ? "断开中..." : "连接中...");
               (isConnected ? api.xcpDisconnect(node.id) : api.xcpConnect(node.id))
@@ -749,7 +796,7 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
 
           <button
             className="btn btn-xs"
-            disabled={!isConnected || Boolean(busy)}
+            disabled={!isConnected || Boolean(busy) || isNodeDisabled}
             onClick={() => {
               (isMeasuring ? api.xcpStopDaq(node.id) : api.xcpStartDaq(node.id))
                 .then(setStatus)
@@ -762,6 +809,7 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
 
           <button
             className={`btn btn-xs ${status?.recording.active ? "btn-stop" : ""}`}
+            disabled={isNodeDisabled && !status?.recording.active}
             onClick={handleRecordingToggle}
             title="录制 MDF4 (.mf4) 日志，与 XCP 模块配置页面同步"
           >
@@ -800,6 +848,15 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
           </button>
         </div>
       </div>
+
+      {isNodeDisabled && (
+        <div className="xcp-disabled-banner" style={{ margin: "4px 6px 0" }}>
+          <AlertTriangle size={14} color="#d97706" />
+          <span>
+            模组已停用（Disabled）：连接、DAQ 采集与在线标定已暂停。请在主拓扑画布选中此 XCP 模组后按 Space 或右键启用。
+          </span>
+        </div>
+      )}
 
       {/* Consistency Mismatch Lock Banner */}
       {status?.calibration_locked && (
@@ -857,6 +914,7 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
                 width: g.w,
                 height: g.h,
                 zIndex: win.z_index,
+                borderColor: uiState.selectedWinId === win.id ? "#005fb8" : undefined,
               }}
               onMouseDown={() => bringToFront(win.id)}
             >
@@ -939,7 +997,7 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
                   win={win}
                   symbolMeta={symbolMeta}
                   bindings={node.config.sysvar_bindings}
-                  locked={Boolean(status?.calibration_locked)}
+                  locked={Boolean(status?.calibration_locked) || isNodeDisabled}
                   readOnlyPage={status?.active_page === "rp"}
                   refreshTick={calRefreshTick}
                   onOpenPicker={openPickerForWindow}
@@ -955,6 +1013,8 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
                   win={win}
                   isMeasuring={isMeasuring}
                   liveMap={liveMap}
+                  viewPrefs={uiState.scopePrefs?.[win.id] ?? DEFAULT_XCP_SCOPE_VIEW_PREFS}
+                  onUpdateViewPrefs={(patch) => updateScopePrefs(win.id, patch)}
                   onDropSymbol={(sym) => sendMeasureToScope(sym, win.id)}
                   onAddSymbolsClick={() => openPickerForWindow(win)}
                   onRemoveItem={(sym) =>

@@ -1,13 +1,22 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, Cable, CheckCircle2, FolderOpen, RefreshCw, RotateCcw, XCircle } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { HardwareScanResult, TopologyNode } from "../../types/canx";
+import { useModuleUiState } from "../../utils/useModuleUiState";
 
 interface ChannelMappingPanelProps {
   nodeId?: string;
 }
+
+interface ChannelMappingUiState {
+  diagnosticsOpen: boolean;
+}
+
+const DEFAULT_CHANNEL_UI_STATE: ChannelMappingUiState = {
+  diagnosticsOpen: false,
+};
 
 export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
@@ -32,6 +41,17 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
   const channelNodes = (project?.nodes ?? []).filter((n) => n.kind === "can_channel");
   const activeNode =
     (nodeId ? channelNodes.find((n) => n.id === nodeId) : channelNodes[0]) ?? null;
+
+  const uiKey = activeNode ? `panel::${activeNode.id}` : nodeId ? `panel::${nodeId}` : "";
+  const [uiState, setUiState] = useModuleUiState<ChannelMappingUiState>(
+    uiKey,
+    DEFAULT_CHANNEL_UI_STATE
+  );
+  const setDiagnosticsOpen = useCallback(
+    (v: boolean) =>
+      setUiState((prev) => (prev.diagnosticsOpen === v ? prev : { ...prev, diagnosticsOpen: v })),
+    [setUiState]
+  );
 
   if (!activeNode || activeNode.kind !== "can_channel") {
     return <div className="empty-state">未找到对应的 CAN 通道模块。</div>;
@@ -152,6 +172,26 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
           <RefreshCw size={12} /> {scanning ? "扫描中..." : "扫描硬件"}
         </button>
       </div>
+
+      {cfg.enabled === false && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "6px 10px",
+            background: "#fef3c7",
+            border: "1px solid #f59e0b",
+            borderRadius: "var(--radius-sm)",
+            color: "#92400e",
+            fontSize: 11.5,
+            fontWeight: 600,
+          }}
+        >
+          <AlertTriangle size={14} color="#d97706" style={{ flexShrink: 0 }} />
+          <span>模组已停用 — 测量时将跳过此 CAN 通道，可在主画布选中后按 Space 或右键启用。</span>
+        </div>
+      )}
 
       <div className="card">
         <div className="form-grid">
@@ -318,7 +358,11 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
             </div>
           )}
 
-          <details style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+          <details
+            open={uiState.diagnosticsOpen}
+            onToggle={(e) => setDiagnosticsOpen(e.currentTarget.open)}
+            style={{ fontSize: 11, color: "var(--text-secondary)" }}
+          >
             <summary style={{ cursor: "pointer", userSelect: "none" }}>
               查看驱动搜索与诊断详情（已检查 {hardwareDiagnostics.tried_paths.length} 项）
             </summary>

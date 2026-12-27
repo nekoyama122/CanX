@@ -30,6 +30,18 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeMoveInput {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[inline]
+pub fn frame_requires_can_fd(f: &CanFrame) -> bool {
+    f.is_fd || f.brs || f.esi || f.data.len() > 8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentProjectEntry {
     pub name: String,
     pub path: String,
@@ -125,9 +137,10 @@ pub struct CanxEngine {
     measurement_active_rx: watch::Receiver<bool>,
     has_wildcard_py_listener: AtomicBool,
     py_subscribed_buses: RwLock<HashSet<String>>,
-    py_ecu_nodes_buses: RwLock<Vec<Vec<String>>>,
+    py_ecu_nodes_buses: RwLock<HashMap<String, Vec<String>>>,
     py_active_auto_buses: RwLock<HashMap<String, Vec<String>>>,
     py_bridge: AsyncMutex<Option<PythonBridge>>,
+    tx_warn_throttle: RwLock<HashMap<(String, String), Instant>>,
     auto_waiters: RwLock<HashMap<String, oneshot::Sender<AutomationResult>>>,
     active_run_by_node: RwLock<HashMap<String, String>>,
     run_case_orders: RwLock<HashMap<String, Vec<String>>>,
@@ -155,6 +168,7 @@ impl CanxEngine {
         let (replay_active_tx, replay_active_rx) = watch::channel(false);
         let (measurement_active_tx, measurement_active_rx) = watch::channel(false);
 
+        let module_ui_states = project.module_ui_states.clone();
         let engine = Arc::new(Self {
             project_root: RwLock::new(project_root.clone()),
             demo_template_dir: RwLock::new(project_root),
@@ -186,7 +200,7 @@ impl CanxEngine {
             xcp_cal_sysvar_index: RwLock::new(HashMap::new()),
             has_xcp_sysvar_bindings: AtomicBool::new(false),
             port_values: RwLock::new(HashMap::new()),
-            module_ui_states: RwLock::new(HashMap::new()),
+            module_ui_states: RwLock::new(module_ui_states),
             latest_signals: RwLock::new(HashMap::new()),
             last_hardware_scan: RwLock::new(None),
             discover_cache: RwLock::new(HashMap::new()),
@@ -199,9 +213,10 @@ impl CanxEngine {
             measurement_active_rx,
             has_wildcard_py_listener: AtomicBool::new(false),
             py_subscribed_buses: RwLock::new(HashSet::new()),
-            py_ecu_nodes_buses: RwLock::new(Vec::new()),
+            py_ecu_nodes_buses: RwLock::new(HashMap::new()),
             py_active_auto_buses: RwLock::new(HashMap::new()),
             py_bridge: AsyncMutex::new(None),
+            tx_warn_throttle: RwLock::new(HashMap::new()),
             auto_waiters: RwLock::new(HashMap::new()),
             active_run_by_node: RwLock::new(HashMap::new()),
             run_case_orders: RwLock::new(HashMap::new()),
@@ -378,34 +393,86 @@ impl CanxEngine {
     }
 
     fn recompute_py_listeners(&self) {
-        let mut wildcard = false;
+        let enabled_buses: HashSet<String> = {
+            let proj = self.project.read();
+            proj.nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    NodeKind::CanBus(c) if c.enabled => Some(n.id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
         let mut buses = HashSet::new();
         {
             let ecu_buses = self.py_ecu_nodes_buses.read();
-            for list in ecu_buses.iter() {
-                if list.is_empty() {
-                    wildcard = true;
-                    break;
-                }
+            for list in ecu_buses.values() {
                 for b in list {
-                    buses.insert(b.clone());
+                    if enabled_buses.contains(b) {
+                        buses.insert(b.clone());
+                    }
                 }
             }
         }
-        if !wildcard {
+        {
             let auto_buses = self.py_active_auto_buses.read();
             for list in auto_buses.values() {
-                if list.is_empty() {
-                    wildcard = true;
-                    break;
-                }
                 for b in list {
-                    buses.insert(b.clone());
+                    if enabled_buses.contains(b) {
+                        buses.insert(b.clone());
+                    }
                 }
             }
         }
-        self.has_wildcard_py_listener.store(wildcard, Ordering::Relaxed);
+        self.has_wildcard_py_listener.store(false, Ordering::Relaxed);
         *self.py_subscribed_buses.write() = buses;
+    }
+
+    fn refresh_py_ecu_buses_and_push(&self) {
+        let is_running = *self.state.read() == MeasurementState::Running;
+        let updates: Vec<(String, Vec<String>, bool)> = {
+            let proj = self.project.read();
+            proj.nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    NodeKind::EcuNode(_) => {
+                        Some((n.id.clone(), enabled_connected_buses(&proj, &n.id), n.is_enabled()))
+                    }
+                    NodeKind::CustomModule(cm)
+                        if cm.enable_python && !cm.script_path.trim().is_empty() =>
+                    {
+                        Some((n.id.clone(), enabled_connected_buses(&proj, &n.id), n.is_enabled()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        if is_running {
+            let mut map = self.py_ecu_nodes_buses.write();
+            map.clear();
+            for (nid, buses, enabled) in &updates {
+                if *enabled && !buses.is_empty() {
+                    map.insert(nid.clone(), buses.clone());
+                }
+            }
+        } else {
+            self.py_ecu_nodes_buses.write().clear();
+        }
+        self.recompute_py_listeners();
+
+        if is_running {
+            if let Ok(guard) = self.py_bridge.try_lock() {
+                if let Some(ref bridge) = *guard {
+                    for (nid, buses, _) in updates {
+                        bridge.send(CoreToPyMessage::UpdateNodeBuses {
+                            node_id: nid,
+                            buses,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -500,13 +567,14 @@ impl CanxEngine {
         self.scope.clear();
         self.node_logs.write().clear();
         self.port_values.write().clear();
-        self.module_ui_states.write().clear();
+        *self.module_ui_states.write() = proj.module_ui_states.clone();
         self.latest_signals.write().clear();
         self.replays.write().clear();
         self.test_runs.write().clear();
         self.discover_cache.write().clear();
         self.active_run_by_node.write().clear();
         self.run_case_orders.write().clear();
+        self.tx_warn_throttle.write().clear();
 
         *self.project_root.write() = dir.clone();
         *self.project.write() = proj.clone();
@@ -603,7 +671,8 @@ impl CanxEngine {
     pub fn save_project(&self) -> Result<(), String> {
         let root = self.project_root.read().clone();
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        let proj = self.project.read().clone();
+        let mut proj = self.project.read().clone();
+        proj.module_ui_states = self.module_ui_states.read().clone();
         let yaml = serde_yaml::to_string(&proj).map_err(|e| e.to_string())?;
         std::fs::write(root.join("project.canx.yaml"), yaml).map_err(|e| e.to_string())?;
 
@@ -715,12 +784,38 @@ impl CanxEngine {
         Ok(format!("{}/{}", sub, fname))
     }
 
-    pub fn update_project(&self, proj: CanxProject) -> Result<(), String> {
+    pub fn project_snapshot(&self) -> CanxProject {
+        let mut proj = self.project.read().clone();
+        proj.module_ui_states = self.module_ui_states.read().clone();
+        proj
+    }
+
+    pub fn get_module_ui_state(&self, key: &str) -> Value {
+        self.module_ui_states
+            .read()
+            .get(key)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub fn set_module_ui_state(&self, key: &str, ui_state: Value) {
+        if ui_state.is_null() {
+            self.module_ui_states.write().remove(key);
+        } else {
+            self.module_ui_states
+                .write()
+                .insert(key.to_string(), ui_state);
+        }
+    }
+
+    pub fn update_project(&self, mut proj: CanxProject) -> Result<(), String> {
+        proj.module_ui_states = self.module_ui_states.read().clone();
         *self.project.write() = proj.clone();
         self.reload_all_dbcs();
         self.reload_all_replays();
         self.sync_stubs();
         self.sync_xcp_sessions_from_project();
+        self.refresh_py_ecu_buses_and_push();
         self.mark_dirty();
         let _ = self.project_events.send(proj);
         Ok(())
@@ -796,6 +891,7 @@ impl CanxEngine {
         drop(proj);
         self.reload_all_replays();
         self.sync_xcp_sessions_from_project();
+        self.refresh_py_ecu_buses_and_push();
         self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
@@ -871,38 +967,128 @@ impl CanxEngine {
             let _ = self.replay_events.send(());
         }
         self.sync_xcp_sessions_from_project();
+        self.refresh_py_ecu_buses_and_push();
         self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
     }
 
-    pub fn remove_node(&self, node_id: &str) -> Result<CanxProject, String> {
-        let (removed_was_bus, removed_was_replay, removed_was_channel, cloned) = {
+    pub async fn remove_node(&self, node_id: &str) -> Result<CanxProject, String> {
+        self.remove_nodes(&[node_id.to_string()]).await
+    }
+
+    pub async fn remove_nodes(&self, node_ids: &[String]) -> Result<CanxProject, String> {
+        let id_set: HashSet<String> = node_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if id_set.is_empty() {
+            return Ok(self.project_snapshot());
+        }
+
+        let (removed_was_bus, removed_was_replay, removed_was_channel, removed_was_xcp, cloned) = {
             let mut proj = self.project.write();
             let was_bus = proj
                 .nodes
                 .iter()
-                .any(|n| n.id == node_id && matches!(n.kind, NodeKind::CanBus(_)));
+                .any(|n| id_set.contains(&n.id) && matches!(n.kind, NodeKind::CanBus(_)));
             let was_replay = proj
                 .nodes
                 .iter()
-                .any(|n| n.id == node_id && matches!(n.kind, NodeKind::LogReplay(_)));
+                .any(|n| id_set.contains(&n.id) && matches!(n.kind, NodeKind::LogReplay(_)));
             let was_channel = proj
                 .nodes
                 .iter()
-                .any(|n| n.id == node_id && matches!(n.kind, NodeKind::CanChannel(_)));
-            proj.nodes.retain(|n| n.id != node_id);
-            proj.edges.retain(|e| e.source != node_id && e.target != node_id);
-            (was_bus, was_replay, was_channel, proj.clone())
+                .any(|n| id_set.contains(&n.id) && matches!(n.kind, NodeKind::CanChannel(_)));
+            let was_xcp = proj
+                .nodes
+                .iter()
+                .any(|n| id_set.contains(&n.id) && matches!(n.kind, NodeKind::XcpMaster(_)));
+            proj.nodes.retain(|n| !id_set.contains(&n.id));
+            proj.edges
+                .retain(|e| !id_set.contains(&e.source) && !id_set.contains(&e.target));
+            proj.module_ui_states
+                .retain(|k, _| !id_set.iter().any(|id| ui_state_key_matches_node(k, id)));
+            (was_bus, was_replay, was_channel, was_xcp, proj.clone())
         };
-        self.replays.write().remove(node_id);
-        self.sync_replay_active();
-        if let Some(mgr) = self.xcp_manager.read().clone() {
-            let nid = node_id.to_string();
-            tokio::spawn(async move {
-                mgr.remove_session(&nid).await;
-            });
+
+        {
+            let mut replays = self.replays.write();
+            for id in &id_set {
+                replays.remove(id);
+            }
         }
+        self.sync_replay_active();
+
+        {
+            let mut runs = self.test_runs.write();
+            for id in &id_set {
+                runs.remove(id);
+            }
+        }
+        let mut stopped_run_ids: Vec<String> = Vec::new();
+        {
+            let mut active = self.active_run_by_node.write();
+            let mut orders = self.run_case_orders.write();
+            let mut auto_buses = self.py_active_auto_buses.write();
+            let mut waiters = self.auto_waiters.write();
+            for id in &id_set {
+                if let Some(run_id) = active.remove(id) {
+                    orders.remove(&run_id);
+                    auto_buses.remove(&run_id);
+                    waiters.remove(&run_id);
+                    stopped_run_ids.push(run_id);
+                }
+            }
+        }
+        {
+            let mut dc = self.discover_cache.write();
+            dc.retain(|k, _| !id_set.iter().any(|id| k.starts_with(&format!("{}::", id))));
+        }
+        {
+            let mut pv = self.port_values.write();
+            pv.retain(|(nid, _), _| !id_set.contains(nid));
+        }
+        {
+            let mut ui = self.module_ui_states.write();
+            ui.retain(|k, _| !id_set.iter().any(|id| ui_state_key_matches_node(k, id)));
+        }
+        {
+            let mut ecu_buses = self.py_ecu_nodes_buses.write();
+            for id in &id_set {
+                ecu_buses.remove(id);
+            }
+        }
+
+        let xcp_mgr = self.xcp_manager.read().clone();
+        if let Some(mgr) = xcp_mgr {
+            for id in &id_set {
+                mgr.remove_session(id).await;
+            }
+        }
+        if removed_was_xcp {
+            self.rebuild_xcp_sysvar_index();
+        }
+        if let Some(ref bridge) = *self.py_bridge.lock().await {
+            for run_id in &stopped_run_ids {
+                bridge.send(CoreToPyMessage::StopAutomation {
+                    run_id: run_id.clone(),
+                });
+            }
+            for id in &id_set {
+                bridge.send(CoreToPyMessage::SetNodeEnabled {
+                    node_id: id.clone(),
+                    enabled: false,
+                });
+                bridge.send(CoreToPyMessage::UpdateNodeBuses {
+                    node_id: id.clone(),
+                    buses: Vec::new(),
+                });
+            }
+        }
+        self.refresh_py_ecu_buses_and_push();
+
         if removed_was_channel {
             self.apply_virtual_channel_settings();
         }
@@ -926,6 +1112,7 @@ impl CanxEngine {
         drop(proj);
         self.reload_all_replays();
         self.sync_xcp_sessions_from_project();
+        self.refresh_py_ecu_buses_and_push();
         self.mark_dirty();
         let _ = self.project_events.send(cloned.clone());
         Ok(cloned)
@@ -942,6 +1129,171 @@ impl CanxEngine {
         drop(proj);
         self.mark_dirty();
         Ok(cloned)
+    }
+
+    /// Batch coordinate update for multi-select drag & drop.
+    pub fn move_nodes(&self, moves: &[NodeMoveInput]) -> Result<CanxProject, String> {
+        if moves.is_empty() {
+            return Ok(self.project.read().clone());
+        }
+        let cloned = {
+            let mut proj = self.project.write();
+            for m in moves {
+                if let Some(n) = proj.nodes.iter_mut().find(|n| n.id == m.id) {
+                    n.position.x = m.x;
+                    n.position.y = m.y;
+                }
+            }
+            proj.clone()
+        };
+        self.mark_dirty();
+        let _ = self.project_events.send(cloned.clone());
+        Ok(cloned)
+    }
+
+    /// Enable or disable one or more topology nodes, syncing runtime workers, XCP, Replay, and virtual channels.
+    pub async fn set_nodes_enabled(&self, ids: &[String], enabled: bool) -> Result<(), String> {
+        let id_set: HashSet<String> = ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if id_set.is_empty() {
+            return Ok(());
+        }
+
+        let (
+            touched_channel,
+            disabled_replays,
+            disabled_xcp_ids,
+            disabled_auto_ids,
+            py_toggles,
+            cloned,
+        ) = {
+            let mut proj = self.project.write();
+            let mut ch = false;
+            let mut dis_rep = Vec::new();
+            let mut dis_xcp = Vec::new();
+            let mut dis_auto = Vec::new();
+            let mut py_list = Vec::new();
+
+            for n in &mut proj.nodes {
+                if !id_set.contains(&n.id) {
+                    continue;
+                }
+                n.set_enabled(enabled);
+                match &n.kind {
+                    NodeKind::CanChannel(_) => ch = true,
+                    NodeKind::LogReplay(_) if !enabled => dis_rep.push(n.id.clone()),
+                    NodeKind::XcpMaster(_) if !enabled => dis_xcp.push(n.id.clone()),
+                    NodeKind::AutomationScript(_) if !enabled => dis_auto.push(n.id.clone()),
+                    NodeKind::EcuNode(_) => py_list.push(n.id.clone()),
+                    NodeKind::CustomModule(cm)
+                        if cm.enable_python && !cm.script_path.trim().is_empty() =>
+                    {
+                        py_list.push(n.id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            (ch, dis_rep, dis_xcp, dis_auto, py_list, proj.clone())
+        };
+
+        if touched_channel {
+            self.apply_virtual_channel_settings();
+        }
+        if !disabled_replays.is_empty() {
+            let mut changed = false;
+            {
+                let mut replays = self.replays.write();
+                for rid in &disabled_replays {
+                    if let Some(sess) = replays.get_mut(rid) {
+                        if sess.state != ReplayPlaybackState::Stopped {
+                            sess.state = ReplayPlaybackState::Stopped;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            self.sync_replay_active();
+            if changed {
+                let _ = self.replay_events.send(());
+            }
+        }
+        if !disabled_xcp_ids.is_empty() {
+            let xcp_mgr = self.xcp_manager.read().clone();
+            if let Some(mgr) = xcp_mgr {
+                for xid in &disabled_xcp_ids {
+                    mgr.remove_session(xid).await;
+                }
+            }
+        }
+
+        let mut stopped_auto_runs: Vec<String> = Vec::new();
+        if !disabled_auto_ids.is_empty() {
+            let mut active = self.active_run_by_node.write();
+            let mut orders = self.run_case_orders.write();
+            let mut auto_buses = self.py_active_auto_buses.write();
+            for aid in &disabled_auto_ids {
+                if let Some(run_id) = active.remove(aid) {
+                    orders.remove(&run_id);
+                    auto_buses.remove(&run_id);
+                    stopped_auto_runs.push((aid.clone(), run_id).1);
+                    let mut snap_opt = None;
+                    if let Some(snap) = self.test_runs.write().get_mut(aid) {
+                        if matches!(snap.status, TestRunStatus::Running | TestRunStatus::Paused) {
+                            snap.status = TestRunStatus::Stopped;
+                            if let Some(cid) = snap.current_case_id.take() {
+                                if let Some(c) = snap.cases.get_mut(&cid) {
+                                    if c.verdict == TestCaseVerdict::Running {
+                                        c.verdict = TestCaseVerdict::Aborted;
+                                        c.summary = "ABORTED: Module disabled".to_string();
+                                        snap.aborted_count += 1;
+                                    }
+                                }
+                            }
+                            snap.summary = "STOPPED: Module disabled".to_string();
+                            snap_opt = Some(snap.clone());
+                        }
+                    }
+                    if let Some(snap) = snap_opt {
+                        let _ = self.test_run_events.send(snap.clone());
+                        if let Some(tx) = self.auto_waiters.write().remove(&stopped_auto_runs.last().cloned().unwrap_or_default()) {
+                            let _ = tx.send(AutomationResult {
+                                run_id: snap.run_id.unwrap_or_default(),
+                                node_id: aid.clone(),
+                                passed: false,
+                                summary: snap.summary,
+                                stopped: true,
+                                total_cases: snap.total_selected,
+                                passed_count: snap.passed_count,
+                                failed_count: snap.failed_count,
+                                aborted_count: snap.aborted_count,
+                                runtime_ms: snap.elapsed_ms,
+                                cases: snap.cases.into_values().collect(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.refresh_py_ecu_buses_and_push();
+        if let Some(ref bridge) = *self.py_bridge.lock().await {
+            for run_id in stopped_auto_runs {
+                bridge.send(CoreToPyMessage::StopAutomation { run_id });
+            }
+            for pid in py_toggles {
+                bridge.send(CoreToPyMessage::SetNodeEnabled {
+                    node_id: pid,
+                    enabled,
+                });
+            }
+        }
+
+        self.mark_dirty();
+        let _ = self.project_events.send(cloned);
+        Ok(())
     }
 
     /// Lightweight resize of a horizontal CAN Bus rail length (marks dirty; saved on manual Save)
@@ -1296,6 +1648,53 @@ impl CanxEngine {
         logs.push(ev);
     }
 
+    pub fn push_log_throttled(
+        &self,
+        bus_or_node: &str,
+        source_key: &str,
+        level: &str,
+        msg: impl Into<String>,
+    ) {
+        let key = (bus_or_node.to_string(), source_key.to_string());
+        let now = Instant::now();
+        {
+            let mut map = self.tx_warn_throttle.write();
+            if let Some(last) = map.get(&key) {
+                if now.duration_since(*last) < Duration::from_secs(2) {
+                    return;
+                }
+            }
+            if map.len() > 512 {
+                map.clear();
+            }
+            map.insert(key, now);
+        }
+        self.push_log(bus_or_node, level, msg);
+    }
+
+    fn should_push_scope_for_bus(&self, bus_id: &str) -> bool {
+        let proj = self.project.read();
+        let mut any_scope_connected = false;
+        for edge in &proj.edges {
+            let peer_id = if edge.source == bus_id {
+                &edge.target
+            } else if edge.target == bus_id {
+                &edge.source
+            } else {
+                continue;
+            };
+            if let Some(peer) = proj.nodes.iter().find(|n| n.id == *peer_id) {
+                if let NodeKind::Oscilloscope(cfg) = &peer.kind {
+                    any_scope_connected = true;
+                    if cfg.enabled {
+                        return true;
+                    }
+                }
+            }
+        }
+        !any_scope_connected
+    }
+
     pub fn recent_logs(&self, limit: usize) -> Vec<NodeLogEvent> {
         let logs = self.node_logs.read();
         let start = logs.len().saturating_sub(limit);
@@ -1484,11 +1883,12 @@ impl CanxEngine {
                     .nodes
                     .iter()
                     .filter_map(|n| match &n.kind {
-                        NodeKind::EcuNode(sc) if sc.enabled => Some(PyNodeDescriptor {
+                        NodeKind::EcuNode(sc) => Some(PyNodeDescriptor {
                             node_id: n.id.clone(),
                             name: n.name.clone(),
                             script_path: sc.script_path.clone(),
-                            buses: proj.connected_buses(&n.id),
+                            buses: enabled_connected_buses(&proj, &n.id),
+                            enabled: sc.enabled,
                         }),
                         NodeKind::CustomModule(cm)
                             if cm.enable_python && !cm.script_path.trim().is_empty() =>
@@ -1497,7 +1897,8 @@ impl CanxEngine {
                                 node_id: n.id.clone(),
                                 name: n.name.clone(),
                                 script_path: cm.script_path.clone(),
-                                buses: proj.connected_buses(&n.id),
+                                buses: enabled_connected_buses(&proj, &n.id),
+                                enabled: cm.enabled,
                             })
                         }
                         _ => None,
@@ -1511,8 +1912,15 @@ impl CanxEngine {
                     .map(|d| (d.name, d.value))
                     .collect();
 
-                *self.py_ecu_nodes_buses.write() =
-                    ecu_nodes.iter().map(|n| n.buses.clone()).collect();
+                {
+                    let mut map = self.py_ecu_nodes_buses.write();
+                    map.clear();
+                    for desc in &ecu_nodes {
+                        if desc.enabled && !desc.buses.is_empty() {
+                            map.insert(desc.node_id.clone(), desc.buses.clone());
+                        }
+                    }
+                }
                 self.recompute_py_listeners();
 
                 bridge.send(CoreToPyMessage::StartNodes {
@@ -1637,6 +2045,17 @@ impl CanxEngine {
     }
 
     async fn ingest_hardware_rx_frame(&self, frame: CanFrame) {
+        let bus_enabled = self
+            .project
+            .read()
+            .nodes
+            .iter()
+            .find(|n| n.id == frame.bus_id)
+            .map(|n| n.is_enabled())
+            .unwrap_or(false);
+        if !bus_enabled {
+            return;
+        }
         let is_self_ack = frame.source.starts_with("hw_self_ack:");
         if !is_self_ack {
             if let Some(mgr) = self.xcp_manager.read().as_ref() {
@@ -1655,6 +2074,26 @@ impl CanxEngine {
                 });
             }
         }
+    }
+
+    fn check_py_origin_bus_allowed(&self, node_id: &str, bus_id: &str) -> Result<(), String> {
+        let proj = self.project.read();
+        let Some(node) = proj.nodes.iter().find(|n| n.id == node_id) else {
+            return Err(format!("未知或已删除模组 '{}' 尝试向总线 '{}' 发送帧，已拦截", node_id, bus_id));
+        };
+        if !node.is_enabled() {
+            return Err(format!(
+                "模组 '{}' ({}) 已停用，已拦截总线 '{}' 上的发送请求",
+                node.name, node_id, bus_id
+            ));
+        }
+        if !proj.connected_buses(node_id).iter().any(|b| b == bus_id) {
+            return Err(format!(
+                "模组 '{}' ({}) 未连接到 CAN 总线 '{}'，已拦截发送请求",
+                node.name, node_id, bus_id
+            ));
+        }
+        Ok(())
     }
 
     async fn handle_py_message(&self, msg: PyToCoreMessage) {
@@ -1680,6 +2119,10 @@ impl CanxEngine {
                 message,
                 signals,
             } => {
+                if let Err(reason) = self.check_py_origin_bus_allowed(&node_id, &bus_id) {
+                    self.push_log_throttled(&bus_id, &node_id, "warn", reason);
+                    return;
+                }
                 let encoded = {
                     let dbcs = self.bus_dbcs.read();
                     dbcs.get(&bus_id)
@@ -2001,6 +2444,34 @@ impl CanxEngine {
     /// Emit a value from a CustomModule output/inout port and route it along all connected
     /// peer-to-peer topology edges to downstream CustomModules (both UI windows and Python workers).
     pub async fn emit_port_value(&self, source_node_id: &str, source_port: &str, value: Value) {
+        let (src_enabled, routes) = {
+            let proj = self.project.read();
+            let enabled = proj
+                .nodes
+                .iter()
+                .find(|n| n.id == source_node_id)
+                .map(|n| n.is_enabled())
+                .unwrap_or(false);
+            if !enabled {
+                (false, Vec::new())
+            } else {
+                let all_routes = proj.port_routes_from(source_node_id, source_port);
+                let filtered: Vec<(String, String)> = all_routes
+                    .into_iter()
+                    .filter(|(tid, _)| {
+                        proj.nodes
+                            .iter()
+                            .find(|n| n.id == *tid)
+                            .map(|n| n.is_enabled())
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                (true, filtered)
+            }
+        };
+        if !src_enabled {
+            return;
+        }
         let ts = self.now_us();
         self.port_values
             .write()
@@ -2013,7 +2484,6 @@ impl CanxEngine {
             timestamp_us: ts,
         });
 
-        let routes = self.project.read().port_routes_from(source_node_id, source_port);
         for (target_node_id, target_port) in routes {
             self.port_values
                 .write()
@@ -2037,6 +2507,17 @@ impl CanxEngine {
 
     /// Dispatch a custom UI action (from HTML SDK or Panel button) into that module's Python worker.
     pub async fn dispatch_custom_ui_action(&self, node_id: &str, action: &str, payload: Value) {
+        let enabled = self
+            .project
+            .read()
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .map(|n| n.is_enabled())
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
         if let Some(ref bridge) = *self.py_bridge.lock().await {
             bridge.send(CoreToPyMessage::UiAction {
                 node_id: node_id.to_string(),
@@ -2168,21 +2649,56 @@ impl CanxEngine {
         }
     }
 
-    /// Route a frame on a Live CAN Bus: verify not a Replay bus, pass through mapped CAN Channel,
-    /// decode with DBC, store in Trace + Scope, and forward to Python listeners!
+    /// Route a frame on a Live CAN Bus: verify origin connectivity/enabled, bus enabled & CAN 2.0 vs FD guard,
+    /// verify not a Replay bus, pass through mapped CAN Channel, decode with DBC, store in Trace + Scope,
+    /// and forward to Python listeners!
     pub async fn route_live_frame(
         &self,
         mut frame: CanFrame,
         origin_node_id: Option<&str>,
     ) -> Result<(), String> {
-        let (is_replay_bus, mapped_virtual_ch) = {
+        let (
+            origin_err,
+            bus_name,
+            bus_enabled,
+            bus_is_fd,
+            is_replay_bus,
+            mapped_virtual_ch,
+        ) = {
             let proj = self.project.read();
+            let o_err = if let Some(origin_id) = origin_node_id {
+                match proj.nodes.iter().find(|n| n.id == origin_id) {
+                    None => Some(format!(
+                        "未知或已删除模组 '{}' 尝试向总线 '{}' 发送帧，已拦截",
+                        origin_id, frame.bus_id
+                    )),
+                    Some(origin_node) if !origin_node.is_enabled() => Some(format!(
+                        "模组 '{}' ({}) 已停用，已拦截总线 '{}' 上的发送请求",
+                        origin_node.name, origin_id, frame.bus_id
+                    )),
+                    Some(origin_node)
+                        if !proj.connected_buses(origin_id).iter().any(|b| b == &frame.bus_id) =>
+                    {
+                        Some(format!(
+                            "模组 '{}' ({}) 未连接到 CAN 总线 '{}'，已拦截发送请求",
+                            origin_node.name, origin_id, frame.bus_id
+                        ))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
             let bus = proj
                 .nodes
                 .iter()
                 .find(|n| n.id == frame.bus_id)
                 .ok_or_else(|| format!("CAN Bus '{}' not found", frame.bus_id))?;
-            let is_replay = matches!(&bus.kind, NodeKind::CanBus(c) if c.mode == BusMode::Replay);
+            let (b_enabled, b_is_fd, is_replay) = match &bus.kind {
+                NodeKind::CanBus(c) => (c.enabled, c.is_fd, c.mode == BusMode::Replay),
+                _ => return Err(format!("Node '{}' is not a CAN Bus", frame.bus_id)),
+            };
 
             // Find any mapped CanChannel connected to this bus
             let mut v_ch: Option<(u8, u8, bool)> = None;
@@ -2203,11 +2719,50 @@ impl CanxEngine {
                     }
                 }
             }
-            (is_replay, v_ch)
+            (o_err, bus.name.clone(), b_enabled, b_is_fd, is_replay, v_ch)
         };
+
+        if let Some(err) = origin_err {
+            if let Some(oid) = origin_node_id {
+                self.push_log_throttled(&frame.bus_id, oid, "warn", &err);
+            }
+            return Err(err);
+        }
+
+        if !bus_enabled {
+            let msg = format!(
+                "CAN 总线 '{}' 已停用，已拦截帧 0x{:X} [来源: {}]",
+                bus_name, frame.id, frame.source
+            );
+            if origin_node_id.is_some() {
+                self.push_log_throttled(&frame.bus_id, &frame.source, "warn", &msg);
+            } else {
+                self.push_log(&frame.bus_id, "warn", &msg);
+            }
+            return Err(msg);
+        }
 
         if is_replay_bus {
             return Err("Cannot transmit live frames onto an Isolated Replay Bus".to_string());
+        }
+
+        if !bus_is_fd && frame_requires_can_fd(&frame) {
+            let msg = format!(
+                "已拦截 CAN FD 帧 0x{:X} (is_fd={}, brs={}, esi={}, len={})：总线 '{}' 当前配置为 CAN 2.0，禁止发送 FD 帧 [来源: {}]",
+                frame.id,
+                frame.is_fd,
+                frame.brs,
+                frame.esi,
+                frame.data.len(),
+                bus_name,
+                frame.source
+            );
+            if origin_node_id.is_some() {
+                self.push_log_throttled(&frame.bus_id, &format!("fd_guard:{}", frame.source), "error", &msg);
+            } else {
+                self.push_log(&frame.bus_id, "error", &msg);
+            }
+            return Err(msg);
         }
 
         if let Some((logical_ch, hw_ch, is_silent)) = mapped_virtual_ch {
@@ -2329,6 +2884,7 @@ impl CanxEngine {
                 .and_then(|db| db.decode_frame(frame.id, &frame.data))
         };
 
+        let allow_scope = push_scope && self.should_push_scope_for_bus(&frame.bus_id);
         let mut sig_map = if need_sig_map && push_scope {
             decoded
                 .as_ref()
@@ -2339,7 +2895,11 @@ impl CanxEngine {
         };
         let (msg_name, signals) = if let Some(d) = decoded {
             if push_scope {
-                let mut scope_items: Vec<(String, f64)> = Vec::with_capacity(d.signals.len());
+                let mut scope_items: Vec<(String, f64)> = if allow_scope {
+                    Vec::with_capacity(d.signals.len())
+                } else {
+                    Vec::new()
+                };
                 {
                     let mut latest = self.latest_signals.write();
                     for s in &d.signals {
@@ -2352,10 +2912,12 @@ impl CanxEngine {
                         if need_sig_map {
                             sig_map.insert(s.name.clone(), s.physical_value);
                         }
-                        scope_items.push((scope_key, s.physical_value));
+                        if allow_scope {
+                            scope_items.push((scope_key, s.physical_value));
+                        }
                     }
                 }
-                if !scope_items.is_empty() {
+                if allow_scope && !scope_items.is_empty() {
                     let batch: Vec<(&str, u64, f64)> = scope_items
                         .iter()
                         .map(|(k, v)| (k.as_str(), frame.timestamp_us, *v))
@@ -2411,6 +2973,14 @@ impl CanxEngine {
         action: &str,
         value: Option<f64>,
     ) -> Result<ReplayStatusEvent, String> {
+        if action == "play" {
+            let proj = self.project.read();
+            if let Some(node) = proj.nodes.iter().find(|n| n.id == node_id) {
+                if !node.is_enabled() {
+                    return Err(format!("Log Replay '{}' 已停用，请先启用后再播放", node.name));
+                }
+            }
+        }
         let mut replays = self.replays.write();
         let sess = replays
             .get_mut(node_id)
@@ -2604,13 +3174,18 @@ impl CanxEngine {
                 .find(|n| n.id == node_id)
                 .ok_or_else(|| format!("Automation node '{}' not found", node_id))?;
             match &node.kind {
-                NodeKind::AutomationScript(sc) => (
-                    node.name.clone(),
-                    sc.script_path.clone(),
-                    proj.connected_buses(node_id),
-                    sc.disabled_case_ids.clone(),
-                    sc.stop_on_fail,
-                ),
+                NodeKind::AutomationScript(sc) => {
+                    if !sc.enabled {
+                        return Err(format!("测试模组 '{}' 已停用，请先启用后再运行", node.name));
+                    }
+                    (
+                        node.name.clone(),
+                        sc.script_path.clone(),
+                        enabled_connected_buses(&proj, node_id),
+                        sc.disabled_case_ids.clone(),
+                        sc.stop_on_fail,
+                    )
+                }
                 _ => return Err(format!("Node '{}' is not an Automation Script", node_id)),
             }
         };
@@ -3407,12 +3982,15 @@ impl McpBackend for CanxEngine {
         Ok(json!({ "updated": true, "node": updated }))
     }
 
-    fn delete_topology_node(&self, node_id: &str) -> Result<Value, String> {
-        if node_id.trim().is_empty() {
-            return Err("Missing required 'node_id'".to_string());
-        }
-        self.remove_node(node_id)?;
-        Ok(json!({ "deleted": true, "node_id": node_id }))
+    fn delete_topology_node(&self, node_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+        let nid = node_id.to_string();
+        Box::pin(async move {
+            if nid.trim().is_empty() {
+                return Err("Missing required 'node_id'".to_string());
+            }
+            self.remove_node(&nid).await?;
+            Ok(json!({ "deleted": true, "node_id": nid }))
+        })
     }
 
     fn connect_topology_nodes(&self, args: Value) -> Result<Value, String> {
@@ -3484,11 +4062,38 @@ impl McpBackend for CanxEngine {
         is_fd: bool,
         allow_real_hw: bool,
     ) -> Result<Value, String> {
-        if self.project.read().bus_has_real_hardware(bus_id) && !allow_real_hw {
+        let (bus_name, bus_enabled, bus_is_fd, is_replay, has_real_hw) = {
+            let proj = self.project.read();
+            let bus = proj
+                .nodes
+                .iter()
+                .find(|n| n.id == bus_id)
+                .ok_or_else(|| format!("CAN Bus '{}' not found", bus_id))?;
+            let (b_enabled, b_fd, replay) = match &bus.kind {
+                NodeKind::CanBus(c) => (c.enabled, c.is_fd, c.mode == BusMode::Replay),
+                _ => return Err(format!("Node '{}' is not a CAN Bus", bus_id)),
+            };
+            (bus.name.clone(), b_enabled, b_fd, replay, proj.bus_has_real_hardware(bus_id))
+        };
+        if has_real_hw && !allow_real_hw {
             return Err("Safe Mode blocked TX on real hardware bus. Unlock MCP Safe Mode in CanX toolbar first.".to_string());
+        }
+        if !bus_enabled {
+            return Err(format!("CAN 总线 '{}' 已停用，拒绝发送帧 0x{:X}", bus_name, id));
+        }
+        if is_replay {
+            return Err("Cannot transmit live frames onto an Isolated Replay Bus".to_string());
         }
         let mut frame = CanFrame::new_data(bus_id, id, data, id > 0x7FF, is_fd, "mcp");
         frame.timestamp_us = self.now_us();
+        if !bus_is_fd && frame_requires_can_fd(&frame) {
+            let msg = format!(
+                "已拦截 CAN FD 帧 0x{:X} (is_fd={}, brs={}, esi={}, len={})：总线 '{}' 当前配置为 CAN 2.0，禁止发送 FD 帧 [来源: mcp]",
+                frame.id, frame.is_fd, frame.brs, frame.esi, frame.data.len(), bus_name
+            );
+            self.push_log(bus_id, "error", &msg);
+            return Err(msg);
+        }
         if let Some(sessions) = self.real_xl_sessions.read().get(bus_id) {
             for sess in sessions {
                 frame.channel = sess.logical_channel;
@@ -3509,8 +4114,27 @@ impl McpBackend for CanxEngine {
         signals: Value,
         allow_real_hw: bool,
     ) -> Result<Value, String> {
-        if self.project.read().bus_has_real_hardware(bus_id) && !allow_real_hw {
+        let (bus_name, bus_enabled, bus_is_fd, is_replay, has_real_hw) = {
+            let proj = self.project.read();
+            let bus = proj
+                .nodes
+                .iter()
+                .find(|n| n.id == bus_id)
+                .ok_or_else(|| format!("CAN Bus '{}' not found", bus_id))?;
+            let (b_enabled, b_fd, replay) = match &bus.kind {
+                NodeKind::CanBus(c) => (c.enabled, c.is_fd, c.mode == BusMode::Replay),
+                _ => return Err(format!("Node '{}' is not a CAN Bus", bus_id)),
+            };
+            (bus.name.clone(), b_enabled, b_fd, replay, proj.bus_has_real_hardware(bus_id))
+        };
+        if has_real_hw && !allow_real_hw {
             return Err("Safe Mode blocked signal TX on real hardware bus.".to_string());
+        }
+        if !bus_enabled {
+            return Err(format!("CAN 总线 '{}' 已停用，拒绝发送信号 '{}'", bus_name, message));
+        }
+        if is_replay {
+            return Err("Cannot transmit live signals onto an Isolated Replay Bus".to_string());
         }
         let sig_map: HashMap<String, f64> = signals
             .as_object()
@@ -3527,6 +4151,14 @@ impl McpBackend for CanxEngine {
         };
         let mut frame = CanFrame::new_data(bus_id, id, data, is_ext, is_fd, "mcp");
         frame.timestamp_us = self.now_us();
+        if !bus_is_fd && frame_requires_can_fd(&frame) {
+            let msg = format!(
+                "已拦截 CAN FD 信号帧 '{}' 0x{:X} (is_fd={}, brs={}, esi={}, len={})：总线 '{}' 当前配置为 CAN 2.0，禁止发送 FD 帧 [来源: mcp]",
+                message, frame.id, frame.is_fd, frame.brs, frame.esi, frame.data.len(), bus_name
+            );
+            self.push_log(bus_id, "error", &msg);
+            return Err(msg);
+        }
         if let Some(sessions) = self.real_xl_sessions.read().get(bus_id) {
             for sess in sessions {
                 frame.channel = sess.logical_channel;
@@ -3599,7 +4231,17 @@ impl McpBackend for EngineMcpAdapter {
     fn remove_sysvar(&self, name: &str) -> Result<Value, String> { self.0.remove_sysvar(name) }
     fn add_topology_node(&self, args: Value) -> Result<Value, String> { self.0.add_topology_node(args) }
     fn update_topology_node(&self, args: Value) -> Result<Value, String> { self.0.update_topology_node(args) }
-    fn delete_topology_node(&self, node_id: &str) -> Result<Value, String> { self.0.delete_topology_node(node_id) }
+    fn delete_topology_node(&self, node_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+        let eng = self.0.clone();
+        let nid = node_id.to_string();
+        Box::pin(async move {
+            if nid.trim().is_empty() {
+                return Err("Missing required 'node_id'".to_string());
+            }
+            eng.remove_node(&nid).await?;
+            Ok(json!({ "deleted": true, "node_id": nid }))
+        })
+    }
     fn connect_topology_nodes(&self, args: Value) -> Result<Value, String> { self.0.connect_topology_nodes(args) }
     fn disconnect_topology_edge(&self, args: Value) -> Result<Value, String> { self.0.disconnect_topology_edge(args) }
 
@@ -3715,7 +4357,67 @@ fn load_project_or_default(root: &Path) -> CanxProject {
         ide: Default::default(),
         nodes: Vec::new(),
         edges: Vec::new(),
+        module_ui_states: HashMap::new(),
     }
+}
+
+fn enabled_connected_buses(proj: &CanxProject, node_id: &str) -> Vec<String> {
+    proj.connected_buses(node_id)
+        .into_iter()
+        .filter(|bid| {
+            proj.nodes
+                .iter()
+                .find(|n| n.id == *bid)
+                .map(|n| n.is_enabled())
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn ui_state_key_matches_node(key: &str, node_id: &str) -> bool {
+    if key == node_id {
+        return true;
+    }
+    if key == format!("panel::{}", node_id)
+        || key.starts_with(&format!("panel::{}::", node_id))
+    {
+        return true;
+    }
+    if key.starts_with(&format!("dbc::{}::", node_id)) {
+        return true;
+    }
+    if let Some(label) = key.strip_prefix("window::") {
+        let san_id: String = node_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let exact_labels = [
+            format!("win_channel_{}", san_id),
+            format!("win_bus_{}", san_id),
+            format!("win_trace_{}", san_id),
+            format!("win_scope_{}", san_id),
+            format!("win_replay_{}", san_id),
+            format!("win_test_{}", san_id),
+            format!("win_custom_{}", san_id),
+            format!("win_xcp_cfg_{}", san_id),
+            format!("win_xcp_panel_{}", san_id),
+        ];
+        if exact_labels.iter().any(|l| l == label) {
+            return true;
+        }
+        if label.starts_with(&format!("win_xcp_picker_{}_", san_id))
+            || label.starts_with(&format!("win_dbc_{}_", san_id))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn load_sysvars_file(root: &Path, store: &SysVarStore) {
@@ -3876,6 +4578,7 @@ fn build_template_project(name: &str, description: &str, template: &str) -> Canx
                 name: "Trace".into(),
                 position: canx_core::NodePosition { x: 380.0, y: 290.0 },
                 kind: NodeKind::Trace(canx_core::TraceNodeConfig {
+                    enabled: true,
                     max_entries: 100_000,
                     display_mode: "chronological".into(),
                     auto_record_path: None,
@@ -3886,6 +4589,7 @@ fn build_template_project(name: &str, description: &str, template: &str) -> Canx
                 name: "Oscilloscope".into(),
                 position: canx_core::NodePosition { x: 640.0, y: 290.0 },
                 kind: NodeKind::Oscilloscope(canx_core::ScopeNodeConfig {
+                    enabled: true,
                     time_window_sec: 15.0,
                     signals: vec![],
                     layout_mode: None,
@@ -3916,6 +4620,7 @@ fn build_template_project(name: &str, description: &str, template: &str) -> Canx
                 name: "Log Replay".into(),
                 position: canx_core::NodePosition { x: 40.0, y: 464.0 },
                 kind: NodeKind::LogReplay(canx_core::LogReplayConfig {
+                    enabled: true,
                     log_path: String::new(),
                     speed: 1.0,
                     loop_playback: true,
@@ -3962,6 +4667,7 @@ fn build_template_project(name: &str, description: &str, template: &str) -> Canx
         ide: Default::default(),
         nodes,
         edges,
+        module_ui_states: HashMap::new(),
     }
 }
 
@@ -4713,6 +5419,7 @@ mod tests {
             name: "Bench_Ctrl".into(),
             position: canx_core::NodePosition { x: 80.0, y: 80.0 },
             kind: NodeKind::CustomModule(canx_core::CustomModuleConfig {
+                enabled: true,
                 module_dir: "modules/cm_src".into(),
                 description: "Source module".into(),
                 ui_mode: canx_core::CustomUiMode::Panel,
@@ -4737,6 +5444,7 @@ mod tests {
             name: "Bench_Meter".into(),
             position: canx_core::NodePosition { x: 400.0, y: 80.0 },
             kind: NodeKind::CustomModule(canx_core::CustomModuleConfig {
+                enabled: true,
                 module_dir: "modules/cm_dst".into(),
                 description: "Sink module".into(),
                 ui_mode: canx_core::CustomUiMode::Html,
@@ -5495,22 +6203,26 @@ BO_ 256 BMS_Status: 8 BMS
         assert!(!engine.has_py_listener_for_bus("bus_2"));
 
         // Bus-specific ECU listener
-        *engine.py_ecu_nodes_buses.write() = vec![vec!["bus_1".to_string()]];
+        engine
+            .py_ecu_nodes_buses
+            .write()
+            .insert("ecu_1".to_string(), vec!["bus_1".to_string()]);
         engine.recompute_py_listeners();
         assert!(engine.has_py_listener_for_bus("bus_1"));
         assert!(!engine.has_py_listener_for_bus("bus_2"));
 
-        // Empty buses list on automation run activates wildcard listener
+        // R1.2: Empty buses list MUST NOT activate wildcard listener!
         engine
             .py_active_auto_buses
             .write()
-            .insert("run_wild".to_string(), vec![]);
+            .insert("run_empty".to_string(), vec![]);
         engine.recompute_py_listeners();
+        assert!(!engine.has_wildcard_py_listener.load(Ordering::Relaxed));
         assert!(engine.has_py_listener_for_bus("bus_1"));
-        assert!(engine.has_py_listener_for_bus("bus_2"));
+        assert!(!engine.has_py_listener_for_bus("bus_2"));
 
-        // Removing wildcard run restores bus-specific filtering
-        engine.py_active_auto_buses.write().remove("run_wild");
+        // Removing empty run preserves bus-specific filtering
+        engine.py_active_auto_buses.write().remove("run_empty");
         engine.recompute_py_listeners();
         assert!(engine.has_py_listener_for_bus("bus_1"));
         assert!(!engine.has_py_listener_for_bus("bus_2"));
@@ -5527,6 +6239,315 @@ BO_ 256 BMS_Status: 8 BMS
         }
         assert!(!engine.has_py_listener_for_bus("bus_1"));
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_m3_async_remove_node_cleanup_move_nodes_and_ui_state_persistence() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_m3_life_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let engine = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        engine
+            .add_topology_node(json!({
+                "id": "bus_1",
+                "kind": "can_bus",
+                "name": "Bus1",
+                "x": 100.0,
+                "y": 100.0
+            }))
+            .unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "xcp_1",
+                "kind": "xcp_master",
+                "name": "XCP1",
+                "x": 200.0,
+                "y": 200.0,
+                "connect_to_bus": "bus_1"
+            }))
+            .unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "ecu_1",
+                "kind": "ecu_node",
+                "name": "ECU1",
+                "x": 300.0,
+                "y": 200.0,
+                "connect_to_bus": "bus_1"
+            }))
+            .unwrap();
+
+        // Save baseline project so dirty is false, then populate per-node UI states
+        engine.save_project().unwrap();
+        assert!(!engine.is_dirty());
+        let mut proj_rx = engine.project_events.subscribe();
+
+        let _ = engine.ensure_xcp_session("xcp_1").unwrap();
+        engine.set_module_ui_state("panel::xcp_1", json!({ "tab": "measure" }));
+        engine.set_module_ui_state("panel::xcp_1::config", json!({ "activeTab": "a2l" }));
+        engine.set_module_ui_state("panel::xcp_1::experiment", json!({ "scopePrefs": { "w1": { "autoY": false } } }));
+        engine.set_module_ui_state("window::win_xcp_cfg_xcp_1", json!({ "x": 50, "y": 60, "width": 900, "height": 600 }));
+        engine.set_module_ui_state("panel::ecu_1", json!({ "tab": "code" }));
+        engine.set_module_ui_state("panel::ecu_1::config", json!({ "preserve": true }));
+        assert!(!engine.is_dirty(), "set_module_ui_state must NOT mark project dirty");
+        assert!(proj_rx.try_recv().is_err(), "set_module_ui_state must NOT emit project-updated");
+
+        // Save and reload project -> UI states persist in YAML
+        engine.save_project().unwrap();
+        let reloaded = engine.open_project(tmp_dir.clone()).await.unwrap();
+        assert_eq!(reloaded.module_ui_states.get("panel::ecu_1"), Some(&json!({ "tab": "code" })));
+        assert_eq!(engine.get_module_ui_state("panel::xcp_1"), json!({ "tab": "measure" }));
+        assert_eq!(engine.get_module_ui_state("panel::xcp_1::config"), json!({ "activeTab": "a2l" }));
+        assert_eq!(
+            engine.get_module_ui_state("panel::xcp_1::experiment"),
+            json!({ "scopePrefs": { "w1": { "autoY": false } } })
+        );
+
+        // Multi-node move_nodes updates positions in one call
+        let moved = engine
+            .move_nodes(&[
+                NodeMoveInput { id: "bus_1".into(), x: 150.0, y: 120.0 },
+                NodeMoveInput { id: "ecu_1".into(), x: 350.0, y: 240.0 },
+            ])
+            .unwrap();
+        let b_pos = &moved.nodes.iter().find(|n| n.id == "bus_1").unwrap().position;
+        let e_pos = &moved.nodes.iter().find(|n| n.id == "ecu_1").unwrap().position;
+        assert_eq!((b_pos.x, b_pos.y), (150.0, 120.0));
+        assert_eq!((e_pos.x, e_pos.y), (350.0, 240.0));
+
+        // Async remove_node cleanly removes node, edges, XCP session & all split UI states without panic
+        let after_del = engine.remove_node("xcp_1").await.unwrap();
+        assert!(!after_del.nodes.iter().any(|n| n.id == "xcp_1"));
+        assert!(!after_del.edges.iter().any(|e| e.source == "xcp_1" || e.target == "xcp_1"));
+        assert_eq!(engine.get_module_ui_state("panel::xcp_1"), Value::Null);
+        assert_eq!(engine.get_module_ui_state("panel::xcp_1::config"), Value::Null);
+        assert_eq!(engine.get_module_ui_state("panel::xcp_1::experiment"), Value::Null);
+        assert_eq!(engine.get_module_ui_state("window::win_xcp_cfg_xcp_1"), Value::Null);
+        assert!(engine.xcp_manager.read().as_ref().unwrap().get("xcp_1").is_none());
+        // Other node's UI states stay intact
+        assert_eq!(engine.get_module_ui_state("panel::ecu_1"), json!({ "tab": "code" }));
+        assert_eq!(engine.get_module_ui_state("panel::ecu_1::config"), json!({ "preserve": true }));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_m3_disconnected_and_disabled_ecu_rx_tx_guard_and_can20_fd_block() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_m3_guards_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let engine = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        engine
+            .add_topology_node(json!({
+                "id": "bus_cc",
+                "kind": "can_bus",
+                "name": "Classic_CAN",
+                "config": { "mode": "live", "is_fd": false, "bitrate": 500000 }
+            }))
+            .unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "ecu_disc",
+                "kind": "ecu_node",
+                "name": "Disconnected_ECU",
+                "script_code": r#"from canx_sdk import Context, EcuNode, ReceivedFrame, on_message, on_timer
+
+class DiscEcu(EcuNode):
+    @on_timer(50)
+    async def tick(self, ctx: Context) -> None:
+        await ctx.bus("bus_cc").send_frame(0x321, [1, 2, 3, 4])
+
+    @on_message()
+    async def on_rx(self, ctx: Context, frame: ReceivedFrame) -> None:
+        await ctx.sysvar.set("Guard::DiscRxCount", int(ctx.sysvar.get("Guard::DiscRxCount", 0)) + 1)
+"#
+            }))
+            .unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "ecu_conn",
+                "kind": "ecu_node",
+                "name": "Connected_ECU",
+                "connect_to_bus": "bus_cc",
+                "script_code": r#"from canx_sdk import Context, EcuNode, ReceivedFrame, on_message
+
+class ConnEcu(EcuNode):
+    @on_message()
+    async def on_rx(self, ctx: Context, frame: ReceivedFrame) -> None:
+        await ctx.sysvar.set("Guard::ConnRxCount", int(ctx.sysvar.get("Guard::ConnRxCount", 0)) + 1)
+"#
+            }))
+            .unwrap();
+        engine
+            .define_sysvar(json!({ "name": "Guard::DiscRxCount", "type": "int", "value": 0 }))
+            .unwrap();
+        engine
+            .define_sysvar(json!({ "name": "Guard::ConnRxCount", "type": "int", "value": 0 }))
+            .unwrap();
+
+        // 1. Start measurement: disconnected ecu_disc MUST NOT send or receive on bus_cc
+        engine.start_measurement().await.expect("start");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!engine.has_wildcard_py_listener.load(Ordering::Relaxed));
+
+        // Send a classic frame onto bus_cc -> only Connected_ECU receives it, Disconnected_ECU does NOT!
+        let mut cc_f = CanFrame::new_data("bus_cc", 0x101, vec![0x11, 0x22], false, false, "test");
+        cc_f.timestamp_us = engine.now_us();
+        engine.route_live_frame(cc_f, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(engine.sysvars.get("Guard::DiscRxCount"), Some(SysVarValue::Int(0)));
+        assert_eq!(engine.sysvars.get("Guard::ConnRxCount"), Some(SysVarValue::Int(1)));
+
+        // Direct route_live_frame with disconnected origin_node_id MUST be rejected!
+        let rogue = CanFrame::new_data("bus_cc", 0x321, vec![1, 2], false, false, "ecu_disc");
+        assert!(engine.route_live_frame(rogue, Some("ecu_disc")).await.is_err());
+
+        // Trace should contain ONLY the 1 valid 0x101 frame (never 0x321 from disconnected ECU!)
+        let page = engine.query_trace(&TraceQuery {
+            bus_ids: vec!["bus_cc".into()],
+            ..Default::default()
+        });
+        assert_eq!(page.total, 1);
+        assert_eq!(page.entries[0].frame.id, 0x101);
+
+        // 2. Disable Connected_ECU live via set_nodes_enabled -> no longer receives subsequent frames!
+        engine.set_nodes_enabled(&["ecu_conn".into()], false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut cc_f2 = CanFrame::new_data("bus_cc", 0x102, vec![0x33, 0x44], false, false, "test");
+        cc_f2.timestamp_us = engine.now_us();
+        engine.route_live_frame(cc_f2, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(engine.sysvars.get("Guard::ConnRxCount"), Some(SysVarValue::Int(1)));
+
+        // 3. R2 CAN 2.0 vs CAN FD Guard: sending FD frame on CAN 2.0 bus is blocked & logged as error!
+        let fd_f = CanFrame::new_fd_data("bus_cc", 0x6B2, vec![0xFD, 0x00], false, true, "test");
+        let fd_err = engine.route_live_frame(fd_f, None).await.unwrap_err();
+        assert!(fd_err.contains("CAN 2.0"));
+        assert!(engine
+            .recent_logs(20)
+            .iter()
+            .any(|l| l.level == "error" && l.message.contains("0x6B2") && l.message.contains("CAN 2.0")));
+        // Blocked FD frame must NOT enter Trace
+        assert_eq!(
+            engine
+                .query_trace(&TraceQuery {
+                    bus_ids: vec!["bus_cc".into()],
+                    ..Default::default()
+                })
+                .total,
+            2
+        );
+
+        // Also MCP send_frame blocks FD frame on CAN 2.0 bus!
+        let mcp = EngineMcpAdapter(engine.clone());
+        assert!(mcp
+            .send_frame("bus_cc", 0x6B2, vec![0xFD], true, true)
+            .is_err());
+
+        engine.stop_measurement().await.expect("stop");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_m3_disabled_automation_script_rejected_and_stopped() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_m3_auto_dis_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let engine = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        engine
+            .define_sysvar(json!({ "name": "AutoGuard::Ticks", "type": "int", "value": 0 }))
+            .unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "bus_auto",
+                "kind": "can_bus",
+                "name": "AutoBus",
+                "config": { "mode": "live", "bitrate": 500000 }
+            }))
+            .unwrap();
+        engine
+            .add_topology_node(json!({
+                "id": "tm_dis",
+                "kind": "automation_script",
+                "name": "Disabled_Test",
+                "connect_to_bus": "bus_auto",
+                "script_code": r#"from canx_sdk import TestContext, TestSuite
+
+suite = TestSuite("Disabled_Test")
+
+@suite.testcase("Long Loop", id="tc_loop")
+async def tc_loop(ctx: TestContext) -> None:
+    for i in range(40):
+        await ctx.sysvar.set("AutoGuard::Ticks", i + 1)
+        await ctx.sleep_ms(50)
+"#
+            }))
+            .unwrap();
+
+        engine.start_measurement().await.expect("start");
+
+        // 1. Disabled AutomationScript MUST be rejected on launch
+        engine.set_nodes_enabled(&["tm_dis".into()], false).await.unwrap();
+        let err = engine
+            .start_automation_suite("tm_dis", None, None)
+            .await
+            .expect_err("disabled automation script must be rejected");
+        assert!(err.contains("已停用"));
+
+        // 2. Enable, start running, wait until loop begins, then disable mid-run -> active suite stops immediately
+        engine.set_nodes_enabled(&["tm_dis".into()], true).await.unwrap();
+        let _run_id = engine
+            .start_automation_suite("tm_dis", None, None)
+            .await
+            .expect("enabled automation script starts");
+        for _ in 0..40 {
+            if matches!(engine.sysvars.get("AutoGuard::Ticks"), Some(SysVarValue::Int(n)) if n >= 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(engine.active_run_by_node.read().contains_key("tm_dis"));
+
+        engine.set_nodes_enabled(&["tm_dis".into()], false).await.unwrap();
+        assert!(!engine.active_run_by_node.read().contains_key("tm_dis"));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let ticks_at_stop = engine.sysvars.get("AutoGuard::Ticks");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            engine.sysvars.get("AutoGuard::Ticks"),
+            ticks_at_stop,
+            "Stopped test suite must not continue mutating SysVars after disable"
+        );
+
+        // 3. Re-enable, start running, wait until loop advances, then delete node mid-run -> active suite stops immediately
+        engine.set_nodes_enabled(&["tm_dis".into()], true).await.unwrap();
+        let _run_id2 = engine
+            .start_automation_suite("tm_dis", None, None)
+            .await
+            .expect("re-enabled automation script starts");
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        engine.remove_node("tm_dis").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let ticks_at_del = engine.sysvars.get("AutoGuard::Ticks");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            engine.sysvars.get("AutoGuard::Ticks"),
+            ticks_at_del,
+            "Deleted test suite must not continue mutating SysVars after removal"
+        );
+
+        engine.stop_measurement().await.expect("stop");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

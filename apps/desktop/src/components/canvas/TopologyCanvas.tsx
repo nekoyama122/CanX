@@ -36,6 +36,8 @@ import {
   LayoutGrid,
   ListTree,
   Play,
+  Power,
+  PowerOff,
   Radio,
   Sparkles,
   Trash2,
@@ -46,6 +48,10 @@ import type { CanxProject, TopologyNode } from "../../types/canx";
 
 const DEFAULT_BUS_LENGTH = 680;
 const BUS_RAIL_HEIGHT = 54;
+
+function isTopoNodeEnabled(node: TopologyNode): boolean {
+  return (node.config as { enabled?: boolean }).enabled !== false;
+}
 
 type CanxFlowData = {
   topo: TopologyNode;
@@ -480,6 +486,7 @@ const CanBusRailNode: React.FC<NodeProps> = React.memo(({ id, data, selected, po
 
   if (topo.kind !== "can_bus") return null;
   const isLive = topo.config.mode === "live";
+  const isEnabled = isTopoNodeEnabled(topo);
 
   const startResize = (side: "left" | "right", e: React.PointerEvent) => {
     e.stopPropagation();
@@ -518,7 +525,9 @@ const CanBusRailNode: React.FC<NodeProps> = React.memo(({ id, data, selected, po
 
   return (
     <div
-      className={`canx-bus-rail ${isLive ? "live" : "replay"} ${selected ? "selected" : ""}`}
+      className={`canx-bus-rail ${isLive ? "live" : "replay"} ${selected ? "selected" : ""} ${
+        !isEnabled ? "canx-bus-disabled" : ""
+      }`}
       style={{ width: length }}
       onDoubleClick={(e) => {
         e.stopPropagation();
@@ -586,6 +595,7 @@ const CanBusRailNode: React.FC<NodeProps> = React.memo(({ id, data, selected, po
         <span className={`pill ${isLive ? "pill-blue" : "pill-amber"}`}>
           {isLive ? "LIVE" : "REPLAY"}
         </span>
+        {!isEnabled && <span className="pill pill-disabled">已停用</span>}
         <span style={{ color: "var(--text-secondary)", fontWeight: 500, fontSize: 11 }}>
           {(topo.config.bitrate / 1000).toFixed(0)}k
           {topo.config.is_fd ? `/${(topo.config.data_bitrate / 1_000_000).toFixed(0)}M FD` : ""} ·{" "}
@@ -601,6 +611,7 @@ const CanBusRailNode: React.FC<NodeProps> = React.memo(({ id, data, selected, po
  */
 const CanxModuleNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
   const { topo, running, onDoubleClick, onRunAuto } = data as unknown as CanxFlowData;
+  const isEnabled = isTopoNodeEnabled(topo);
 
   const meta = (() => {
     switch (topo.kind) {
@@ -653,12 +664,12 @@ const CanxModuleNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
 
   return (
     <div
-      className={`canx-node ${selected ? "selected" : ""}`}
+      className={`canx-node ${selected ? "selected" : ""} ${!isEnabled ? "canx-node-disabled" : ""}`}
       onDoubleClick={(e) => {
         e.stopPropagation();
         onDoubleClick(topo);
       }}
-      title="双击打开独立窗口 / IDE；拖线到总线任意位置自动连接；右键可删除"
+      title="双击打开独立窗口 / IDE；拖线到总线任意位置自动连接；Space 停用/启用；右键菜单"
     >
       <Handle id="top" type="source" position={Position.Top} />
       <Handle id="bottom" type="source" position={Position.Bottom} />
@@ -672,7 +683,10 @@ const CanxModuleNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
             {topo.name}
           </span>
         </div>
-        <span className={`pill ${meta.badgeCls}`}>{meta.badge}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          {!isEnabled && <span className="pill pill-disabled">已停用</span>}
+          <span className={`pill ${meta.badgeCls}`}>{meta.badge}</span>
+        </div>
       </div>
 
       <div className="canx-node-body">
@@ -721,11 +735,15 @@ const CanxModuleNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
               <span
                 style={{
                   fontSize: 11,
-                  color: running && topo.config.enabled ? "#188038" : "var(--text-muted)",
+                  color: !isEnabled
+                    ? "var(--text-muted)"
+                    : running
+                    ? "#188038"
+                    : "var(--text-muted)",
                   fontWeight: 500,
                 }}
               >
-                ● {running && topo.config.enabled ? "运行中" : "空闲"}
+                ● {!isEnabled ? "已停用" : running ? "运行中" : "空闲"}
               </span>
               <div style={{ display: "flex", gap: 4 }}>
                 {topo.kind === "automation_script" && (
@@ -825,6 +843,7 @@ const CustomModuleFlowNode: React.FC<NodeProps> = React.memo(({ id, data, select
   }, [id, portSig, updateNodeInternals]);
 
   if (topo.kind !== "custom_module") return null;
+  const isEnabled = isTopoNodeEnabled(topo);
 
   const leftPorts = ports.filter((p) => p.side === "left");
   const rightPorts = ports.filter((p) => p.side === "right");
@@ -882,7 +901,9 @@ const CustomModuleFlowNode: React.FC<NodeProps> = React.memo(({ id, data, select
 
   return (
     <div
-      className={`canx-node canx-custom-node ${selected ? "selected" : ""}`}
+      className={`canx-node canx-custom-node ${selected ? "selected" : ""} ${
+        !isEnabled ? "canx-node-disabled" : ""
+      }`}
       style={{ minWidth: minW }}
       onDoubleClick={(e) => {
         e.stopPropagation();
@@ -931,9 +952,12 @@ const CustomModuleFlowNode: React.FC<NodeProps> = React.memo(({ id, data, select
             {topo.name}
           </span>
         </div>
-        <span className={`pill ${topo.config.ui_mode === "html" ? "pill-purple" : "pill-blue"}`}>
-          Custom
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          {!isEnabled && <span className="pill pill-disabled">已停用</span>}
+          <span className={`pill ${topo.config.ui_mode === "html" ? "pill-purple" : "pill-blue"}`}>
+            Custom
+          </span>
+        </div>
       </div>
 
       {/* Main Port Matrix (Left / Right) or Empty Hint */}
@@ -1009,14 +1033,16 @@ const CustomModuleFlowNode: React.FC<NodeProps> = React.memo(({ id, data, select
           <span
             style={{
               color:
-                topo.config.enable_python && running
+                isEnabled && topo.config.enable_python && running
                   ? "#188038"
                   : "var(--text-muted)",
               fontWeight: 500,
             }}
           >
             ●{" "}
-            {topo.config.enable_python
+            {!isEnabled
+              ? "已停用"
+              : topo.config.enable_python
               ? running
                 ? "运行中"
                 : "空闲"
@@ -1218,14 +1244,16 @@ function computeAutoLayout(project: CanxProject): CanxProject {
 const TopologyCanvasInner: React.FC = () => {
   const project = useCanxStore((s) => s.project);
   const measurementState = useCanxStore((s) => s.measurementState);
-  const selectedNodeId = useCanxStore((s) => s.selectedNodeId);
+  const selectedNodeIds = useCanxStore((s) => s.selectedNodeIds);
   const selectNode = useCanxStore((s) => s.selectNode);
+  const selectNodes = useCanxStore((s) => s.selectNodes);
   const openNodeWindow = useCanxStore((s) => s.openNodeWindow);
-  const moveNode = useCanxStore((s) => s.moveNode);
+  const moveNodes = useCanxStore((s) => s.moveNodes);
+  const setNodesEnabled = useCanxStore((s) => s.setNodesEnabled);
   const resizeBus = useCanxStore((s) => s.resizeBus);
   const applyAutoLayout = useCanxStore((s) => s.applyAutoLayout);
   const updateEdgeTap = useCanxStore((s) => s.updateEdgeTap);
-  const deleteNode = useCanxStore((s) => s.deleteNode);
+  const deleteNodes = useCanxStore((s) => s.deleteNodes);
   const connectNodes = useCanxStore((s) => s.connectNodes);
   const disconnectEdge = useCanxStore((s) => s.disconnectEdge);
   const runAutomationNode = useCanxStore((s) => s.runAutomationNode);
@@ -1234,6 +1262,8 @@ const TopologyCanvasInner: React.FC = () => {
   const [rfNodes, setRfNodes] = useState<Node[]>([]);
   const rfNodesRef = useRef<Node[]>([]);
   rfNodesRef.current = rfNodes;
+  const selectedNodeIdsRef = useRef<string[]>(selectedNodeIds);
+  selectedNodeIdsRef.current = selectedNodeIds;
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [ctxMenuPos, setCtxMenuPos] = useState<{ left: number; top: number } | null>(null);
@@ -1274,6 +1304,28 @@ const TopologyCanvasInner: React.FC = () => {
       ) {
         return;
       }
+
+      if (e.code === "Space" || e.key === " ") {
+        e.preventDefault();
+        if (e.repeat) return;
+        const rfSelectedIds = rfNodesRef.current.filter((n) => n.selected).map((n) => n.id);
+        const targetIds =
+          selectedNodeIdsRef.current.length > 0 ? selectedNodeIdsRef.current : rfSelectedIds;
+        if (targetIds.length > 0 && project) {
+          const targetIdSet = new Set(targetIds);
+          const targetNodes = project.nodes.filter((n) => targetIdSet.has(n.id));
+          if (targetNodes.length > 0) {
+            const anyEnabled = targetNodes.some((n) => isTopoNodeEnabled(n));
+            void setNodesEnabled(
+              targetNodes.map((n) => n.id),
+              !anyEnabled
+            );
+            setCtxMenu(null);
+          }
+        }
+        return;
+      }
+
       if (e.key !== "Delete" && e.key !== "Backspace") {
         return;
       }
@@ -1284,18 +1336,18 @@ const TopologyCanvasInner: React.FC = () => {
         setCtxMenu(null);
         return;
       }
-      const selectedIds = rfNodesRef.current.filter((n) => n.selected).map((n) => n.id);
-      const toDelete = selectedIds.length > 0 ? selectedIds : selectedNodeId ? [selectedNodeId] : [];
+      const rfSelectedIds = rfNodesRef.current.filter((n) => n.selected).map((n) => n.id);
+      const toDelete =
+        selectedNodeIdsRef.current.length > 0 ? selectedNodeIdsRef.current : rfSelectedIds;
       if (toDelete.length > 0) {
         e.preventDefault();
-        toDelete.forEach((id) => deleteNode(id));
-        selectNode(null);
+        void deleteNodes(toDelete);
         setCtxMenu(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedEdgeId, selectedNodeId, disconnectEdge, deleteNode, selectNode]);
+  }, [project, selectedEdgeId, disconnectEdge, deleteNodes, setNodesEnabled]);
 
   const handleBusResizePreview = useCallback((busId: string, x: number, length: number) => {
     setRfNodes((prev) =>
@@ -1322,6 +1374,7 @@ const TopologyCanvasInner: React.FC = () => {
   useEffect(() => {
     if (!project) return;
     const nextRunning = measurementState === "running";
+    const selectedIdSet = new Set(selectedNodeIds);
     setRfNodes((prev) => {
       const prevMap = new Map(prev.map((n) => [n.id, n]));
       let anyChanged = prev.length !== project.nodes.length;
@@ -1335,7 +1388,7 @@ const TopologyCanvasInner: React.FC = () => {
             : n.kind === "custom_module"
             ? "customModule"
             : "canxModule";
-        const nextSelected = n.id === selectedNodeId;
+        const nextSelected = selectedIdSet.has(n.id);
         const nextBusLength =
           n.kind === "can_bus" ? n.config.length ?? DEFAULT_BUS_LENGTH : undefined;
 
@@ -1386,7 +1439,7 @@ const TopologyCanvasInner: React.FC = () => {
   }, [
     project,
     measurementState,
-    selectedNodeId,
+    selectedNodeIds,
     openNodeWindow,
     runAutomationNode,
     handleBusResizePreview,
@@ -1491,29 +1544,28 @@ const TopologyCanvasInner: React.FC = () => {
     });
   }, [project, measurementState, selectedEdgeId, handleTapCommit]);
 
-  const onNodesChange = useCallback(
-    (changes: NodeChange[]) => {
-      for (const ch of changes) {
-        if (ch.type === "position") {
-          if (ch.dragging) draggingNodeIdsRef.current.add(ch.id);
-          else draggingNodeIdsRef.current.delete(ch.id);
-        }
-        if (ch.type === "select" && ch.selected) {
-          selectNode(ch.id);
-          setSelectedEdgeId(null);
+  const onNodesChange = useCallback((changes: NodeChange[]) => {
+    for (const ch of changes) {
+      if (ch.type === "position") {
+        if (ch.dragging) draggingNodeIdsRef.current.add(ch.id);
+        else draggingNodeIdsRef.current.delete(ch.id);
+      }
+    }
+    setRfNodes((nds) => applyNodeChanges(changes, nds));
+  }, []);
+
+  const beginDragNodes = useCallback(
+    (draggedNodes: Node[]) => {
+      const draggedIds = new Set<string>();
+      for (const dn of draggedNodes) {
+        draggingNodeIdsRef.current.add(dn.id);
+        if (dn.type !== "canBusRail") {
+          draggedIds.add(dn.id);
         }
       }
-      setRfNodes((nds) => applyNodeChanges(changes, nds));
-    },
-    [selectNode]
-  );
-
-  const onNodeDragStart = useCallback(
-    (_: unknown, node: Node) => {
-      draggingNodeIdsRef.current.add(node.id);
-      if (!project || node.type === "canBusRail") return;
+      if (!project || draggedIds.size === 0) return;
       for (const e of project.edges) {
-        if ((e.source === node.id || e.target === node.id) && e.bus_tap_ratio != null) {
+        if ((draggedIds.has(e.source) || draggedIds.has(e.target)) && e.bus_tap_ratio != null) {
           updateEdgeTap(e.id, null);
         }
       }
@@ -1521,12 +1573,83 @@ const TopologyCanvasInner: React.FC = () => {
     [project, updateEdgeTap]
   );
 
-  const onNodeDragStop = useCallback(
-    (_: unknown, node: Node) => {
-      draggingNodeIdsRef.current.delete(node.id);
-      moveNode(node.id, Math.round(node.position.x), Math.round(node.position.y));
+  const commitMovedNodes = useCallback(
+    (draggedNodes: Node[]) => {
+      const moveMap = new Map<string, { id: string; x: number; y: number }>();
+      for (const dn of draggedNodes) {
+        draggingNodeIdsRef.current.delete(dn.id);
+        moveMap.set(dn.id, {
+          id: dn.id,
+          x: Math.round(dn.position.x),
+          y: Math.round(dn.position.y),
+        });
+      }
+
+      if (project) {
+        const projPosMap = new Map(project.nodes.map((n) => [n.id, n.position]));
+        for (const rfn of rfNodesRef.current) {
+          draggingNodeIdsRef.current.delete(rfn.id);
+          if (moveMap.has(rfn.id)) continue;
+          const orig = projPosMap.get(rfn.id);
+          const rx = Math.round(rfn.position.x);
+          const ry = Math.round(rfn.position.y);
+          if (rfn.selected && orig && (orig.x !== rx || orig.y !== ry)) {
+            moveMap.set(rfn.id, { id: rfn.id, x: rx, y: ry });
+          }
+        }
+      }
+
+      if (moveMap.size > 0) {
+        void moveNodes(Array.from(moveMap.values()));
+      }
     },
-    [moveNode]
+    [project, moveNodes]
+  );
+
+  const onNodeDragStart = useCallback(
+    (_: unknown, node: Node, nodes?: Node[]) => {
+      beginDragNodes(nodes && nodes.length > 0 ? nodes : [node]);
+    },
+    [beginDragNodes]
+  );
+
+  const onNodeDragStop = useCallback(
+    (_: unknown, node: Node, nodes?: Node[]) => {
+      commitMovedNodes(nodes && nodes.length > 0 ? nodes : [node]);
+    },
+    [commitMovedNodes]
+  );
+
+  const onSelectionDragStart = useCallback(
+    (_: unknown, nodes: Node[]) => {
+      beginDragNodes(nodes);
+    },
+    [beginDragNodes]
+  );
+
+  const onSelectionDragStop = useCallback(
+    (_: unknown, nodes: Node[]) => {
+      commitMovedNodes(nodes);
+    },
+    [commitMovedNodes]
+  );
+
+  const onSelectionChange = useCallback(
+    ({ nodes: selNodes, edges: selEdges }: { nodes: Node[]; edges: Edge[] }) => {
+      const nextIds = selNodes.map((n) => n.id);
+      const prevIds = selectedNodeIdsRef.current;
+      const sameNodes =
+        nextIds.length === prevIds.length && nextIds.every((id, idx) => id === prevIds[idx]);
+      if (!sameNodes) {
+        selectNodes(nextIds);
+      }
+      if (selEdges.length > 0 && nextIds.length === 0) {
+        setSelectedEdgeId(selEdges[0].id);
+      } else if (selEdges.length === 0) {
+        setSelectedEdgeId((cur) => (cur !== null ? null : cur));
+      }
+    },
+    [selectNodes]
   );
 
   const onConnect = useCallback(
@@ -1616,22 +1739,30 @@ const TopologyCanvasInner: React.FC = () => {
           edgeTypes={edgeTypes}
           connectionMode={ConnectionMode.Loose}
           connectionRadius={44}
+          panActivationKeyCode={null}
+          multiSelectionKeyCode={["Meta", "Control"]}
+          selectionKeyCode="Shift"
           onNodesChange={onNodesChange}
           onNodeDragStart={onNodeDragStart}
           onNodeDragStop={onNodeDragStop}
+          onSelectionDragStart={onSelectionDragStart}
+          onSelectionDragStop={onSelectionDragStop}
+          onSelectionChange={onSelectionChange}
           onConnect={onConnect}
           onConnectEnd={onConnectEnd}
-          onNodeClick={(_, node) => {
-            selectNode(node.id);
-            setSelectedEdgeId(null);
+          onNodeClick={(ev, node) => {
+            if (!ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+              selectNode(node.id);
+              setSelectedEdgeId(null);
+            }
           }}
           onEdgeClick={(_, edge) => {
             setSelectedEdgeId(edge.id);
-            selectNode(null);
+            selectNodes([]);
           }}
           onPaneClick={() => {
             setSelectedEdgeId(null);
-            selectNode(null);
+            selectNodes([]);
             setCtxMenu(null);
           }}
           onEdgeContextMenu={(ev, edge) => {
@@ -1649,13 +1780,18 @@ const TopologyCanvasInner: React.FC = () => {
             ev.preventDefault();
             const topo = (node.data as unknown as CanxFlowData)?.topo;
             if (!topo) return;
-            selectNode(node.id);
+            const inMultiSelection = selectedNodeIdsRef.current.includes(node.id);
+            if (!inMultiSelection) {
+              selectNode(node.id);
+              setSelectedEdgeId(null);
+            }
+            const activeCount = inMultiSelection ? selectedNodeIdsRef.current.length : 1;
             setCtxMenu({
               x: ev.clientX,
               y: ev.clientY,
               type: "node",
               id: node.id,
-              label: topo.name,
+              label: activeCount > 1 ? `已选中 ${activeCount} 个模组` : topo.name,
               node: topo,
             });
           }}
@@ -1713,9 +1849,9 @@ const TopologyCanvasInner: React.FC = () => {
         <div className="canvas-hint-strip">
           <span
             className="canvas-hint-text"
-            title="拖线至总线任意位置自动吸附 · 拖动总线两端调整长度 · 双击打开独立窗口 · 选中模块或连线按 Del 或右键删除"
+            title="拖线至总线任意位置自动吸附 · Ctrl+点击/Shift+框选多选拖动 · Space 停用/启用 · 双击打开独立窗口 · Del 或右键删除"
           >
-            拖线至总线任意位置自动吸附 · 拖动总线两端调整长度 · 双击打开独立窗口 · 选中模块或连线按 <b>Del</b> 或右键删除
+            拖线至总线任意位置自动吸附 · <b>Ctrl+点击 / Shift+框选</b>多选拖动 · 按 <b>Space</b> 停用/启用 · 双击打开独立窗口 · <b>Del</b> 或右键删除
           </span>
           <button
             type="button"
@@ -1729,62 +1865,92 @@ const TopologyCanvasInner: React.FC = () => {
       )}
 
       {/* Viewport-Clamped Right-Click Context Menu */}
-      {ctxMenu && (
-        <div
-          ref={ctxMenuRef}
-          className="context-menu"
-          style={{
-            left: ctxMenuPos?.left ?? Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 200)),
-            top: ctxMenuPos?.top ?? Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 120)),
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
+      {ctxMenu && (() => {
+        const targetIds =
+          ctxMenu.type === "node"
+            ? selectedNodeIds.includes(ctxMenu.id) && selectedNodeIds.length > 1
+              ? selectedNodeIds
+              : [ctxMenu.id]
+            : [];
+        const targetIdSet = new Set(targetIds);
+        const targetNodes =
+          ctxMenu.type === "node" && project
+            ? project.nodes.filter((n) => targetIdSet.has(n.id))
+            : ctxMenu.node
+            ? [ctxMenu.node]
+            : [];
+        const anyEnabled = targetNodes.some((n) => isTopoNodeEnabled(n));
+
+        return (
           <div
+            ref={ctxMenuRef}
+            className="context-menu"
             style={{
-              padding: "4px 10px 6px",
-              fontSize: 11,
-              color: "var(--text-muted)",
-              borderBottom: "1px solid var(--border)",
-              marginBottom: 4,
+              left: ctxMenuPos?.left ?? Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 200)),
+              top: ctxMenuPos?.top ?? Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 120)),
             }}
+            onClick={(e) => e.stopPropagation()}
           >
-            {ctxMenu.label}
-          </div>
-          {ctxMenu.type === "edge" ? (
-            <button
-              className="context-menu-item danger"
-              onClick={() => {
-                disconnectEdge(ctxMenu.id);
-                setSelectedEdgeId(null);
-                setCtxMenu(null);
+            <div
+              style={{
+                padding: "4px 10px 6px",
+                fontSize: 11,
+                color: "var(--text-muted)",
+                borderBottom: "1px solid var(--border)",
+                marginBottom: 4,
               }}
             >
-              <Trash2 size={13} /> 删除连线 (Delete)
-            </button>
-          ) : (
-            <>
-              <button
-                className="context-menu-item"
-                onClick={() => {
-                  if (ctxMenu.node) openNodeWindow(ctxMenu.node);
-                  setCtxMenu(null);
-                }}
-              >
-                <ExternalLink size={13} /> 打开独立窗口 / IDE
-              </button>
+              {ctxMenu.label}
+            </div>
+            {ctxMenu.type === "edge" ? (
               <button
                 className="context-menu-item danger"
                 onClick={() => {
-                  deleteNode(ctxMenu.id);
+                  disconnectEdge(ctxMenu.id);
+                  setSelectedEdgeId(null);
                   setCtxMenu(null);
                 }}
               >
-                <Trash2 size={13} /> 删除模块 (Delete)
+                <Trash2 size={13} /> 删除连线 (Delete)
               </button>
-            </>
-          )}
-        </div>
-      )}
+            ) : (
+              <>
+                {targetIds.length <= 1 && (
+                  <button
+                    className="context-menu-item"
+                    onClick={() => {
+                      if (ctxMenu.node) openNodeWindow(ctxMenu.node);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <ExternalLink size={13} /> 打开独立窗口 / IDE
+                  </button>
+                )}
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    void setNodesEnabled(targetIds, !anyEnabled);
+                    setCtxMenu(null);
+                  }}
+                >
+                  {anyEnabled ? <PowerOff size={13} /> : <Power size={13} />}
+                  {anyEnabled ? "停用模组 (Space)" : "启用模组 (Space)"}
+                </button>
+                <button
+                  className="context-menu-item danger"
+                  onClick={() => {
+                    void deleteNodes(targetIds);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Trash2 size={13} />{" "}
+                  {targetIds.length > 1 ? `删除 ${targetIds.length} 个模组 (Del)` : "删除模组 (Del)"}
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };

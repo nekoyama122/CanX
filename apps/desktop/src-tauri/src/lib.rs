@@ -16,7 +16,8 @@ use canx_hal::{ChannelRuntimeStats, DetectedDevice, HardwareScanResult};
 use canx_mcp::start_mcp_server;
 use canx_storage::{FixedTraceRow, ScopeSeriesWindow, TracePage, TraceQuery, TraceStatRow};
 use engine::{
-    load_recent_projects_file, AutomationResult, CanxEngine, EngineMcpAdapter, RecentProjectEntry,
+    load_recent_projects_file, AutomationResult, CanxEngine, EngineMcpAdapter, NodeMoveInput,
+    RecentProjectEntry,
 };
 use pty::{PtyManager, PtySessionInfo, SharedPtyManager};
 use serde_json::{json, Value};
@@ -25,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::broadcast::error::RecvError;
 
 struct AppState {
@@ -50,9 +51,44 @@ fn sanitize_window_label(raw: &str) -> String {
     s
 }
 
+fn close_windows_for_node_ids(app: &AppHandle, node_ids: &[String]) {
+    if node_ids.is_empty() {
+        return;
+    }
+    let mut exact_labels: Vec<String> = Vec::new();
+    let mut prefixes: Vec<String> = Vec::new();
+    for id in node_ids {
+        let san = sanitize_window_label(id);
+        for prefix in [
+            "win_channel_",
+            "win_bus_",
+            "win_trace_",
+            "win_scope_",
+            "win_replay_",
+            "win_test_",
+            "win_custom_",
+            "win_xcp_cfg_",
+            "win_xcp_panel_",
+        ] {
+            exact_labels.push(format!("{}{}", prefix, san));
+        }
+        prefixes.push(format!("win_xcp_picker_{}_", san));
+        prefixes.push(format!("win_dbc_{}_", san));
+    }
+
+    for (label, win) in app.webview_windows() {
+        if exact_labels.iter().any(|l| l == &label)
+            || prefixes.iter().any(|p| label.starts_with(p))
+        {
+            let _ = win.close();
+        }
+    }
+}
+
 #[tauri::command]
 async fn open_module_window(
     app: AppHandle,
+    state: State<'_, AppState>,
     label: String,
     title: String,
     query: String,
@@ -73,13 +109,78 @@ async fn open_module_window(
         format!("index.html?{}", query.trim_start_matches('?'))
     };
 
-    WebviewWindowBuilder::new(&app, &safe_label, WebviewUrl::App(PathBuf::from(url_str)))
-        .title(&title)
-        .inner_size(width.unwrap_or(920.0), height.unwrap_or(620.0))
-        .min_inner_size(520.0, 360.0)
-        .resizable(true)
+    let win_key = format!("window::{}", safe_label);
+    let saved_geom = state.engine.get_module_ui_state(&win_key);
+    let saved_w = saved_geom
+        .get("width")
+        .and_then(|v| v.as_f64())
+        .filter(|&w| (240.0..=8192.0).contains(&w));
+    let saved_h = saved_geom
+        .get("height")
+        .and_then(|v| v.as_f64())
+        .filter(|&h| (180.0..=8192.0).contains(&h));
+    let saved_pos = match (
+        saved_geom.get("x").and_then(|v| v.as_f64()),
+        saved_geom.get("y").and_then(|v| v.as_f64()),
+    ) {
+        (Some(x), Some(y)) if x > -10000.0 && y > -10000.0 && x < 16384.0 && y < 16384.0 => {
+            Some((x, y))
+        }
+        _ => None,
+    };
+
+    let mut builder =
+        WebviewWindowBuilder::new(&app, &safe_label, WebviewUrl::App(PathBuf::from(url_str)))
+            .title(&title)
+            .inner_size(
+                saved_w.unwrap_or_else(|| width.unwrap_or(920.0)),
+                saved_h.unwrap_or_else(|| height.unwrap_or(620.0)),
+            )
+            .min_inner_size(520.0, 360.0)
+            .resizable(true);
+
+    if let Some((x, y)) = saved_pos {
+        builder = builder.position(x, y);
+    }
+
+    let win = builder
         .build()
         .map_err(|e| format!("Failed to open window '{}': {}", title, e))?;
+
+    let win_for_ev = win.clone();
+    let eng_for_ev = state.engine.clone();
+    win.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::CloseRequested { .. }
+        ) {
+            if win_for_ev.is_minimized().unwrap_or(false) {
+                return;
+            }
+            let Ok(pos) = win_for_ev.outer_position() else {
+                return;
+            };
+            let Ok(size) = win_for_ev.inner_size() else {
+                return;
+            };
+            let scale = win_for_ev.scale_factor().unwrap_or(1.0).max(0.5);
+            let x = (pos.x as f64 / scale).round() as i32;
+            let y = (pos.y as f64 / scale).round() as i32;
+            let w = (size.width as f64 / scale).round() as u32;
+            let h = (size.height as f64 / scale).round() as u32;
+            if x <= -10000 || y <= -10000 || w < 240 || h < 180 {
+                return;
+            }
+            let eng = eng_for_ev.clone();
+            let key = win_key.clone();
+            tauri::async_runtime::spawn(async move {
+                eng.set_module_ui_state(
+                    &key,
+                    json!({ "x": x, "y": y, "width": w, "height": h }),
+                );
+            });
+        }
+    });
 
     Ok(())
 }
@@ -88,7 +189,7 @@ async fn open_module_window(
 fn get_workspace_info(state: State<AppState>) -> Value {
     json!({
         "project_root": state.engine.project_root.read().to_string_lossy(),
-        "project": state.engine.project.read().clone(),
+        "project": state.engine.project_snapshot(),
         "dirty": state.engine.is_dirty(),
         "recent_projects": state.engine.list_recent_projects(),
         "state": *state.engine.state.read(),
@@ -176,8 +277,25 @@ fn upsert_node(state: State<AppState>, node: TopologyNode) -> Result<CanxProject
 }
 
 #[tauri::command]
-fn delete_node(state: State<AppState>, node_id: String) -> Result<CanxProject, String> {
-    state.engine.remove_node(&node_id)
+async fn delete_node(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<CanxProject, String> {
+    let proj = state.engine.remove_node(&node_id).await?;
+    close_windows_for_node_ids(&app, &[node_id]);
+    Ok(proj)
+}
+
+#[tauri::command]
+async fn delete_nodes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_ids: Vec<String>,
+) -> Result<CanxProject, String> {
+    let proj = state.engine.remove_nodes(&node_ids).await?;
+    close_windows_for_node_ids(&app, &node_ids);
+    Ok(proj)
 }
 
 #[tauri::command]
@@ -201,6 +319,36 @@ fn move_node(
     let proj = state.engine.move_node(&node_id, x, y)?;
     let _ = app.emit("project-updated", &proj);
     Ok(proj)
+}
+
+#[tauri::command]
+fn move_nodes(state: State<AppState>, moves: Vec<NodeMoveInput>) -> Result<(), String> {
+    state.engine.move_nodes(&moves)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_nodes_enabled(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.engine.set_nodes_enabled(&ids, enabled).await
+}
+
+#[tauri::command]
+async fn get_module_ui_state(state: State<'_, AppState>, key: String) -> Result<Value, String> {
+    Ok(state.engine.get_module_ui_state(&key))
+}
+
+#[tauri::command]
+async fn set_module_ui_state(
+    state: State<'_, AppState>,
+    key: String,
+    ui_state: Value,
+) -> Result<(), String> {
+    state.engine.set_module_ui_state(&key, ui_state);
+    Ok(())
 }
 
 #[tauri::command]
@@ -696,6 +844,18 @@ async fn xcp_load_a2l(
     let eng = state.engine.clone();
     let apply = apply_xcp_params.unwrap_or(true);
     tokio::task::spawn_blocking(move || eng.xcp_load_a2l(&node_id, &path, apply))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xcp_select_a2l_variant(
+    state: State<'_, AppState>,
+    node_id: String,
+    variant_index: usize,
+) -> Result<XcpSessionStatus, String> {
+    let eng = state.engine.clone();
+    tokio::task::spawn_blocking(move || eng.xcp_select_a2l_variant(&node_id, variant_index))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1293,9 +1453,14 @@ pub fn run() {
             import_project_asset,
             upsert_node,
             delete_node,
+            delete_nodes,
             connect_nodes,
             disconnect_edge,
             move_node,
+            move_nodes,
+            set_nodes_enabled,
+            get_module_ui_state,
+            set_module_ui_state,
             resize_bus,
             update_edge_tap,
             start_measurement,
@@ -1350,6 +1515,7 @@ pub fn run() {
             pty_resize,
             pty_close,
             xcp_load_a2l,
+            xcp_select_a2l_variant,
             xcp_load_hex,
             xcp_save_hex,
             xcp_inspect_seedkey_dll,

@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
+import { useModuleUiState } from "../../utils/useModuleUiState";
+import { matchesWildcardTargets } from "../../utils/wildcardSearch";
 import type {
   DbcDetailMessage,
   DbcDetailResponse,
@@ -238,7 +240,39 @@ function escapeCsvCell(v: unknown): string {
   return s;
 }
 
+interface DbcViewerUiState {
+  hexMode: boolean;
+  search: string;
+  treeWidth: number;
+  expanded: Record<string, boolean>;
+  selection: TreeSelection | null;
+  selectedRowKey: string | null;
+  showBitLayout: boolean;
+  showInspector: boolean;
+  bottomHeight: number;
+  sortCol: string;
+  sortDir: SortDir;
+}
+
+const DEFAULT_DBC_UI_STATE: DbcViewerUiState = {
+  hexMode: true,
+  search: "",
+  treeWidth: 265,
+  expanded: {
+    network_nodes: true,
+    messages: false,
+  },
+  selection: null,
+  selectedRowKey: null,
+  showBitLayout: false,
+  showInspector: false,
+  bottomHeight: 210,
+  sortCol: "",
+  sortDir: "asc",
+};
+
 export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }) => {
+  const project = useCanxStore((s) => s.project);
   const pushToast = useCanxStore((s) => s.pushToast);
 
   const [activeDbcPath, setActiveDbcPath] = useState<string>(dbcPath ?? "");
@@ -246,24 +280,60 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Classic CANdb++ UI state
-  const [hexMode, setHexMode] = useState(true);
-  const [search, setSearch] = useState("");
-  const [treeWidth, setTreeWidth] = useState(265);
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({
-    network_nodes: true,
-    messages: false,
-  });
-  const [selection, setSelection] = useState<TreeSelection>({ kind: "messages" });
-  const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
-  const [showBitLayout, setShowBitLayout] = useState(false);
-  const [showInspector, setShowInspector] = useState(false);
-  const [bottomHeight, setBottomHeight] = useState(210);
-  const [openMenu, setOpenMenu] = useState<"file" | "view" | "options" | null>(null);
+  const uiKey = `dbc::${busId || "none"}::${activeDbcPath || "all"}`;
+  const [uiState, setUiState, { loaded: uiLoaded }] = useModuleUiState<DbcViewerUiState>(
+    uiKey,
+    DEFAULT_DBC_UI_STATE
+  );
 
-  // Table sorting
-  const [sortCol, setSortCol] = useState<string>("");
-  const [sortDir, setSortDir] = useState<SortDir>("asc");
+  const {
+    hexMode,
+    search,
+    treeWidth,
+    expanded,
+    selection,
+    selectedRowKey,
+    showBitLayout,
+    showInspector,
+    bottomHeight,
+    sortCol,
+    sortDir,
+  } = uiState;
+
+  const setUiField = useCallback(
+    <K extends keyof DbcViewerUiState>(
+      field: K,
+      valOrFn: DbcViewerUiState[K] | ((prev: DbcViewerUiState[K]) => DbcViewerUiState[K])
+    ) => {
+      setUiState((prev) => {
+        const nextVal =
+          typeof valOrFn === "function"
+            ? (valOrFn as (p: DbcViewerUiState[K]) => DbcViewerUiState[K])(prev[field])
+            : valOrFn;
+        if (Object.is(prev[field], nextVal)) return prev;
+        return { ...prev, [field]: nextVal };
+      });
+    },
+    [setUiState]
+  );
+
+  const setHexMode = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("hexMode", v), [setUiField]);
+  const setSearch = useCallback((v: string) => setUiField("search", v), [setUiField]);
+  const setTreeWidth = useCallback((v: number) => setUiField("treeWidth", v), [setUiField]);
+  const setExpanded = useCallback(
+    (v: Record<string, boolean> | ((p: Record<string, boolean>) => Record<string, boolean>)) =>
+      setUiField("expanded", v),
+    [setUiField]
+  );
+  const setSelection = useCallback((v: TreeSelection) => setUiField("selection", v), [setUiField]);
+  const setSelectedRowKey = useCallback((v: string | null) => setUiField("selectedRowKey", v), [setUiField]);
+  const setShowBitLayout = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("showBitLayout", v), [setUiField]);
+  const setShowInspector = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("showInspector", v), [setUiField]);
+  const setBottomHeight = useCallback((v: number) => setUiField("bottomHeight", v), [setUiField]);
+  const setSortCol = useCallback((v: string) => setUiField("sortCol", v), [setUiField]);
+  const setSortDir = useCallback((v: SortDir | ((p: SortDir) => SortDir)) => setUiField("sortDir", v), [setUiField]);
+
+  const [openMenu, setOpenMenu] = useState<"file" | "view" | "options" | null>(null);
 
   // Column widths (resizable)
   const [colWidths, setColWidths] = useState<Record<string, number>>({
@@ -327,6 +397,43 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
     setTableScrollTop(0);
   }, [selection, search, sortCol, sortDir]);
 
+  const applySmartDefaultSelection = useCallback(
+    (res: DbcDetailResponse) => {
+      const nodeList = computeAllNodes(res);
+      for (const nodeName of nodeList) {
+        const txMsgs = res.messages.filter(
+          (m) => m.transmitter === nodeName || m.transmitters.includes(nodeName)
+        );
+        if (txMsgs.length > 0) {
+          setUiState((prev) => ({
+            ...prev,
+            expanded: {
+              network_nodes: true,
+              [`node:${nodeName}`]: true,
+              [`node_tx:${nodeName}`]: true,
+            },
+            selection: { kind: "node_tx_msg", node: nodeName, msgId: txMsgs[0].id },
+          }));
+          return;
+        }
+      }
+      if (res.messages.length > 0) {
+        setUiState((prev) => ({
+          ...prev,
+          expanded: { network_nodes: true, messages: true },
+          selection: { kind: "message", msgId: res.messages[0].id },
+        }));
+      } else {
+        setUiState((prev) => ({
+          ...prev,
+          expanded: { network_nodes: true },
+          selection: { kind: "networks" },
+        }));
+      }
+    },
+    [setUiState]
+  );
+
   const loadDbc = useCallback(
     async (targetPath: string, resetSelection = false) => {
       setLoading(true);
@@ -339,35 +446,8 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
         const titleTarget = res.resolved_path || res.file_name || res.bus_name || "Database";
         document.title = `CanX DBC Viewer - ${titleTarget} - [Overall View]`;
 
-        if (!initializedRef.current || resetSelection) {
-          initializedRef.current = true;
-          // Auto-expand first node with Tx messages & select its first message (just like IMG_7057.HEIC)
-          const nodeList = computeAllNodes(res);
-          let chosen = false;
-          for (const nodeName of nodeList) {
-            const txMsgs = res.messages.filter(
-              (m) => m.transmitter === nodeName || m.transmitters.includes(nodeName)
-            );
-            if (txMsgs.length > 0) {
-              setExpanded({
-                network_nodes: true,
-                [`node:${nodeName}`]: true,
-                [`node_tx:${nodeName}`]: true,
-              });
-              setSelection({ kind: "node_tx_msg", node: nodeName, msgId: txMsgs[0].id });
-              chosen = true;
-              break;
-            }
-          }
-          if (!chosen) {
-            if (res.messages.length > 0) {
-              setExpanded({ network_nodes: true, messages: true });
-              setSelection({ kind: "message", msgId: res.messages[0].id });
-            } else {
-              setExpanded({ network_nodes: true });
-              setSelection({ kind: "networks" });
-            }
-          }
+        if (resetSelection) {
+          applySmartDefaultSelection(res);
         }
       } catch (e) {
         setError(String(e));
@@ -375,12 +455,24 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
         setLoading(false);
       }
     },
-    [busId]
+    [busId, applySmartDefaultSelection]
   );
+
+  useEffect(() => {
+    initializedRef.current = false;
+  }, [uiKey]);
 
   useEffect(() => {
     loadDbc(activeDbcPath, false);
   }, [activeDbcPath, loadDbc]);
+
+  // Once UI state has hydrated, apply smart default selection only if no saved selection existed
+  useEffect(() => {
+    if (!uiLoaded || !data || selection !== null) return;
+    if (initializedRef.current) return;
+    initializedRef.current = true;
+    applySmartDefaultSelection(data);
+  }, [uiLoaded, data, selection, applySmartDefaultSelection]);
 
   // Derived network model: nodes, Tx/Rx messages, Mapped Tx/Rx signals
   const model = useMemo(() => {
@@ -534,11 +626,11 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
     }
   };
 
-  const q = search.trim().toLowerCase();
+  const q = search.trim();
 
   // Compute active table kind & rows based on tree selection
   const activeView = useMemo(() => {
-    if (!data) return { kind: "empty" as const, statusPath: "No DBC loaded" };
+    if (!data || !selection) return { kind: "empty" as const, statusPath: "No DBC loaded" };
 
     switch (selection.kind) {
       case "networks":
@@ -550,7 +642,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
       case "ecus":
       case "network_nodes": {
         const rows = model.nodes
-          .filter((n) => !q || n.toLowerCase().includes(q) || (data.node_comments[n] ?? "").toLowerCase().includes(q))
+          .filter((n) => !q || matchesWildcardTargets([n, data.node_comments[n] ?? ""], q))
           .map((n) => ({
             name: n,
             txMsgs: model.txMsgsByNode.get(n)?.length ?? 0,
@@ -572,10 +664,10 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
         const combined = [...tx, ...rx].filter(
           ({ msg }) =>
             !q ||
-            msg.name.toLowerCase().includes(q) ||
-            msg.id_hex.toLowerCase().includes(q) ||
-            String(msg.id).includes(q) ||
-            msg.comment.toLowerCase().includes(q)
+            matchesWildcardTargets(
+              [msg.name, msg.id_hex, String(msg.id), formatCanId(msg.id, msg.is_extended, hexMode), msg.comment],
+              q
+            )
         );
         return {
           kind: "messages" as const,
@@ -591,9 +683,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
           .filter(
             (m) =>
               !q ||
-              m.name.toLowerCase().includes(q) ||
-              m.id_hex.toLowerCase().includes(q) ||
-              String(m.id).includes(q)
+              matchesWildcardTargets([m.name, m.id_hex, String(m.id), formatCanId(m.id, m.is_extended, hexMode)], q)
           )
           .map((m) => ({ msg: m, dir: "Tx" as const }));
         return {
@@ -610,9 +700,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
           .filter(
             (m) =>
               !q ||
-              m.name.toLowerCase().includes(q) ||
-              m.id_hex.toLowerCase().includes(q) ||
-              String(m.id).includes(q)
+              matchesWildcardTargets([m.name, m.id_hex, String(m.id), formatCanId(m.id, m.is_extended, hexMode)], q)
           )
           .map((m) => ({ msg: m, dir: "Rx" as const }));
         return {
@@ -629,11 +717,17 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
           .filter(
             (m) =>
               !q ||
-              m.name.toLowerCase().includes(q) ||
-              m.id_hex.toLowerCase().includes(q) ||
-              String(m.id).includes(q) ||
-              m.transmitter.toLowerCase().includes(q) ||
-              m.signals.some((s) => s.name.toLowerCase().includes(q))
+              matchesWildcardTargets(
+                [
+                  m.name,
+                  m.id_hex,
+                  String(m.id),
+                  formatCanId(m.id, m.is_extended, hexMode),
+                  m.transmitter,
+                  ...m.signals.map((s) => s.name),
+                ],
+                q
+              )
           )
           .map((m) => ({ msg: m, dir: undefined }));
         return {
@@ -647,7 +741,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
       case "node_tx_msg": {
         const msg = model.messagesById.get(selection.msgId);
         const rows: SignalRow[] = (msg?.signals ?? [])
-          .filter((s) => matchSignalFilter(s, msg!, q))
+          .filter((s) => matchSignalFilter(s, msg!, q, hexMode))
           .map((s) => ({ key: `${msg!.id}:${s.name}`, message: msg!, signal: s }));
         return {
           kind: "signals" as const,
@@ -661,7 +755,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
         const msg = model.messagesById.get(selection.msgId);
         const rows: SignalRow[] = (msg?.signals ?? [])
           .filter((s) => s.receivers.includes(selection.node))
-          .filter((s) => matchSignalFilter(s, msg!, q))
+          .filter((s) => matchSignalFilter(s, msg!, q, hexMode))
           .map((s) => ({ key: `${msg!.id}:${s.name}`, message: msg!, signal: s }));
         return {
           kind: "signals" as const,
@@ -673,7 +767,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
       case "node_tx_sigs": {
         const rows = (model.txSigsByNode.get(selection.node) ?? []).filter((r) =>
-          matchSignalFilter(r.signal, r.message, q)
+          matchSignalFilter(r.signal, r.message, q, hexMode)
         );
         return {
           kind: "signals" as const,
@@ -685,7 +779,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
       case "node_rx_sigs": {
         const rows = (model.rxSigsByNode.get(selection.node) ?? []).filter((r) =>
-          matchSignalFilter(r.signal, r.message, q)
+          matchSignalFilter(r.signal, r.message, q, hexMode)
         );
         return {
           kind: "signals" as const,
@@ -698,7 +792,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
       case "message": {
         const msg = model.messagesById.get(selection.msgId);
         const rows: SignalRow[] = (msg?.signals ?? [])
-          .filter((s) => matchSignalFilter(s, msg!, q))
+          .filter((s) => matchSignalFilter(s, msg!, q, hexMode))
           .map((s) => ({ key: `${msg!.id}:${s.name}`, message: msg!, signal: s }));
         return {
           kind: "signals" as const,
@@ -709,7 +803,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
       }
 
       case "signals": {
-        const rows = model.allSignals.filter((r) => matchSignalFilter(r.signal, r.message, q));
+        const rows = model.allSignals.filter((r) => matchSignalFilter(r.signal, r.message, q, hexMode));
         return {
           kind: "signals" as const,
           activeMessage: null,
@@ -922,7 +1016,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
   );
 
   const isSelectedTree = (target: TreeSelection): boolean => {
-    if (selection.kind !== target.kind) return false;
+    if (!selection || selection.kind !== target.kind) return false;
     switch (selection.kind) {
       case "node":
       case "node_tx_msgs":
@@ -978,6 +1072,16 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
     : 0;
 
   const showBottomDrawer = showBitLayout || showInspector;
+
+  const busMissing =
+    Boolean(project && busId && !project.nodes.some((n) => n.id === busId && n.kind === "can_bus"));
+  if (busMissing && !data) {
+    return (
+      <div className="empty-state">
+        未找到对应的 CAN 总线模块（可能已被删除）。
+      </div>
+    );
+  }
 
   return (
     <div
@@ -1189,8 +1293,8 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                 value={activeDbcPath}
                 onChange={(e) => {
                   const next = e.target.value;
+                  initializedRef.current = false;
                   setActiveDbcPath(next);
-                  loadDbc(next, true);
                 }}
                 title="切换当前总线挂载的 DBC 文件"
               >
@@ -1680,7 +1784,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                           {q ? (
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                               <span>当前视图下未找到匹配 "{search}" 的信号</span>
-                              {selection.kind !== "signals" && (
+                              {selection?.kind !== "signals" && (
                                 <button
                                   className="btn btn-sm"
                                   onClick={() => setSelection({ kind: "signals" })}
@@ -2206,16 +2310,26 @@ function computeAllNodes(data: DbcDetailResponse): string[] {
   return ordered;
 }
 
-function matchSignalFilter(sig: DbcDetailSignal, msg: DbcDetailMessage, q: string): boolean {
+function matchSignalFilter(
+  sig: DbcDetailSignal,
+  msg: DbcDetailMessage,
+  q: string,
+  hexMode: boolean
+): boolean {
   if (!q) return true;
-  return (
-    sig.name.toLowerCase().includes(q) ||
-    msg.name.toLowerCase().includes(q) ||
-    msg.id_hex.toLowerCase().includes(q) ||
-    String(msg.id).includes(q) ||
-    sig.unit.toLowerCase().includes(q) ||
-    sig.comment.toLowerCase().includes(q) ||
-    sig.receivers.some((r) => r.toLowerCase().includes(q)) ||
-    Object.values(sig.value_table).some((v) => v.toLowerCase().includes(q))
+  return matchesWildcardTargets(
+    [
+      sig.name,
+      msg.name,
+      `${msg.name}.${sig.name}`,
+      msg.id_hex,
+      String(msg.id),
+      formatCanId(msg.id, msg.is_extended, hexMode),
+      sig.unit,
+      sig.comment,
+      ...sig.receivers,
+      ...Object.values(sig.value_table),
+    ],
+    q
   );
 }

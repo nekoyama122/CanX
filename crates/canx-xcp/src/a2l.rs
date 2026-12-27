@@ -438,6 +438,40 @@ pub struct DaqEventChannel {
     pub period_ms: f64,
 }
 
+/// Decode a 32-bit ASAM XCP CAN ID word into `(masked_id, is_extended, is_fd_flag)`.
+///
+/// ASAM MCD-2 MC / XCP on CAN encodes:
+/// - Bit 31 (`0x8000_0000`): Extended 29-bit CAN ID flag
+/// - Bit 30 (`0x4000_0000`): CAN-FD CAN ID flag
+/// - Bits 28..0 (`0x1FFF_FFFF`): Arbitration CAN ID
+pub fn decode_a2l_can_id(raw: u32) -> (u32, bool, bool) {
+    let is_extended = (raw & 0x8000_0000) != 0;
+    let is_fd_flag = (raw & 0x4000_0000) != 0;
+    let id = raw & 0x1FFF_FFFF;
+    (id, is_extended, is_fd_flag)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct XcpCanVariant {
+    pub index: usize,
+    pub name: String,
+    pub is_fd: bool,
+    pub brs: bool,
+    pub master_can_id: u32,
+    pub master_is_extended: bool,
+    pub slave_can_id: u32,
+    pub slave_is_extended: bool,
+    pub broadcast_can_id: Option<u32>,
+    pub max_cto: u8,
+    pub max_dto: u16,
+    pub max_dlc: Option<u8>,
+    pub max_dlc_required: bool,
+    pub baudrate_hz: Option<u32>,
+    pub sample_point_pct: Option<f64>,
+    pub data_baudrate_hz: Option<u32>,
+    pub data_sample_point_pct: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct A2lXcpParams {
     pub master_can_id: Option<u32>,
@@ -445,12 +479,41 @@ pub struct A2lXcpParams {
     pub broadcast_can_id: Option<u32>,
     pub is_extended: bool,
     pub is_fd: bool,
+    #[serde(default)]
+    pub brs: bool,
     pub max_dlc_required: bool,
     pub max_cto: Option<u8>,
     pub max_dto: Option<u8>,
     pub byte_order: Option<XcpByteOrder>,
     pub addr_granularity: Option<u8>,
     pub events: Vec<DaqEventChannel>,
+    #[serde(default)]
+    pub variant_name: Option<String>,
+}
+
+impl A2lXcpParams {
+    pub fn from_variant(
+        v: &XcpCanVariant,
+        byte_order: Option<XcpByteOrder>,
+        addr_granularity: Option<u8>,
+        events: Vec<DaqEventChannel>,
+    ) -> Self {
+        Self {
+            master_can_id: Some(v.master_can_id),
+            slave_can_id: Some(v.slave_can_id),
+            broadcast_can_id: v.broadcast_can_id,
+            is_extended: v.master_is_extended || v.slave_is_extended,
+            is_fd: v.is_fd,
+            brs: v.brs,
+            max_dlc_required: v.max_dlc_required,
+            max_cto: Some(v.max_cto),
+            max_dto: Some(v.max_dto.min(255) as u8),
+            byte_order,
+            addr_granularity,
+            events,
+            variant_name: Some(v.name.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -514,7 +577,24 @@ pub struct A2lSummary {
     pub axis_pts_count: usize,
     pub memory_segments: Vec<MemorySegment>,
     pub xcp_params: Option<A2lXcpParams>,
+    #[serde(default)]
+    pub can_variants: Vec<XcpCanVariant>,
     pub groups: Vec<String>,
+}
+
+impl A2lSummary {
+    /// Return a cloned `A2lSummary` with `xcp_params` populated deterministically from `can_variants[variant_index]`.
+    pub fn with_selected_variant(&self, variant_index: usize) -> Option<Self> {
+        let v = self.can_variants.get(variant_index)?;
+        let mut next = self.clone();
+        let (bo, ag, events) = self
+            .xcp_params
+            .as_ref()
+            .map(|p| (p.byte_order, p.addr_granularity, p.events.clone()))
+            .unwrap_or((Some(self.byte_order), None, Vec::new()));
+        next.xcp_params = Some(A2lXcpParams::from_variant(v, bo, ag, events));
+        Some(next)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -531,6 +611,7 @@ pub struct A2lDatabase {
     pub record_layouts: HashMap<String, RecordLayout>,
     pub memory_segments: Vec<MemorySegment>,
     pub xcp_params: Option<A2lXcpParams>,
+    pub can_variants: Vec<XcpCanVariant>,
     pub measurement_order: Vec<String>,
     pub characteristic_order: Vec<String>,
     pub groups: Vec<String>,
@@ -561,6 +642,13 @@ impl A2lDatabase {
             compu_vtab_ranges: HashMap::new(),
             pending_compu_refs: Vec::new(),
             group_members: Vec::new(),
+            raw_can_blocks: Vec::new(),
+            legacy_direct_can: None,
+            parent_xcp_max_cto: None,
+            parent_xcp_max_dto: None,
+            parent_xcp_byte_order: None,
+            parent_xcp_addr_granularity: None,
+            parent_xcp_events: Vec::new(),
         };
         parser.parse_root();
         parser.finalize();
@@ -568,6 +656,24 @@ impl A2lDatabase {
     }
 
     pub fn summary(&self) -> A2lSummary {
+        self.summary_for_variant(0)
+    }
+
+    pub fn summary_for_variant(&self, variant_index: usize) -> A2lSummary {
+        let xcp_params = if let Some(v) = self
+            .can_variants
+            .get(variant_index)
+            .or_else(|| self.can_variants.first())
+        {
+            let (bo, ag, events) = self
+                .xcp_params
+                .as_ref()
+                .map(|p| (p.byte_order, p.addr_granularity, p.events.clone()))
+                .unwrap_or((Some(self.default_byte_order), None, Vec::new()));
+            Some(A2lXcpParams::from_variant(v, bo, ag, events))
+        } else {
+            self.xcp_params.clone()
+        };
         A2lSummary {
             source_path: self.source_path.clone(),
             project_name: self.project_name.clone(),
@@ -578,7 +684,8 @@ impl A2lDatabase {
             characteristic_count: self.characteristics.len(),
             axis_pts_count: self.axis_pts.len(),
             memory_segments: self.memory_segments.clone(),
-            xcp_params: self.xcp_params.clone(),
+            xcp_params,
+            can_variants: self.can_variants.clone(),
             groups: self.groups.clone(),
         }
     }
@@ -592,10 +699,21 @@ impl A2lDatabase {
         limit: usize,
     ) -> (usize, Vec<A2lSymbolSummary>) {
         let trimmed = query.trim();
-        let tokens: Vec<(&[u8], bool)> = trimmed
+        let tokens: Vec<(Vec<u8>, bool)> = trimmed
             .split_whitespace()
             .filter(|s| !s.is_empty())
-            .map(|s| (s.as_bytes(), s.contains('*') || s.contains('?')))
+            .map(|s| {
+                let is_glob = s.contains('*') || s.contains('?');
+                let mut pat = s.as_bytes().to_vec();
+                if is_glob && pat.starts_with(b"*") && !pat.ends_with(b"*") {
+                    pat.push(b'*');
+                }
+                (pat, is_glob)
+            })
+            .collect();
+        let token_refs: Vec<(&[u8], bool)> = tokens
+            .iter()
+            .map(|(p, g)| (p.as_slice(), *g))
             .collect();
         let include_meas = kind_filter.map(|k| k == "all" || k == "measurement").unwrap_or(true);
         let include_char = kind_filter.map(|k| k == "all" || k == "characteristic").unwrap_or(true);
@@ -611,7 +729,7 @@ impl A2lDatabase {
                         continue;
                     }
                 }
-                if !tokens.is_empty() && !matches_symbol_tokens(&tokens, &m.name, &m.description) {
+                if !token_refs.is_empty() && !matches_symbol_tokens(&token_refs, &m.name, &m.description) {
                     continue;
                 }
                 if total >= offset && matched.len() < limit {
@@ -648,7 +766,7 @@ impl A2lDatabase {
                         continue;
                     }
                 }
-                if !tokens.is_empty() && !matches_symbol_tokens(&tokens, &c.name, &c.description) {
+                if !token_refs.is_empty() && !matches_symbol_tokens(&token_refs, &c.name, &c.description) {
                     continue;
                 }
                 if total >= offset && matched.len() < limit {
@@ -1451,6 +1569,23 @@ fn parse_f64_tok(s: &str) -> Option<f64> {
     }
 }
 
+#[derive(Default)]
+struct RawCanBlock {
+    name: Option<String>,
+    master_raw: Option<u32>,
+    slave_raw: Option<u32>,
+    broadcast_raw: Option<u32>,
+    max_dlc_required: bool,
+    has_can_fd_block: bool,
+    max_dlc: Option<u8>,
+    local_max_cto: Option<u8>,
+    local_max_dto: Option<u16>,
+    baudrate_hz: Option<u32>,
+    sample_point_pct: Option<f64>,
+    data_baudrate_hz: Option<u32>,
+    data_sample_point_pct: Option<f64>,
+}
+
 struct A2lParser {
     tokens: Vec<Tok>,
     pos: usize,
@@ -1460,6 +1595,13 @@ struct A2lParser {
     compu_vtab_ranges: HashMap<String, (Vec<(f64, f64, String)>, Option<String>)>,
     pending_compu_refs: Vec<(String, String)>,
     group_members: Vec<(String, Vec<String>, Vec<String>)>,
+    raw_can_blocks: Vec<RawCanBlock>,
+    legacy_direct_can: Option<RawCanBlock>,
+    parent_xcp_max_cto: Option<u8>,
+    parent_xcp_max_dto: Option<u16>,
+    parent_xcp_byte_order: Option<XcpByteOrder>,
+    parent_xcp_addr_granularity: Option<u8>,
+    parent_xcp_events: Vec<DaqEventChannel>,
 }
 
 impl A2lParser {
@@ -1620,82 +1762,98 @@ impl A2lParser {
             self.skip_block("IF_DATA");
             return;
         }
-        let mut params = self.db.xcp_params.take().unwrap_or_default();
+        if proto.eq_ignore_ascii_case("XCP_ON_CAN") {
+            let block = self.parse_xcp_on_can_block("IF_DATA");
+            if block.master_raw.is_some() || block.slave_raw.is_some() || block.name.is_some() {
+                self.raw_can_blocks.push(block);
+            }
+            return;
+        }
+
+        let mut direct = RawCanBlock::default();
+        let mut saw_direct_can = false;
+
         while self.pos < self.tokens.len() && !self.is_end_of("IF_DATA") {
             let tok = self.next_tok().unwrap_or_default();
             match tok.to_ascii_uppercase().as_str() {
                 "CAN_ID_MASTER" => {
                     if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
-                        if (v & 0x8000_0000) != 0 {
-                            params.is_extended = true;
-                            params.master_can_id = Some(v & 0x1FFF_FFFF);
-                        } else {
-                            params.master_can_id = Some(v);
-                        }
+                        direct.master_raw = Some(v);
+                        saw_direct_can = true;
                     }
                 }
                 "CAN_ID_SLAVE" => {
                     if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
-                        if (v & 0x8000_0000) != 0 {
-                            params.is_extended = true;
-                            params.slave_can_id = Some(v & 0x1FFF_FFFF);
-                        } else {
-                            params.slave_can_id = Some(v);
-                        }
+                        direct.slave_raw = Some(v);
+                        saw_direct_can = true;
                     }
                 }
                 "CAN_ID_BROADCAST" => {
                     if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
-                        params.broadcast_can_id = Some(v & 0x1FFF_FFFF);
+                        direct.broadcast_raw = Some(v);
+                        saw_direct_can = true;
                     }
                 }
                 "MAX_DLC_REQUIRED" => {
-                    params.max_dlc_required = true;
+                    direct.max_dlc_required = true;
                 }
                 "CAN_FD" => {
-                    params.is_fd = true;
+                    direct.has_can_fd_block = true;
                 }
                 "MAX_CTO" => {
                     if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
-                        params.max_cto = Some(v.min(64) as u8);
+                        self.parent_xcp_max_cto = Some(v.min(64) as u8);
                     }
                 }
                 "MAX_DTO" => {
                     if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
-                        params.max_dto = Some(v.min(64) as u8);
+                        self.parent_xcp_max_dto = Some(v as u16);
                     }
                 }
-                "BYTE_ORDER_MSB_FIRST" => params.byte_order = Some(XcpByteOrder::Motorola),
-                "BYTE_ORDER_MSB_LAST" => params.byte_order = Some(XcpByteOrder::Intel),
-                "ADDRESS_GRANULARITY_BYTE" => params.addr_granularity = Some(1),
-                "ADDRESS_GRANULARITY_WORD" => params.addr_granularity = Some(2),
-                "ADDRESS_GRANULARITY_DWORD" => params.addr_granularity = Some(4),
+                "BYTE_ORDER_MSB_FIRST" => self.parent_xcp_byte_order = Some(XcpByteOrder::Motorola),
+                "BYTE_ORDER_MSB_LAST" => self.parent_xcp_byte_order = Some(XcpByteOrder::Intel),
+                "ADDRESS_GRANULARITY_BYTE" => self.parent_xcp_addr_granularity = Some(1),
+                "ADDRESS_GRANULARITY_WORD" => self.parent_xcp_addr_granularity = Some(2),
+                "ADDRESS_GRANULARITY_DWORD" => self.parent_xcp_addr_granularity = Some(4),
                 "/BEGIN" => {
                     if let Some(sub) = self.next_tok() {
-                        if sub.eq_ignore_ascii_case("EVENT") {
-                            if let Some(ev) = self.parse_xcp_event_block() {
-                                params.events.push(ev);
-                            }
-                        } else if sub.eq_ignore_ascii_case("PROTOCOL_LAYER") {
-                            // Protocol layer fields: version, T1..T7, MAX_CTO, MAX_DTO
-                            let mut nums = Vec::new();
-                            while self.pos < self.tokens.len() && !self.is_end_of("PROTOCOL_LAYER") {
-                                let t = self.next_tok().unwrap_or_default();
-                                if t.eq_ignore_ascii_case("BYTE_ORDER_MSB_FIRST") {
-                                    params.byte_order = Some(XcpByteOrder::Motorola);
-                                } else if t.eq_ignore_ascii_case("BYTE_ORDER_MSB_LAST") {
-                                    params.byte_order = Some(XcpByteOrder::Intel);
-                                } else if let Some(n) = parse_u32_tok(&t) {
-                                    nums.push(n);
+                        match sub.to_ascii_uppercase().as_str() {
+                            "EVENT" => {
+                                if let Some(ev) = self.parse_xcp_event_block() {
+                                    self.parent_xcp_events.push(ev);
                                 }
                             }
-                            if nums.len() >= 10 {
-                                params.max_cto = Some(nums[8].min(64) as u8);
-                                params.max_dto = Some(nums[9].min(64) as u8);
+                            "DAQ" => {
+                                self.parse_xcp_daq_block();
                             }
-                            self.consume_end("PROTOCOL_LAYER");
-                        } else if sub.eq_ignore_ascii_case("CAN_FD") {
-                            params.is_fd = true;
+                            "PROTOCOL_LAYER" => {
+                                let (cto, dto, bo, ag) = self.parse_protocol_layer_block();
+                                if let Some(v) = cto {
+                                    self.parent_xcp_max_cto = Some(v);
+                                }
+                                if let Some(v) = dto {
+                                    self.parent_xcp_max_dto = Some(v);
+                                }
+                                if let Some(b) = bo {
+                                    self.parent_xcp_byte_order = Some(b);
+                                }
+                                if let Some(a) = ag {
+                                    self.parent_xcp_addr_granularity = Some(a);
+                                }
+                            }
+                            "XCP_ON_CAN" => {
+                                let block = self.parse_xcp_on_can_block("XCP_ON_CAN");
+                                if block.master_raw.is_some()
+                                    || block.slave_raw.is_some()
+                                    || block.name.is_some()
+                                {
+                                    self.raw_can_blocks.push(block);
+                                }
+                            }
+                            // Explicitly skip non-CAN transports and sibling sub-blocks to forbid field bleeding
+                            _ => {
+                                self.skip_block(&sub);
+                            }
                         }
                     }
                 }
@@ -1703,7 +1861,169 @@ impl A2lParser {
             }
         }
         self.consume_end("IF_DATA");
-        self.db.xcp_params = Some(params);
+        if saw_direct_can {
+            self.legacy_direct_can = Some(direct);
+        }
+    }
+
+    fn parse_protocol_layer_block(&mut self) -> (Option<u8>, Option<u16>, Option<XcpByteOrder>, Option<u8>) {
+        // Protocol layer fields: version, T1..T7, MAX_CTO, MAX_DTO
+        let mut nums = Vec::new();
+        let mut bo = None;
+        let mut ag = None;
+        while self.pos < self.tokens.len() && !self.is_end_of("PROTOCOL_LAYER") {
+            let t = self.next_tok().unwrap_or_default();
+            if t.eq_ignore_ascii_case("/begin") {
+                if let Some(sub) = self.next_tok() {
+                    self.skip_block(&sub);
+                }
+            } else if t.eq_ignore_ascii_case("BYTE_ORDER_MSB_FIRST") {
+                bo = Some(XcpByteOrder::Motorola);
+            } else if t.eq_ignore_ascii_case("BYTE_ORDER_MSB_LAST") {
+                bo = Some(XcpByteOrder::Intel);
+            } else if t.eq_ignore_ascii_case("ADDRESS_GRANULARITY_BYTE") {
+                ag = Some(1);
+            } else if t.eq_ignore_ascii_case("ADDRESS_GRANULARITY_WORD") {
+                ag = Some(2);
+            } else if t.eq_ignore_ascii_case("ADDRESS_GRANULARITY_DWORD") {
+                ag = Some(4);
+            } else if let Some(n) = parse_u32_tok(&t) {
+                nums.push(n);
+            }
+        }
+        self.consume_end("PROTOCOL_LAYER");
+        let max_cto = nums.get(8).map(|&v| v.min(64) as u8);
+        let max_dto = nums.get(9).map(|&v| v as u16);
+        (max_cto, max_dto, bo, ag)
+    }
+
+    fn parse_xcp_daq_block(&mut self) {
+        while self.pos < self.tokens.len() && !self.is_end_of("DAQ") {
+            let tok = self.next_tok().unwrap_or_default();
+            if tok.eq_ignore_ascii_case("/begin") {
+                if let Some(sub) = self.next_tok() {
+                    if sub.eq_ignore_ascii_case("EVENT") {
+                        if let Some(ev) = self.parse_xcp_event_block() {
+                            self.parent_xcp_events.push(ev);
+                        }
+                    } else {
+                        self.skip_block(&sub);
+                    }
+                }
+            }
+        }
+        self.consume_end("DAQ");
+    }
+
+    fn parse_xcp_on_can_block(&mut self, end_tag: &str) -> RawCanBlock {
+        let mut blk = RawCanBlock::default();
+        while self.pos < self.tokens.len() && !self.is_end_of(end_tag) {
+            let tok = self.next_tok().unwrap_or_default();
+            match tok.to_ascii_uppercase().as_str() {
+                "TRANSPORT_LAYER_INSTANCE" => {
+                    if !self.is_end_of(end_tag) && self.peek() != Some("/begin") {
+                        blk.name = self.next_tok();
+                    }
+                }
+                "CAN_ID_MASTER" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
+                        blk.master_raw = Some(v);
+                    }
+                }
+                "CAN_ID_SLAVE" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
+                        blk.slave_raw = Some(v);
+                    }
+                }
+                "CAN_ID_BROADCAST" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
+                        blk.broadcast_raw = Some(v);
+                    }
+                }
+                "BAUDRATE" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
+                        blk.baudrate_hz = Some(v);
+                    }
+                }
+                "SAMPLE_POINT" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_f64_tok(&s)) {
+                        blk.sample_point_pct = Some(v);
+                    }
+                }
+                "MAX_DLC_REQUIRED" => {
+                    blk.max_dlc_required = true;
+                }
+                "CAN_FD" => {
+                    blk.has_can_fd_block = true;
+                }
+                "MAX_CTO" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
+                        blk.local_max_cto = Some(v.min(64) as u8);
+                    }
+                }
+                "MAX_DTO" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
+                        blk.local_max_dto = Some(v as u16);
+                    }
+                }
+                "/BEGIN" => {
+                    if let Some(sub) = self.next_tok() {
+                        match sub.to_ascii_uppercase().as_str() {
+                            "CAN_FD" => {
+                                blk.has_can_fd_block = true;
+                                self.parse_can_fd_subblock(&mut blk);
+                            }
+                            "PROTOCOL_LAYER" => {
+                                let (cto, dto, _, _) = self.parse_protocol_layer_block();
+                                if let Some(v) = cto {
+                                    blk.local_max_cto = Some(v);
+                                }
+                                if let Some(v) = dto {
+                                    blk.local_max_dto = Some(v);
+                                }
+                            }
+                            _ => self.skip_block(&sub),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.consume_end(end_tag);
+        blk
+    }
+
+    fn parse_can_fd_subblock(&mut self, blk: &mut RawCanBlock) {
+        while self.pos < self.tokens.len() && !self.is_end_of("CAN_FD") {
+            let tok = self.next_tok().unwrap_or_default();
+            match tok.to_ascii_uppercase().as_str() {
+                "MAX_DLC" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
+                        blk.max_dlc = Some(v.min(64) as u8);
+                    }
+                }
+                "CAN_FD_DATA_TRANSFER_BAUDRATE" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_u32_tok(&s)) {
+                        blk.data_baudrate_hz = Some(v);
+                    }
+                }
+                "SAMPLE_POINT" => {
+                    if let Some(v) = self.next_tok().and_then(|s| parse_f64_tok(&s)) {
+                        blk.data_sample_point_pct = Some(v);
+                    }
+                }
+                "MAX_DLC_REQUIRED" => {
+                    blk.max_dlc_required = true;
+                }
+                "/BEGIN" => {
+                    if let Some(sub) = self.next_tok() {
+                        self.skip_block(&sub);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.consume_end("CAN_FD");
     }
 
     fn parse_xcp_event_block(&mut self) -> Option<DaqEventChannel> {
@@ -2391,6 +2711,105 @@ impl A2lParser {
             }
         }
         self.db.groups = group_set.into_iter().collect();
+
+        // Build isolated XcpCanVariant list from each parsed XCP_ON_CAN block
+        let raw_blocks = if !self.raw_can_blocks.is_empty() {
+            std::mem::take(&mut self.raw_can_blocks)
+        } else if let Some(legacy) = self.legacy_direct_can.take() {
+            vec![legacy]
+        } else {
+            Vec::new()
+        };
+
+        let mut variants = Vec::with_capacity(raw_blocks.len());
+        for (idx, raw) in raw_blocks.into_iter().enumerate() {
+            let (master_can_id, master_is_extended, master_is_fd_flag) = raw
+                .master_raw
+                .map(decode_a2l_can_id)
+                .unwrap_or((0, false, false));
+            let (slave_can_id, slave_is_extended, slave_is_fd_flag) = raw
+                .slave_raw
+                .map(decode_a2l_can_id)
+                .unwrap_or((0, false, false));
+            let broadcast_can_id = raw.broadcast_raw.map(|v| decode_a2l_can_id(v).0);
+
+            let is_fd = raw.has_can_fd_block
+                || master_is_fd_flag
+                || slave_is_fd_flag
+                || raw.max_dlc.unwrap_or(8) > 8;
+
+            let brs = is_fd
+                && raw
+                    .data_baudrate_hz
+                    .map_or(true, |dbr| raw.baudrate_hz.map_or(true, |abr| dbr > abr));
+
+            let max_cto = raw
+                .local_max_cto
+                .or_else(|| if is_fd { raw.max_dlc.filter(|&d| d > 8) } else { None })
+                .or(self.parent_xcp_max_cto)
+                .unwrap_or(if is_fd { 64 } else { 8 })
+                .min(64);
+
+            let max_dto = raw
+                .local_max_dto
+                .or_else(|| {
+                    if is_fd {
+                        raw.max_dlc.filter(|&d| d > 8).map(|d| d as u16)
+                    } else {
+                        None
+                    }
+                })
+                .or(self.parent_xcp_max_dto)
+                .unwrap_or(if is_fd { 64 } else { 8 });
+
+            let name = raw
+                .name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("CAN #{} ({})", idx, if is_fd { "FD" } else { "Classic" }));
+
+            variants.push(XcpCanVariant {
+                index: idx,
+                name,
+                is_fd,
+                brs,
+                master_can_id,
+                master_is_extended,
+                slave_can_id,
+                slave_is_extended,
+                broadcast_can_id,
+                max_cto,
+                max_dto,
+                max_dlc: raw.max_dlc,
+                max_dlc_required: raw.max_dlc_required,
+                baudrate_hz: raw.baudrate_hz,
+                sample_point_pct: raw.sample_point_pct,
+                data_baudrate_hz: raw.data_baudrate_hz,
+                data_sample_point_pct: raw.data_sample_point_pct,
+            });
+        }
+
+        self.db.can_variants = variants;
+        if let Some(first) = self.db.can_variants.first() {
+            self.db.xcp_params = Some(A2lXcpParams::from_variant(
+                first,
+                self.parent_xcp_byte_order,
+                self.parent_xcp_addr_granularity,
+                std::mem::take(&mut self.parent_xcp_events),
+            ));
+        } else if !self.parent_xcp_events.is_empty()
+            || self.parent_xcp_max_cto.is_some()
+            || self.parent_xcp_byte_order.is_some()
+            || self.parent_xcp_addr_granularity.is_some()
+        {
+            self.db.xcp_params = Some(A2lXcpParams {
+                max_cto: self.parent_xcp_max_cto,
+                max_dto: self.parent_xcp_max_dto.map(|d| d.min(255) as u8),
+                byte_order: self.parent_xcp_byte_order,
+                addr_granularity: self.parent_xcp_addr_granularity,
+                events: std::mem::take(&mut self.parent_xcp_events),
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -2537,5 +2956,163 @@ ASAP2_VERSION 1 71
         let (n4, r4) = db.search_symbols("Gain_?", Some("characteristic"), None, 0, 10);
         assert_eq!(n4, 1);
         assert_eq!(r4[0].name, "Gain_C");
+
+        // Unified wildcard: leading `*aaaa` behaves identically to `*aaaa*`
+        let (n5, r5) = db.search_symbols("*Limit", Some("characteristic"), None, 0, 10);
+        let (n6, r6) = db.search_symbols("*Limit*", Some("characteristic"), None, 0, 10);
+        assert_eq!(n5, 1);
+        assert_eq!(n5, n6);
+        assert_eq!(r5[0].name, "TrqLimit_CUR");
+        assert_eq!(r6[0].name, "TrqLimit_CUR");
+    }
+
+    #[test]
+    fn test_decode_a2l_can_id_flags() {
+        assert_eq!(decode_a2l_can_id(0x0000_06B0), (0x6B0, false, false));
+        assert_eq!(decode_a2l_can_id(0x4000_06B2), (0x6B2, false, true));
+        assert_eq!(decode_a2l_can_id(0x8000_06B2), (0x6B2, true, false));
+        assert_eq!(decode_a2l_can_id(0xC000_06B2), (0x6B2, true, true));
+    }
+
+    #[test]
+    fn test_multi_variant_xcp_on_can_and_non_can_isolation() {
+        const MULTI_VARIANT_A2L: &str = r#"
+ASAP2_VERSION 1 71
+/begin PROJECT MultiXcp "Multi-Variant XCP Demo"
+  /begin MODULE ECU_CORE "Core"
+    /begin MOD_COMMON ""
+      BYTE_ORDER MSB_LAST
+    /end MOD_COMMON
+    /begin IF_DATA XCP
+      /begin PROTOCOL_LAYER
+        0x0100 0x07D0 0x2710 0x00 0x00 0x00 0x00 0x00
+        0x08 0x08
+        BYTE_ORDER_MSB_LAST
+        ADDRESS_GRANULARITY_BYTE
+      /end PROTOCOL_LAYER
+      /begin PAG
+        0x01
+        /begin SEGMENT
+          0x00 0x02 0x00 0x00 0x00
+          MAX_CTO 0xFF
+        /end SEGMENT
+      /end PAG
+      /begin DAQ
+        /begin EVENT "10ms" "10ms" 0x00 DAQ 0xFF 0x0A 0x06 0x00 /end EVENT
+      /end DAQ
+      /begin XCP_ON_CAN
+        0x0100
+        CAN_ID_MASTER 0x6B0
+        CAN_ID_SLAVE 0x6B1
+        BAUDRATE 500000
+        SAMPLE_POINT 80
+        TRANSPORT_LAYER_INSTANCE "CAN1"
+      /end XCP_ON_CAN
+      /begin XCP_ON_CAN
+        0x0100
+        CAN_ID_MASTER 0x400006B2
+        CAN_ID_SLAVE 0x400006B3
+        BAUDRATE 500000
+        SAMPLE_POINT 80
+        TRANSPORT_LAYER_INSTANCE "CAN1_FD"
+        /begin CAN_FD
+          MAX_DLC 64
+          CAN_FD_DATA_TRANSFER_BAUDRATE 2000000
+          SAMPLE_POINT 75
+        /end CAN_FD
+      /end XCP_ON_CAN
+      /begin XCP_ON_CAN
+        0x0100
+        CAN_ID_MASTER 0x800006B4
+        CAN_ID_SLAVE 0x800006B5
+        BAUDRATE 500000
+        TRANSPORT_LAYER_INSTANCE "CAN_EXT"
+      /end XCP_ON_CAN
+      /begin XCP_ON_ETHERNET
+        0x0100
+        0x15B3
+        ADDRESS "192.168.0.10"
+        MAX_CTO 255
+        MAX_DTO 1400
+        CAN_ID_MASTER 0x999
+      /end XCP_ON_ETHERNET
+      /begin XCP_ON_USB
+        0x0100
+        0x1234
+        0x5678
+      /end XCP_ON_USB
+    /end IF_DATA
+    /begin MEASUREMENT spd "" UWORD NO_COMPU_METHOD 0 0 0 10000 ECU_ADDRESS 0x1000 /end MEASUREMENT
+  /end MODULE
+/end PROJECT
+"#;
+
+        let db = A2lDatabase::parse_str(MULTI_VARIANT_A2L).unwrap();
+        assert_eq!(db.can_variants.len(), 3);
+
+        // Variant 0: CAN1 Classic (0x6B0 / 0x6B1, is_extended=false, is_fd=false, max_cto=8)
+        let v0 = &db.can_variants[0];
+        assert_eq!(v0.index, 0);
+        assert_eq!(v0.name, "CAN1");
+        assert_eq!(v0.master_can_id, 0x6B0);
+        assert_eq!(v0.slave_can_id, 0x6B1);
+        assert!(!v0.master_is_extended);
+        assert!(!v0.slave_is_extended);
+        assert!(!v0.is_fd);
+        assert!(!v0.brs);
+        assert_eq!(v0.max_cto, 8);
+        assert_eq!(v0.max_dto, 8);
+        assert_eq!(v0.baudrate_hz, Some(500_000));
+        assert_eq!(v0.sample_point_pct, Some(80.0));
+
+        // Variant 1: CAN1_FD (0x400006B2/0x400006B3 -> 0x6B2/0x6B3, is_extended=false, is_fd=true, brs=true, max_cto=64)
+        let v1 = &db.can_variants[1];
+        assert_eq!(v1.index, 1);
+        assert_eq!(v1.name, "CAN1_FD");
+        assert_eq!(v1.master_can_id, 0x6B2);
+        assert_eq!(v1.slave_can_id, 0x6B3);
+        assert!(!v1.master_is_extended);
+        assert!(!v1.slave_is_extended);
+        assert!(v1.is_fd);
+        assert!(v1.brs);
+        assert_eq!(v1.max_cto, 64);
+        assert_eq!(v1.max_dto, 64);
+        assert_eq!(v1.max_dlc, Some(64));
+        assert_eq!(v1.data_baudrate_hz, Some(2_000_000));
+        assert_eq!(v1.data_sample_point_pct, Some(75.0));
+
+        // Variant 2: CAN_EXT (0x800006B4 -> 0x6B4, is_extended=true, is_fd=false)
+        let v2 = &db.can_variants[2];
+        assert_eq!(v2.name, "CAN_EXT");
+        assert_eq!(v2.master_can_id, 0x6B4);
+        assert_eq!(v2.slave_can_id, 0x6B5);
+        assert!(v2.master_is_extended);
+        assert!(v2.slave_is_extended);
+        assert!(!v2.is_fd);
+        assert_eq!(v2.max_cto, 8);
+
+        // Summary defaults deterministically to Variant 0 without cross-block mixing
+        let s0 = db.summary();
+        assert_eq!(s0.can_variants.len(), 3);
+        let xp0 = s0.xcp_params.as_ref().unwrap();
+        assert_eq!(xp0.master_can_id, Some(0x6B0));
+        assert_eq!(xp0.slave_can_id, Some(0x6B1));
+        assert!(!xp0.is_fd);
+        assert!(!xp0.is_extended);
+        assert_eq!(xp0.max_cto, Some(8));
+        assert_eq!(xp0.variant_name.as_deref(), Some("CAN1"));
+        assert_eq!(xp0.events.len(), 1);
+
+        // Selecting Variant 1 produces pure CAN1_FD params
+        let s1 = s0.with_selected_variant(1).unwrap();
+        let xp1 = s1.xcp_params.as_ref().unwrap();
+        assert_eq!(xp1.master_can_id, Some(0x6B2));
+        assert_eq!(xp1.slave_can_id, Some(0x6B3));
+        assert!(xp1.is_fd);
+        assert!(xp1.brs);
+        assert!(!xp1.is_extended);
+        assert_eq!(xp1.max_cto, Some(64));
+        assert_eq!(xp1.max_dto, Some(64));
+        assert_eq!(xp1.variant_name.as_deref(), Some("CAN1_FD"));
     }
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import {
   Braces,
   Check,
@@ -17,6 +17,8 @@ import {
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { SysVarDef, SysVarFieldDef, SysVarValue } from "../../types/canx";
+import { useModuleUiState } from "../../utils/useModuleUiState";
+import { matchesWildcardTargets } from "../../utils/wildcardSearch";
 
 type ScalarTypeTag = "float" | "int" | "bool" | "string";
 type VarTypeTag = ScalarTypeTag | "struct";
@@ -105,13 +107,49 @@ const emptyDraft = (defaultGroup = "General", defaultType: VarTypeTag = "float")
       : [],
 });
 
+interface SysVarUiState {
+  selectedGroup: string;
+  search: string;
+  expandedStructs: Record<string, boolean>;
+}
+
+const DEFAULT_SYSVAR_UI_STATE: SysVarUiState = {
+  selectedGroup: "__ALL__",
+  search: "",
+  expandedStructs: {},
+};
+
 export const SysVarPanel: React.FC = () => {
   const sysvars = useCanxStore((s) => s.sysvars);
   const pushToast = useCanxStore((s) => s.pushToast);
 
-  const [selectedGroup, setSelectedGroup] = useState<string>("__ALL__");
-  const [search, setSearch] = useState("");
-  const [expandedStructs, setExpandedStructs] = useState<Record<string, boolean>>({});
+  const [uiState, setUiState] = useModuleUiState<SysVarUiState>(
+    "panel::sysvar",
+    DEFAULT_SYSVAR_UI_STATE
+  );
+  const { selectedGroup, search, expandedStructs } = uiState;
+
+  const setSelectedGroup = useCallback(
+    (v: string) => setUiState((prev) => (prev.selectedGroup === v ? prev : { ...prev, selectedGroup: v })),
+    [setUiState]
+  );
+  const setSearch = useCallback(
+    (v: string) => setUiState((prev) => (prev.search === v ? prev : { ...prev, search: v })),
+    [setUiState]
+  );
+  const setExpandedStructs = useCallback(
+    (
+      v:
+        | Record<string, boolean>
+        | ((prev: Record<string, boolean>) => Record<string, boolean>)
+    ) =>
+      setUiState((prev) => ({
+        ...prev,
+        expandedStructs: typeof v === "function" ? v(prev.expandedStructs) : v,
+      })),
+    [setUiState]
+  );
+
   const [draft, setDraft] = useState<EditDraft | null>(null);
   const [newGroupInput, setNewGroupInput] = useState("");
   const [addingGroup, setAddingGroup] = useState(false);
@@ -126,17 +164,17 @@ export const SysVarPanel: React.FC = () => {
   }, [sysvars]);
 
   const filteredVars = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return sysvars.filter((sv) => {
       if (selectedGroup !== "__ALL__" && effectiveGroup(sv) !== selectedGroup) return false;
       if (!q) return true;
-      if (sv.name.toLowerCase().includes(q) || (sv.description ?? "").toLowerCase().includes(q)) {
-        return true;
-      }
+      const targets = [sv.name, sv.description ?? "", effectiveGroup(sv)];
       if (sv.value.type === "struct") {
-        return Object.keys(sv.value.value).some((k) => k.toLowerCase().includes(q));
+        for (const k of Object.keys(sv.value.value)) {
+          targets.push(k, `${sv.name}.${k}`);
+        }
       }
-      return false;
+      return matchesWildcardTargets(targets, q);
     });
   }, [sysvars, selectedGroup, search]);
 

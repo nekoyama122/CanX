@@ -29,6 +29,7 @@ export interface CanChannelNodeConfig {
 
 export interface CanBusConfig {
   mode: BusMode;
+  enabled?: boolean;
   is_fd: boolean;
   bitrate: number;
   data_bitrate: number;
@@ -51,6 +52,7 @@ export interface ScriptNodeConfig {
 }
 
 export interface TraceNodeConfig {
+  enabled?: boolean;
   max_entries: number;
   display_mode: "chronological" | "fixed";
   auto_record_path?: string | null;
@@ -65,6 +67,7 @@ export interface ScopeSignalBinding {
 }
 
 export interface ScopeNodeConfig {
+  enabled?: boolean;
   time_window_sec: number;
   signals: ScopeSignalBinding[];
   layout_mode?: "separate" | "overlay" | null;
@@ -161,6 +164,7 @@ export interface DbcDetailResponse {
 }
 
 export interface LogReplayConfig {
+  enabled?: boolean;
   log_path: string;
   speed: number;
   loop_playback: boolean;
@@ -217,6 +221,7 @@ export interface PanelWidget {
 }
 
 export interface CustomModuleConfig {
+  enabled?: boolean;
   module_dir: string;
   description: string;
   ui_mode: CustomUiMode;
@@ -276,6 +281,7 @@ export interface CanxProject {
   ide: IdeSettings;
   nodes: TopologyNode[];
   edges: TopologyEdge[];
+  module_ui_states?: Record<string, unknown>;
 }
 
 export interface RecentProjectEntry {
@@ -586,6 +592,7 @@ export interface XcpProtocolConfig {
   broadcast_can_id?: number | null;
   is_extended: boolean;
   is_fd: boolean;
+  brs?: boolean;
   max_dlc_required: boolean;
   max_cto: number;
   max_dto: number;
@@ -655,9 +662,12 @@ export interface XcpRecordingConfig {
 }
 
 export interface XcpMasterConfig {
+  enabled?: boolean;
   a2l_path: string;
   hex_path: string;
   seed_key_dll_path: string;
+  selected_variant_index?: number | null;
+  selected_variant_name?: string | null;
   protocol: XcpProtocolConfig;
   panel: XcpExperimentPanelConfig;
   sysvar_bindings: XcpSysVarBinding[];
@@ -697,6 +707,26 @@ export interface A2lMemorySegment {
   size: number;
 }
 
+export interface XcpCanVariant {
+  index: number;
+  name: string;
+  is_fd: boolean;
+  brs: boolean;
+  master_can_id: number;
+  master_is_extended: boolean;
+  slave_can_id: number;
+  slave_is_extended: boolean;
+  broadcast_can_id?: number | null;
+  max_cto: number;
+  max_dto: number;
+  max_dlc?: number | null;
+  max_dlc_required: boolean;
+  baudrate_hz?: number | null;
+  sample_point_pct?: number | null;
+  data_baudrate_hz?: number | null;
+  data_sample_point_pct?: number | null;
+}
+
 export interface A2lSummary {
   source_path: string;
   project_name: string;
@@ -708,6 +738,7 @@ export interface A2lSummary {
   axis_pts_count: number;
   memory_segments: A2lMemorySegment[];
   xcp_params?: A2lXcpParams | null;
+  can_variants?: XcpCanVariant[];
   groups: string[];
 }
 

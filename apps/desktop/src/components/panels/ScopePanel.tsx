@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Camera,
@@ -22,11 +23,13 @@ import {
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { ScopePoint, ScopeSeriesWindow, ScopeSignalBinding } from "../../types/canx";
+import { useModuleUiState } from "../../utils/useModuleUiState";
 import {
   SignalSearchModal,
   type ConnectedBusRef,
   type SignalCandidate,
 } from "./SignalSearchModal";
+import "./scopePanelOverrides.css";
 
 // High-contrast industrial oscilloscope trace palette (Vector CANoe / Tektronix light-bg optimized)
 const PALETTE = [
@@ -120,13 +123,6 @@ function formatDeltaTime(dtSec: number, opts?: { signed?: boolean; compact?: boo
   }
   const sStr = `${sign}${abs.toFixed(4)} s`;
   return opts?.compact ? sStr : `${sStr} (${(abs * 1000).toFixed(1)} ms)`;
-}
-
-function formatFreq(absDtSec: number): string {
-  if (absDtSec <= 1e-7) return "∞ Hz";
-  const hz = 1 / absDtSec;
-  if (hz >= 1000) return `${(hz / 1000).toFixed(2)} kHz`;
-  return `${hz.toFixed(2)} Hz`;
 }
 
 function computeFitRange(dMin: number, dMax: number): YRange {
@@ -270,6 +266,42 @@ function computeScopeResultSig(arr: ScopeSeriesWindow[]): string {
   return sig;
 }
 
+interface ScopeUiState {
+  selectedKey: string | null;
+  paused: boolean;
+  manualViewRange: { minT: number; maxT: number } | null;
+  windowSec: number;
+  layoutMode: LayoutMode;
+  showPoints: boolean;
+  scrollMode: "sweep" | "roll";
+  stepMode: boolean;
+  showGrid: boolean;
+  cursorMode: boolean;
+  snapToSample: boolean;
+  cursor1T: number | null;
+  cursor2T: number | null;
+  activeCursor: CursorId;
+  leftWidth: number;
+}
+
+const DEFAULT_SCOPE_UI_STATE: ScopeUiState = {
+  selectedKey: null,
+  paused: false,
+  manualViewRange: null,
+  windowSec: 15,
+  layoutMode: "separate",
+  showPoints: true,
+  scrollMode: "roll",
+  stepMode: true,
+  showGrid: true,
+  cursorMode: false,
+  snapToSample: false,
+  cursor1T: null,
+  cursor2T: null,
+  activeCursor: "c1",
+  leftWidth: 340,
+};
+
 export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
   const measurementState = useCanxStore((s) => s.measurementState);
@@ -284,6 +316,73 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       project?.nodes.find((n) => (nodeId ? n.id === nodeId : n.kind === "oscilloscope")) ?? null,
     [project, nodeId]
   );
+
+  const isDisabled = scopeNode?.kind === "oscilloscope" && scopeNode.config.enabled === false;
+  const uiKey = scopeNode ? `panel::${scopeNode.id}` : nodeId ? `panel::${nodeId}` : "";
+  const [uiState, setUiState, { loaded: uiLoaded }] = useModuleUiState<ScopeUiState>(
+    uiKey,
+    DEFAULT_SCOPE_UI_STATE
+  );
+
+  const {
+    selectedKey,
+    paused,
+    manualViewRange,
+    windowSec,
+    layoutMode,
+    showPoints,
+    scrollMode,
+    stepMode,
+    showGrid,
+    cursorMode,
+    snapToSample,
+    cursor1T,
+    cursor2T,
+    activeCursor,
+    leftWidth,
+  } = uiState;
+
+  const setUiField = useCallback(
+    <K extends keyof ScopeUiState>(
+      field: K,
+      valOrFn: ScopeUiState[K] | ((prev: ScopeUiState[K]) => ScopeUiState[K])
+    ) => {
+      setUiState((prev) => {
+        const nextVal =
+          typeof valOrFn === "function"
+            ? (valOrFn as (p: ScopeUiState[K]) => ScopeUiState[K])(prev[field])
+            : valOrFn;
+        if (Object.is(prev[field], nextVal)) return prev;
+        return { ...prev, [field]: nextVal };
+      });
+    },
+    [setUiState]
+  );
+
+  const setSelectedKey = useCallback((v: string | null) => setUiField("selectedKey", v), [setUiField]);
+  const setPaused = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("paused", v), [setUiField]);
+  const setManualViewRange = useCallback(
+    (v: { minT: number; maxT: number } | null) => setUiField("manualViewRange", v),
+    [setUiField]
+  );
+  const setWindowSec = useCallback((v: number | ((p: number) => number)) => setUiField("windowSec", v), [setUiField]);
+  const setLayoutMode = useCallback((v: LayoutMode) => setUiField("layoutMode", v), [setUiField]);
+  const setShowPoints = useCallback((v: boolean) => setUiField("showPoints", v), [setUiField]);
+  const setScrollMode = useCallback(
+    (v: "sweep" | "roll" | ((p: "sweep" | "roll") => "sweep" | "roll")) => setUiField("scrollMode", v),
+    [setUiField]
+  );
+  const setStepMode = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("stepMode", v), [setUiField]);
+  const setShowGrid = useCallback((v: boolean | ((p: boolean) => boolean)) => setUiField("showGrid", v), [setUiField]);
+  const setCursorMode = useCallback((v: boolean) => setUiField("cursorMode", v), [setUiField]);
+  const setSnapToSample = useCallback(
+    (v: boolean | ((p: boolean) => boolean)) => setUiField("snapToSample", v),
+    [setUiField]
+  );
+  const setCursor1T = useCallback((v: number | null) => setUiField("cursor1T", v), [setUiField]);
+  const setCursor2T = useCallback((v: number | null) => setUiField("cursor2T", v), [setUiField]);
+  const setActiveCursor = useCallback((v: CursorId) => setUiField("activeCursor", v), [setUiField]);
+  const setLeftWidth = useCallback((v: number) => setUiField("leftWidth", v), [setUiField]);
 
   // Strictly determine connected buses for this Oscilloscope node
   const connectedBuses = useMemo<ConnectedBusRef[]>(() => {
@@ -304,28 +403,13 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
 
   // Persisted / configuration states
   const [bindings, setBindings] = useState<ScopeSignalBinding[]>([]);
-  const [windowSec, setWindowSec] = useState(15);
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>("separate");
-  const [showPoints, setShowPoints] = useState(true);
 
-  // Interactive UI states
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [paused, setPaused] = useState(false);
-  const [manualViewRange, setManualViewRange] = useState<{ minT: number; maxT: number } | null>(null);
-  const [scrollMode, setScrollMode] = useState<"sweep" | "roll">("roll");
-  const [stepMode, setStepMode] = useState(true);
-  const [showGrid, setShowGrid] = useState(true);
-  const [cursorMode, setCursorMode] = useState(false);
-  const [snapToSample, setSnapToSample] = useState(false);
-  const [cursor1T, setCursor1T] = useState<number | null>(null);
-  const [cursor2T, setCursor2T] = useState<number | null>(null);
-  const [activeCursor, setActiveCursor] = useState<CursorId>("c1");
+  // Transient interactive UI states (not persisted)
   const [hoveredCursor, setHoveredCursor] = useState<CursorId | null>(null);
   const [draggingCursor, setDraggingCursor] = useState<CursorId | null>(null);
   const [isPanning, setIsPanning] = useState(false);
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
 
-  const [leftWidth, setLeftWidth] = useState(340);
   const [series, setSeries] = useState<ScopeSeriesWindow[]>([]);
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [colorPickerState, setColorPickerState] = useState<{
@@ -371,19 +455,31 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     panes: [],
   });
 
-  // Sync from topology node config
+  // Sync from topology node config (without clobbering hydrated UI state on mount)
+  const lastConfigMetaSigRef = useRef<string | null>(null);
   useEffect(() => {
     if (scopeNode && scopeNode.kind === "oscilloscope") {
       setBindings(scopeNode.config.signals);
-      setWindowSec(scopeNode.config.time_window_sec ?? 15);
-      if (scopeNode.config.layout_mode === "overlay" || scopeNode.config.layout_mode === "separate") {
-        setLayoutMode(scopeNode.config.layout_mode);
-      }
-      if (typeof scopeNode.config.show_points === "boolean") {
-        setShowPoints(scopeNode.config.show_points);
+      const metaSig = `${scopeNode.id}|${scopeNode.config.time_window_sec ?? 15}|${scopeNode.config.layout_mode ?? ""}|${scopeNode.config.show_points ?? ""}`;
+      if (lastConfigMetaSigRef.current === null) {
+        lastConfigMetaSigRef.current = metaSig;
+      } else if (lastConfigMetaSigRef.current !== metaSig) {
+        lastConfigMetaSigRef.current = metaSig;
+        setUiState((prev) => ({
+          ...prev,
+          windowSec: scopeNode.config.time_window_sec ?? prev.windowSec,
+          layoutMode:
+            scopeNode.config.layout_mode === "overlay" || scopeNode.config.layout_mode === "separate"
+              ? scopeNode.config.layout_mode
+              : prev.layoutMode,
+          showPoints:
+            typeof scopeNode.config.show_points === "boolean"
+              ? scopeNode.config.show_points
+              : prev.showPoints,
+        }));
       }
     }
-  }, [scopeNode]);
+  }, [scopeNode, setUiState]);
 
   // Strict bus-connection isolation for signals
   const activeBindings = useMemo(
@@ -404,12 +500,13 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   const existingKeys = useMemo(() => new Set(bindings.map((b) => b.key)), [bindings]);
 
   useEffect(() => {
+    if (!uiLoaded) return;
     if (activeBindings.length > 0 && (!selectedKey || !activeBindings.some((b) => b.key === selectedKey))) {
       setSelectedKey(activeBindings[0].key);
     } else if (activeBindings.length === 0 && selectedKey !== null) {
       setSelectedKey(null);
     }
-  }, [activeBindings, selectedKey]);
+  }, [uiLoaded, activeBindings, selectedKey, setSelectedKey]);
 
   // Track plot container dimensions cleanly (including scrollbar width compensation!)
   useEffect(() => {
@@ -521,7 +618,8 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     [visibleBindings]
   );
 
-  const hasActiveSource = measurementState === "running" || connectedReplayPlaying;
+  const hasActiveSource =
+    !isDisabled && (measurementState === "running" || connectedReplayPlaying);
   const effectiveSysvarRev = hasSysvarBindings ? sysvarRevision : 0;
 
   useEffect(() => {
@@ -529,6 +627,10 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
     if (visibleKeys.length === 0) {
       lastScopeSigRef.current = "empty";
       setSeries([]);
+      return;
+    }
+
+    if (isDisabled) {
       return;
     }
 
@@ -584,6 +686,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   }, [
     visibleBindings,
     paused,
+    isDisabled,
     manualViewRange,
     windowSec,
     hasActiveSource,
@@ -1387,7 +1490,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
           const absDt = Math.abs(cursor2T - cursor1T);
           const dimY = panes[0].plotTop + 13;
           const spanPx = Math.max(0, rightX - leftX);
-          const dtLabel = `Δt = ${formatDeltaTime(absDt, { compact: true })} (${formatFreq(absDt)})`;
+          const dtLabel = `Δt = ${formatDeltaTime(absDt, { compact: true })}`;
 
           ctx.save();
           ctx.strokeStyle = "#005fb8";
@@ -1922,6 +2025,9 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       setDraggingCursor(null);
     } else {
       setCursorMode(true);
+      if (leftWidth < 320) {
+        setLeftWidth(320);
+      }
       const { minT, spanT, maxT } = timeDomain;
       if (cursor1T == null || cursor1T < minT || cursor1T > maxT) {
         setCursor1T(minT + spanT * 0.3);
@@ -1932,6 +2038,12 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
       setActiveCursor("c1");
     }
   };
+
+  useEffect(() => {
+    if (uiLoaded && cursorMode && leftWidth < 320) {
+      setLeftWidth(320);
+    }
+  }, [uiLoaded, cursorMode, leftWidth, setLeftWidth]);
 
   const zoomXByButton = (factor: number) => {
     if (paused || manualViewRange) {
@@ -1980,8 +2092,9 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   const startResizeSplit = (e: React.MouseEvent) => {
     const startX = e.clientX;
     const startW = leftWidth;
+    const minW = cursorMode ? 320 : 240;
     const onMove = (ev: MouseEvent) => {
-      setLeftWidth(Math.max(240, Math.min(580, startW + (ev.clientX - startX))));
+      setLeftWidth(Math.max(minW, Math.min(580, startW + (ev.clientX - startX))));
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
@@ -1992,7 +2105,14 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
   };
 
   const signedDeltaT = cursor1T != null && cursor2T != null ? cursor2T - cursor1T : null;
-  const deltaT = signedDeltaT != null ? Math.abs(signedDeltaT) : null;
+
+  if (project !== null && nodeId && !scopeNode) {
+    return (
+      <div className="empty-state">
+        未找到对应的示波器模块（可能已被删除）。
+      </div>
+    );
+  }
 
   const mainCanvasCursorStyle = draggingCursor || hoveredCursor
     ? "ew-resize"
@@ -2230,6 +2350,13 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
         </div>
       </div>
 
+      {isDisabled && (
+        <div className="panel-disabled-banner">
+          <AlertTriangle size={14} color="#d97706" style={{ flexShrink: 0 }} />
+          <span>模组已停用 — 实时波形采集已暂停，可在主画布选中后按 Space 或右键启用。</span>
+        </div>
+      )}
+
       {/* Main Split Pane: Left Signal Legend Table (Right-Click to Search DBC) | Right Plot */}
       <div style={{ flex: 1, display: "flex", minHeight: 0, overflow: "hidden", background: "#ffffff" }}>
         {/* Left Signal Selection Window */}
@@ -2248,7 +2375,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
           }}
           title="在此区域右击鼠标可弹出 DBC 信号搜索窗口"
         >
-          {/* Dedicated Cursor Timing & Delta-T Measurement Card (shown when Cursors enabled) */}
+          {/* Dedicated Cursor Selector Strip (Δt is displayed cleanly inside the left table below) */}
           {cursorMode && (
             <div className="scope-cursor-summary">
               <div className="scope-cursor-row">
@@ -2279,45 +2406,45 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
                   C2: {cursor2T != null ? `${cursor2T.toFixed(4)}s` : "—"}
                 </button>
               </div>
-              <div className="scope-cursor-delta">
-                <span>
-                  Δt:{" "}
-                  <b>
-                    {signedDeltaT != null
-                      ? formatDeltaTime(signedDeltaT, { signed: true })
-                      : "—"}
-                  </b>
-                </span>
-                {deltaT != null && (
-                  <span className="pill pill-blue" style={{ fontFamily: "var(--font-mono)" }}>
-                    {formatFreq(deltaT)}
-                  </span>
-                )}
-              </div>
             </div>
           )}
 
           <div className="table-wrap" style={{ border: "none", flex: 1 }}>
-            <table className="data-table">
+            <table className="data-table scope-signal-table">
+              <colgroup>
+                <col style={{ width: 38 }} />
+                <col />
+                {cursorMode ? (
+                  <>
+                    <col style={{ width: 62 }} />
+                    <col style={{ width: 62 }} />
+                    <col style={{ width: 62 }} />
+                  </>
+                ) : (
+                  <>
+                    <col style={{ width: 68 }} />
+                    {leftWidth >= 330 && <col style={{ width: 84 }} />}
+                  </>
+                )}
+                <col style={{ width: 54 }} />
+              </colgroup>
               <thead>
                 <tr>
-                  <th style={{ width: 38 }}></th>
+                  <th></th>
                   <th>Signal</th>
                   {cursorMode ? (
                     <>
-                      <th style={{ width: 60, textAlign: "right", color: "#005fb8" }}>C1</th>
-                      <th style={{ width: 60, textAlign: "right", color: "#b86200" }}>C2</th>
-                      <th style={{ width: 58, textAlign: "right" }}>Δy</th>
+                      <th className="scope-num" style={{ color: "#005fb8" }}>C1</th>
+                      <th className="scope-num" style={{ color: "#b86200" }}>C2</th>
+                      <th className="scope-num">Δy</th>
                     </>
                   ) : (
                     <>
-                      <th style={{ width: 66, textAlign: "right" }}>Value</th>
-                      {leftWidth >= 330 && (
-                        <th style={{ width: 78, textAlign: "right" }}>Min / Max</th>
-                      )}
+                      <th className="scope-num">Value</th>
+                      {leftWidth >= 330 && <th className="scope-num">Min / Max</th>}
                     </>
                   )}
-                  <th style={{ width: 54, textAlign: "right" }}></th>
+                  <th className="scope-num"></th>
                 </tr>
               </thead>
               <tbody>
@@ -2332,6 +2459,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
                         fontFamily: "var(--font-ui)",
                         whiteSpace: "normal",
                         lineHeight: 1.6,
+                        height: "auto",
                       }}
                     >
                       在此信号窗口<b>右击鼠标</b>，从 DBC 搜索并添加信号
@@ -2391,11 +2519,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
                           </div>
                         </td>
                         <td
-                          style={{
-                            maxWidth: 165,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          }}
+                          className="scope-signal-cell"
                           title={`${b.key}${b.unit ? ` [${b.unit}]` : ""}`}
                         >
                           <span style={{ fontWeight: isSel ? 600 : 500 }}>{b.label}</span>
@@ -2408,13 +2532,20 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
 
                         {cursorMode ? (
                           <>
-                            <td style={{ textAlign: "right", fontWeight: 600 }}>
+                            <td className="scope-num" style={{ fontWeight: 600 }} title={formatValue(st?.c1)}>
                               {formatValue(st?.c1)}
                             </td>
-                            <td style={{ textAlign: "right", fontWeight: 600 }}>
+                            <td className="scope-num" style={{ fontWeight: 600 }} title={formatValue(st?.c2)}>
                               {formatValue(st?.c2)}
                             </td>
-                            <td style={{ textAlign: "right" }}>
+                            <td
+                              className="scope-num"
+                              title={
+                                deltaY != null
+                                  ? `${deltaY >= 0 ? "+" : ""}${formatValue(deltaY)}`
+                                  : undefined
+                              }
+                            >
                               {deltaY != null
                                 ? `${deltaY >= 0 ? "+" : ""}${formatValue(deltaY)}`
                                 : "—"}
@@ -2422,11 +2553,19 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
                           </>
                         ) : (
                           <>
-                            <td style={{ textAlign: "right", fontWeight: 600 }}>
+                            <td className="scope-num" style={{ fontWeight: 600 }} title={formatValue(st?.last)}>
                               {formatValue(st?.last)}
                             </td>
                             {leftWidth >= 330 && (
-                              <td style={{ textAlign: "right", fontSize: 10.5, opacity: 0.85 }}>
+                              <td
+                                className="scope-num"
+                                style={{ fontSize: 10.5, opacity: 0.85 }}
+                                title={
+                                  st?.min != null && st?.max != null
+                                    ? `${formatAxisNumber(st.min)}/${formatAxisNumber(st.max)}`
+                                    : undefined
+                                }
+                              >
                                 {st?.min != null && st?.max != null
                                   ? `${formatAxisNumber(st.min)}/${formatAxisNumber(st.max)}`
                                   : "—"}
@@ -2435,7 +2574,7 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
                           </>
                         )}
 
-                        <td style={{ textAlign: "right", paddingRight: 4 }}>
+                        <td className="scope-num" style={{ paddingRight: 4 }}>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 1 }}>
                             <button
                               className="scope-row-action"
@@ -2495,6 +2634,30 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
                   })
                 )}
               </tbody>
+              {cursorMode && (
+                <tfoot className="scope-table-tfoot">
+                  <tr>
+                    <td>
+                      <span className="scope-tfoot-badge">Δt</span>
+                    </td>
+                    <td>时间差 (C2 − C1)</td>
+                    <td
+                      colSpan={3}
+                      className="scope-num"
+                      title={
+                        signedDeltaT != null
+                          ? formatDeltaTime(signedDeltaT, { signed: true })
+                          : undefined
+                      }
+                    >
+                      {signedDeltaT != null
+                        ? formatDeltaTime(signedDeltaT, { signed: true })
+                        : "—"}
+                    </td>
+                    <td />
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
 
@@ -2642,9 +2805,9 @@ export const ScopePanel: React.FC<ScopePanelProps> = ({ nodeId }) => {
               >
                 C2: {cursor2T != null ? `${cursor2T.toFixed(4)}s` : "—"}
               </span>
-              {deltaT != null && (
+              {signedDeltaT != null && (
                 <span>
-                  Δt: <b>{formatDeltaTime(deltaT)}</b> ({formatFreq(deltaT)})
+                  Δt: <b>{formatDeltaTime(Math.abs(signedDeltaT))}</b>
                 </span>
               )}
             </>

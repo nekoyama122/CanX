@@ -304,6 +304,7 @@ export const App: React.FC = () => {
           kind: "can_bus",
           config: {
             mode: busMode,
+            enabled: true,
             is_fd: true,
             bitrate: 500000,
             data_bitrate: 2000000,
@@ -346,7 +347,7 @@ export const App: React.FC = () => {
           name: "Trace",
           position: pos,
           kind: "trace",
-          config: { max_entries: 100000, display_mode: "chronological" },
+          config: { enabled: true, max_entries: 100000, display_mode: "chronological" },
         };
         break;
       case "oscilloscope":
@@ -355,7 +356,7 @@ export const App: React.FC = () => {
           name: "Oscilloscope",
           position: pos,
           kind: "oscilloscope",
-          config: { time_window_sec: 15, signals: [] },
+          config: { enabled: true, time_window_sec: 15, signals: [] },
         };
         break;
       case "log_replay":
@@ -364,7 +365,12 @@ export const App: React.FC = () => {
           name: "Log Replay",
           position: pos,
           kind: "log_replay",
-          config: { log_path: "logs/sample_drive.asc", speed: 1.0, loop_playback: true },
+          config: {
+            enabled: true,
+            log_path: "logs/sample_drive.asc",
+            speed: 1.0,
+            loop_playback: true,
+          },
         };
         break;
       case "custom_module": {
@@ -377,6 +383,7 @@ export const App: React.FC = () => {
           position: pos,
           kind: "custom_module",
           config: {
+            enabled: true,
             module_dir: dir,
             description: "自定义空模组 — 支持可视化面板、HTML/JS 界面、自定义端口与 Python 逻辑",
             ui_mode: "panel",
@@ -398,15 +405,19 @@ export const App: React.FC = () => {
           position: pos,
           kind: "xcp_master",
           config: {
+            enabled: true,
             a2l_path: "",
             hex_path: "",
             seed_key_dll_path: "",
+            selected_variant_index: null,
+            selected_variant_name: null,
             protocol: {
               master_can_id: 0x554,
               slave_can_id: 0x555,
               broadcast_can_id: null,
               is_extended: false,
               is_fd: false,
+              brs: false,
               max_dlc_required: false,
               max_cto: 8,
               max_dto: 8,

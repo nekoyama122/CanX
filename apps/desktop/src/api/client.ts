@@ -74,10 +74,18 @@ export const api = {
     }),
   upsertNode: (node: TopologyNode) => invoke<CanxProject>("upsert_node", { node }),
   deleteNode: (nodeId: string) => invoke<CanxProject>("delete_node", { nodeId }),
+  deleteNodes: (nodeIds: string[]) => invoke<CanxProject>("delete_nodes", { nodeIds }),
   connectNodes: (edge: TopologyEdge) => invoke<CanxProject>("connect_nodes", { edge }),
   disconnectEdge: (edgeId: string) => invoke<CanxProject>("disconnect_edge", { edgeId }),
   moveNode: (nodeId: string, x: number, y: number) =>
     invoke<CanxProject>("move_node", { nodeId, x, y }),
+  moveNodes: (moves: Array<{ id: string; x: number; y: number }>) =>
+    invoke<void>("move_nodes", { moves }),
+  setNodesEnabled: (ids: string[], enabled: boolean) =>
+    invoke<void>("set_nodes_enabled", { ids, enabled }),
+  getModuleUiState: (key: string) => invoke<unknown>("get_module_ui_state", { key }),
+  setModuleUiState: (key: string, uiState: unknown) =>
+    invoke<void>("set_module_ui_state", { key, uiState }),
   resizeBus: (nodeId: string, x: number, length: number) =>
     invoke<CanxProject>("resize_bus", { nodeId, x, length }),
   updateEdgeTap: (edgeId: string, busTapRatio: number | null) =>
@@ -211,6 +219,8 @@ export const api = {
   // --- XCP Calibration & Experiment Panel APIs ---
   xcpLoadA2l: (nodeId: string, path: string, applyXcpParams = true) =>
     invoke<A2lSummary>("xcp_load_a2l", { nodeId, path, applyXcpParams }),
+  xcpSelectA2lVariant: (nodeId: string, variantIndex: number) =>
+    invoke<XcpSessionStatus>("xcp_select_a2l_variant", { nodeId, variantIndex }),
   xcpLoadHex: (nodeId: string, path: string) =>
     invoke<XcpSessionStatus>("xcp_load_hex", { nodeId, path }),
   xcpSaveHex: (nodeId: string, path: string) =>

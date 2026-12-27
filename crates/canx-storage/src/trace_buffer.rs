@@ -7,41 +7,111 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 const MAX_UNIQUE_TRACE_KEYS: usize = 16_384;
 
 #[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
     let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
+    if needle_lower.is_empty() {
         return true;
     }
-    if n.len() > h.len() {
+    if needle_lower.len() > h.len() {
         return false;
     }
-    h.windows(n.len())
-        .any(|w| w.iter().zip(n.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    h.windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }
 
 #[inline]
-fn id_hex_contains(id: u32, needle_lower: &str) -> bool {
+fn wildcard_match_ci(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while t < text.len() {
+        if p < pattern.len()
+            && (pattern[p] == b'?' || pattern[p].eq_ignore_ascii_case(&text[t]))
+        {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star_idx = Some(p);
+            match_idx = t;
+            p += 1;
+        } else if let Some(sp) = star_idx {
+            p = sp + 1;
+            match_idx += 1;
+            t = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+struct SearchToken {
+    bytes_lower: Vec<u8>,
+    is_glob: bool,
+}
+
+fn compile_search_tokens(raw: &str) -> Vec<SearchToken> {
+    raw.split_whitespace()
+        .filter(|s| !s.is_empty())
+        .map(|tok| {
+            let is_glob = tok.contains('*') || tok.contains('?');
+            let mut bytes_lower = tok.to_ascii_lowercase().into_bytes();
+            if is_glob && bytes_lower.starts_with(b"*") && !bytes_lower.ends_with(b"*") {
+                bytes_lower.push(b'*');
+            }
+            SearchToken {
+                bytes_lower,
+                is_glob,
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn token_matches_str(tok: &SearchToken, text: &str) -> bool {
+    if tok.is_glob {
+        wildcard_match_ci(&tok.bytes_lower, text.as_bytes())
+    } else {
+        contains_ascii_ci(text, &tok.bytes_lower)
+    }
+}
+
+#[inline]
+fn token_matches_id_hex(tok: &SearchToken, id: u32) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 10];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut hex_rev = [0u8; 8];
     let mut v = id;
-    let mut start = 8usize;
+    let mut len = 0usize;
     if v == 0 {
-        start = 7;
-        buf[7] = b'0';
+        hex_rev[0] = b'0';
+        len = 1;
     } else {
         while v > 0 {
-            start -= 1;
-            buf[start] = HEX[(v & 0xF) as usize];
+            hex_rev[len] = HEX[(v & 0xF) as usize];
+            len += 1;
             v >>= 4;
         }
     }
-    let hex_slice = &buf[start..];
-    let n = needle_lower.as_bytes();
-    if n.len() > hex_slice.len() {
-        return false;
+    for i in 0..len {
+        buf[2 + i] = hex_rev[len - 1 - i];
     }
-    hex_slice.windows(n.len()).any(|w| w == n)
+    let bare = &buf[2..2 + len];
+    let prefixed = &buf[..2 + len];
+    if tok.is_glob {
+        wildcard_match_ci(&tok.bytes_lower, bare) || wildcard_match_ci(&tok.bytes_lower, prefixed)
+    } else {
+        let bare_str = std::str::from_utf8(bare).unwrap_or("");
+        let pref_str = std::str::from_utf8(prefixed).unwrap_or("");
+        contains_ascii_ci(bare_str, &tok.bytes_lower)
+            || contains_ascii_ci(pref_str, &tok.bytes_lower)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,17 +567,17 @@ impl TraceBuffer {
                 u32::from_str_radix(clean, 16).ok()
             }
         });
-        let text_lower = q
+        let search_tokens = q
             .text
-            .as_ref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
+            .as_deref()
+            .map(compile_search_tokens)
+            .filter(|v| !v.is_empty());
 
         let limit = q.limit.unwrap_or(200).min(2000);
         let has_bus_filter = !q.bus_ids.is_empty();
 
         // Fast O(limit) reverse tail path when no ID/text search filter is active!
-        if q.offset.is_none() && id_filter.is_none() && text_lower.is_none() {
+        if q.offset.is_none() && id_filter.is_none() && search_tokens.is_none() {
             let total = if has_bus_filter {
                 let mut sum = 0usize;
                 for (i, b) in q.bus_ids.iter().enumerate() {
@@ -543,24 +613,26 @@ impl TraceBuffer {
                     return false;
                 }
             }
-            if let Some(ref txt) = text_lower {
-                let msg_match = e
-                    .message_name
-                    .as_ref()
-                    .map_or(false, |m| contains_ascii_ci(m, txt));
-                let sig_match = e
-                    .signals
-                    .iter()
-                    .any(|s| contains_ascii_ci(&s.name, txt));
-                let src_match = contains_ascii_ci(&e.frame.source, txt);
-                let err_match = e.frame.is_error && contains_ascii_ci("error frame", txt);
-                if !msg_match
-                    && !sig_match
-                    && !src_match
-                    && !err_match
-                    && !id_hex_contains(e.frame.id, txt)
-                {
-                    return false;
+            if let Some(ref tokens) = search_tokens {
+                for tok in tokens {
+                    let msg_match = e
+                        .message_name
+                        .as_ref()
+                        .map_or(false, |m| token_matches_str(tok, m));
+                    let sig_match = e
+                        .signals
+                        .iter()
+                        .any(|s| token_matches_str(tok, &s.name));
+                    let src_match = token_matches_str(tok, &e.frame.source);
+                    let err_match = e.frame.is_error && token_matches_str(tok, "error frame");
+                    if !msg_match
+                        && !sig_match
+                        && !src_match
+                        && !err_match
+                        && !token_matches_id_hex(tok, e.frame.id)
+                    {
+                        return false;
+                    }
                 }
             }
             true
@@ -837,5 +909,68 @@ mod tests {
         let stats_b = buf.query_statistics(&["bus_b".into()]);
         assert_eq!(stats_b.len(), 1);
         assert_eq!(stats_b[0].id, 0x200);
+    }
+
+    #[test]
+    fn test_unified_wildcard_leading_star_equals_both_stars() {
+        let buf = TraceBuffer::new(1000);
+        buf.push(
+            make_frame("bus_a", 0x1A5, 1_000),
+            Some("BMS_PackStatus".into()),
+            vec![make_signal("CellVoltMax", 3.8, "V")],
+        );
+        buf.push(
+            make_frame("bus_a", 0x2B0, 2_000),
+            Some("MCU_TorqueCmd".into()),
+            vec![make_signal("TargetTorque", 120.0, "Nm")],
+        );
+        buf.push(
+            make_frame("bus_a", 0x3C0, 3_000),
+            Some("PackInfo".into()),
+            vec![make_signal("TempAvg", 25.0, "C")],
+        );
+
+        let q_lead = buf.query_chronological(&TraceQuery {
+            text: Some("*pack".into()),
+            ..Default::default()
+        });
+        let q_both = buf.query_chronological(&TraceQuery {
+            text: Some("*pack*".into()),
+            ..Default::default()
+        });
+        assert_eq!(q_lead.total, 2);
+        assert_eq!(q_lead.total, q_both.total);
+        assert_eq!(
+            q_lead.entries.iter().map(|e| e.frame.id).collect::<Vec<_>>(),
+            q_both.entries.iter().map(|e| e.frame.id).collect::<Vec<_>>()
+        );
+
+        // Case-insensitive leading wildcard matching inside signal name
+        let q_sig_lead = buf.query_chronological(&TraceQuery {
+            text: Some("*VOLT".into()),
+            ..Default::default()
+        });
+        let q_sig_both = buf.query_chronological(&TraceQuery {
+            text: Some("*volt*".into()),
+            ..Default::default()
+        });
+        assert_eq!(q_sig_lead.total, 1);
+        assert_eq!(q_sig_lead.entries[0].frame.id, 0x1A5);
+        assert_eq!(q_sig_lead.total, q_sig_both.total);
+
+        // `?` single-char wildcard and hex ID wildcard
+        let q_hex = buf.query_chronological(&TraceQuery {
+            text: Some("*a5".into()),
+            ..Default::default()
+        });
+        assert_eq!(q_hex.total, 1);
+        assert_eq!(q_hex.entries[0].frame.id, 0x1A5);
+
+        let q_qmark = buf.query_chronological(&TraceQuery {
+            text: Some("0x2?0".into()),
+            ..Default::default()
+        });
+        assert_eq!(q_qmark.total, 1);
+        assert_eq!(q_qmark.entries[0].frame.id, 0x2B0);
     }
 }

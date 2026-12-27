@@ -30,6 +30,8 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
+import { useModuleUiState } from "../../utils/useModuleUiState";
+import { matchesWildcardTargets } from "../../utils/wildcardSearch";
 import type {
   ScriptNodeConfig,
   TestCaseRuntime,
@@ -240,6 +242,26 @@ const VerdictGlyph: React.FC<{ verdict: TestCaseVerdict; failedCount?: number }>
   }
 };
 
+interface TestModuleUiState {
+  activeTab: ActiveTab;
+  collapsedIds: Record<string, boolean>;
+  selectedRowId: string | null;
+  obsCaseFilter: string;
+  obsLevelFilter: string;
+  obsSearch: string;
+  obsAutoScroll: boolean;
+}
+
+const DEFAULT_TEST_MODULE_UI_STATE: TestModuleUiState = {
+  activeTab: "cases",
+  collapsedIds: {},
+  selectedRowId: "__root__",
+  obsCaseFilter: "__all__",
+  obsLevelFilter: "all",
+  obsSearch: "",
+  obsAutoScroll: true,
+};
+
 export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
   const project = useCanxStore((s) => s.project);
   const measurementState = useCanxStore((s) => s.measurementState);
@@ -253,6 +275,52 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
     return found && found.kind === "automation_script" ? found : null;
   }, [project, nodeId]);
 
+  const isDisabled = node?.config.enabled === false;
+  const uiKey = node ? `panel::${node.id}` : nodeId ? `panel::${nodeId}` : "";
+  const [uiState, setUiState] = useModuleUiState<TestModuleUiState>(
+    uiKey,
+    DEFAULT_TEST_MODULE_UI_STATE
+  );
+
+  const {
+    activeTab,
+    collapsedIds,
+    selectedRowId,
+    obsCaseFilter,
+    obsLevelFilter,
+    obsSearch,
+    obsAutoScroll,
+  } = uiState;
+
+  const setUiField = useCallback(
+    <K extends keyof TestModuleUiState>(
+      field: K,
+      valOrFn: TestModuleUiState[K] | ((prev: TestModuleUiState[K]) => TestModuleUiState[K])
+    ) => {
+      setUiState((prev) => {
+        const nextVal =
+          typeof valOrFn === "function"
+            ? (valOrFn as (p: TestModuleUiState[K]) => TestModuleUiState[K])(prev[field])
+            : valOrFn;
+        if (Object.is(prev[field], nextVal)) return prev;
+        return { ...prev, [field]: nextVal };
+      });
+    },
+    [setUiState]
+  );
+
+  const setActiveTab = useCallback((v: ActiveTab) => setUiField("activeTab", v), [setUiField]);
+  const setCollapsedIds = useCallback(
+    (v: Record<string, boolean> | ((p: Record<string, boolean>) => Record<string, boolean>)) =>
+      setUiField("collapsedIds", v),
+    [setUiField]
+  );
+  const setSelectedRowId = useCallback((v: string | null) => setUiField("selectedRowId", v), [setUiField]);
+  const setObsCaseFilter = useCallback((v: string) => setUiField("obsCaseFilter", v), [setUiField]);
+  const setObsLevelFilter = useCallback((v: string) => setUiField("obsLevelFilter", v), [setUiField]);
+  const setObsSearch = useCallback((v: string) => setUiField("obsSearch", v), [setUiField]);
+  const setObsAutoScroll = useCallback((v: boolean) => setUiField("obsAutoScroll", v), [setUiField]);
+
   const connectedBuses = useMemo(() => {
     if (!project || !nodeId) return [] as string[];
     const busNames: string[] = [];
@@ -265,22 +333,15 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
     return busNames;
   }, [project, nodeId]);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>("cases");
   const [discovery, setDiscovery] = useState<TestSuiteDiscovery | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [snapshot, setSnapshot] = useState<TestRunSnapshot | null>(null);
-  const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
-  const [selectedRowId, setSelectedRowId] = useState<string | null>("__root__");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [ctxMenuPos, setCtxMenuPos] = useState<{ left: number; top: number } | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Observer filters & lightweight virtualization state (>200 steps)
-  const [obsCaseFilter, setObsCaseFilter] = useState<string>("__all__");
-  const [obsLevelFilter, setObsLevelFilter] = useState<string>("all");
-  const [obsSearch, setObsSearch] = useState("");
-  const [obsAutoScroll, setObsAutoScroll] = useState(true);
+  // Observer lightweight virtualization state (>200 steps)
   const obsEndRef = useRef<HTMLDivElement | null>(null);
   const obsWrapRef = useRef<HTMLDivElement | null>(null);
   const obsScrollRafRef = useRef<number | null>(null);
@@ -459,6 +520,10 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
   const handleRunCases = useCallback(
     async (caseIdsToRun: string[]) => {
       if (!nodeId) return;
+      if (isDisabled) {
+        pushToast("error", "模组已停用 — 请先在主画布启用后再运行测试");
+        return;
+      }
       if (!isSimRunning) {
         pushToast("error", "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试");
         return;
@@ -473,11 +538,15 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         pushToast("error", String(e));
       }
     },
-    [nodeId, isSimRunning, stopOnFail, pushToast]
+    [nodeId, isDisabled, isSimRunning, stopOnFail, pushToast]
   );
 
   const handlePlayOrResume = useCallback(async () => {
     if (!nodeId) return;
+    if (isDisabled) {
+      pushToast("error", "模组已停用 — 请先在主画布启用后再运行测试");
+      return;
+    }
     if (!isSimRunning) {
       pushToast("error", "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试");
       return;
@@ -644,7 +713,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
 
   const filteredSteps = useMemo(() => {
     const steps = snapshot?.steps ?? [];
-    const q = obsSearch.trim().toLowerCase();
+    const q = obsSearch.trim();
     return steps.filter((s) => {
       if (obsCaseFilter !== "__all__" && s.case_id !== obsCaseFilter) return false;
       if (obsLevelFilter !== "all") {
@@ -655,8 +724,9 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         }
       }
       if (q) {
-        const hay = `${s.case_name} ${s.message} ${s.detail ?? ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!matchesWildcardTargets([s.case_name, s.message, s.detail ?? "", s.level], q)) {
+          return false;
+        }
       }
       return true;
     });
@@ -959,7 +1029,26 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         </div>
       </div>
 
-      {/* Simulation State Guard Banner */}
+      {/* Disabled Module & Simulation State Guard Banners */}
+      {isDisabled && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "5px 10px",
+            background: "#fef3c7",
+            borderBottom: "1px solid #f59e0b",
+            color: "#92400e",
+            fontSize: 11.5,
+            fontWeight: 600,
+            flexShrink: 0,
+          }}
+        >
+          <AlertTriangle size={14} color="#d97706" style={{ flexShrink: 0 }} />
+          <span>模组已停用 — 测试执行已暂停，可在主画布选中后按 Space 或右键启用。</span>
+        </div>
+      )}
       {!isSimRunning && (
         <div className="tm-sim-guard-banner">
           <AlertTriangle size={14} color="#b45309" style={{ flexShrink: 0 }} />
@@ -1319,10 +1408,12 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
           <div className="tm-transport">
             <button
               className="tm-transport-btn play"
-              disabled={!isSimRunning || isRunning || (!isPaused && checkedCaseIds.length === 0)}
+              disabled={isDisabled || !isSimRunning || isRunning || (!isPaused && checkedCaseIds.length === 0)}
               onClick={handlePlayOrResume}
               title={
-                !isSimRunning
+                isDisabled
+                  ? "模组已停用 — 请先在主画布启用后再运行测试"
+                  : !isSimRunning
                   ? "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试"
                   : isPaused
                   ? "恢复执行 (Resume)"
@@ -1364,8 +1455,14 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         >
           <button
             className="tm-ctx-item"
-            disabled={!isSimRunning || isBusy}
-            title={!isSimRunning ? "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试" : undefined}
+            disabled={isDisabled || !isSimRunning || isBusy}
+            title={
+              isDisabled
+                ? "模组已停用 — 请先在主画布启用后再运行测试"
+                : !isSimRunning
+                ? "仿真未运行 — 请先在主窗口点击「开始测量」后再运行测试"
+                : undefined
+            }
             onClick={() => {
               const ids =
                 ctxMenu.node.kind === "case"

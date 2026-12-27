@@ -33,6 +33,7 @@ interface CanxStore {
   mcpUrl: string;
   safeModeUnlocked: boolean;
 
+  selectedNodeIds: string[];
   selectedNodeId: string | null;
   terminalDock: TerminalDockPosition;
 
@@ -57,6 +58,7 @@ interface CanxStore {
   saveProjectToDisk: () => Promise<boolean>;
   saveProjectAs: (targetDir: string, newName?: string) => Promise<boolean>;
   selectNode: (nodeId: string | null) => void;
+  selectNodes: (nodeIds: string[]) => void;
   setTerminalDock: (pos: TerminalDockPosition) => void;
 
   openNodeWindow: (node: TopologyNode) => Promise<void>;
@@ -76,10 +78,13 @@ interface CanxStore {
   toggleMeasurement: () => Promise<void>;
   upsertNode: (node: TopologyNode) => Promise<void>;
   moveNode: (nodeId: string, x: number, y: number) => Promise<void>;
+  moveNodes: (moves: Array<{ id: string; x: number; y: number }>) => Promise<void>;
+  setNodesEnabled: (ids: string[], enabled: boolean) => Promise<void>;
   resizeBus: (nodeId: string, x: number, length: number) => Promise<void>;
   applyAutoLayout: (updated: CanxProject) => Promise<void>;
   updateEdgeTap: (edgeId: string, busTapRatio: number | null) => Promise<void>;
   deleteNode: (nodeId: string) => Promise<void>;
+  deleteNodes: (nodeIds: string[]) => Promise<void>;
   connectNodes: (edge: TopologyEdge) => Promise<void>;
   disconnectEdge: (edgeId: string) => Promise<void>;
   updateIdePreference: (ide: "vscode" | "pycharm") => Promise<void>;
@@ -103,6 +108,7 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
   mcpUrl: "",
   safeModeUnlocked: false,
 
+  selectedNodeIds: [],
   selectedNodeId: null,
   terminalDock: "right", // Default docked on the right as requested
 
@@ -227,7 +233,15 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     // Cross-window live synchronization
     const unlisteners = await Promise.all([
       listen<CanxProject>("project-updated", (ev) => {
-        set({ project: ev.payload });
+        set((s) => {
+          const validIds = new Set(ev.payload.nodes.map((n) => n.id));
+          const nextSelectedIds = s.selectedNodeIds.filter((id) => validIds.has(id));
+          return {
+            project: ev.payload,
+            selectedNodeIds: nextSelectedIds,
+            selectedNodeId: nextSelectedIds[0] ?? null,
+          };
+        });
       }),
       listen<MeasurementState>("measurement-state", (ev) => {
         set({ measurementState: ev.payload });
@@ -258,7 +272,7 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     try {
       await api.createProject(parentDir, name, description, template);
       await get().refreshWorkspace();
-      set({ selectedNodeId: null });
+      set({ selectedNodeIds: [], selectedNodeId: null });
       get().pushToast("success", `已创建并打开工程：${name}`);
       return true;
     } catch (e) {
@@ -271,7 +285,7 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     try {
       const proj = await api.loadProjectDir(path);
       await get().refreshWorkspace();
-      set({ selectedNodeId: null });
+      set({ selectedNodeIds: [], selectedNodeId: null });
       get().pushToast("success", `已打开工程：${proj.name}`);
       return true;
     } catch (e) {
@@ -355,11 +369,22 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     }
   },
 
-  selectNode: (selectedNodeId) => set({ selectedNodeId }),
+  selectNode: (nodeId) =>
+    set({
+      selectedNodeIds: nodeId ? [nodeId] : [],
+      selectedNodeId: nodeId,
+    }),
+  selectNodes: (nodeIds) => {
+    const deduped = Array.from(new Set(nodeIds.filter(Boolean)));
+    set({
+      selectedNodeIds: deduped,
+      selectedNodeId: deduped[0] ?? null,
+    });
+  },
   setTerminalDock: (terminalDock) => set({ terminalDock }),
 
   openNodeWindow: async (node) => {
-    set({ selectedNodeId: node.id });
+    set({ selectedNodeIds: [node.id], selectedNodeId: node.id });
     try {
       switch (node.kind) {
         case "can_channel":
@@ -600,6 +625,60 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     }
   },
 
+  moveNodes: async (moves) => {
+    if (moves.length === 0) return;
+    const moveMap = new Map(moves.map((m) => [m.id, { x: m.x, y: m.y }]));
+    set((s) => {
+      if (!s.project) return s;
+      return {
+        project: {
+          ...s.project,
+          nodes: s.project.nodes.map((n) => {
+            const pos = moveMap.get(n.id);
+            return pos ? { ...n, position: pos } : n;
+          }),
+        },
+      };
+    });
+    try {
+      await api.moveNodes(moves);
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  setNodesEnabled: async (ids, enabled) => {
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+    if (uniqueIds.length === 0) return;
+    const idSet = new Set(uniqueIds);
+    set((s) => {
+      if (!s.project) return s;
+      return {
+        project: {
+          ...s.project,
+          nodes: s.project.nodes.map((n) =>
+            idSet.has(n.id)
+              ? ({ ...n, config: { ...n.config, enabled } } as TopologyNode)
+              : n
+          ),
+        },
+      };
+    });
+    try {
+      await api.setNodesEnabled(uniqueIds, enabled);
+      get().pushToast(
+        "info",
+        uniqueIds.length === 1
+          ? enabled
+            ? "已启用模组"
+            : "已停用模组"
+          : `${enabled ? "已启用" : "已停用"} ${uniqueIds.length} 个模组`
+      );
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
   resizeBus: async (nodeId, x, length) => {
     const clamped = Math.max(240, Math.min(2400, Math.round(length)));
     set((s) => {
@@ -652,12 +731,23 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
   },
 
   deleteNode: async (nodeId) => {
+    await get().deleteNodes([nodeId]);
+  },
+
+  deleteNodes: async (nodeIds) => {
+    const uniqueIds = Array.from(new Set(nodeIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return;
     try {
-      const project = await api.deleteNode(nodeId);
-      set((s) => ({
-        project,
-        selectedNodeId: s.selectedNodeId === nodeId ? null : s.selectedNodeId,
-      }));
+      const project = await api.deleteNodes(uniqueIds);
+      const removed = new Set(uniqueIds);
+      set((s) => {
+        const nextSelectedIds = s.selectedNodeIds.filter((id) => !removed.has(id));
+        return {
+          project,
+          selectedNodeIds: nextSelectedIds,
+          selectedNodeId: nextSelectedIds[0] ?? null,
+        };
+      });
     } catch (e) {
       get().pushToast("error", String(e));
     }

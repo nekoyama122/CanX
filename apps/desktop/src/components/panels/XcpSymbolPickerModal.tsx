@@ -4,6 +4,17 @@ import { Check, Plus, RefreshCw, Search, X } from "lucide-react";
 import { api } from "../../api/client";
 import { useCanxStore } from "../../store/useCanxStore";
 import type { A2lSymbolSummary, TopologyNode } from "../../types/canx";
+import { matchesWildcardTargets, normalizeWildcardPattern } from "../../utils/wildcardSearch";
+
+function normalizeSearchQuery(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => (tok.includes("*") || tok.includes("?") ? normalizeWildcardPattern(tok) : tok))
+    .join(" ");
+}
 
 interface XcpSymbolPickerWindowProps {
   nodeId?: string;
@@ -76,11 +87,20 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
   const runSearch = useCallback(() => {
     if (!nodeId) return;
     setLoading(true);
+    const normalized = normalizeSearchQuery(query);
     api
-      .xcpSearchSymbols(nodeId, query, kind, group || undefined, offset, pageSize)
+      .xcpSearchSymbols(nodeId, normalized, kind, group || undefined, offset, pageSize)
       .then((res) => {
-        setItems(res.items);
-        setTotal(res.total);
+        if (!query.trim()) {
+          setItems(res.items);
+          setTotal(res.total);
+        } else {
+          const filtered = res.items.filter((it) =>
+            matchesWildcardTargets([it.name, it.description, it.address_hex, it.unit], query)
+          );
+          setItems(filtered);
+          setTotal(filtered.length === res.items.length ? res.total : filtered.length);
+        }
       })
       .catch(() => {})
       .finally(() => setLoading(false));
@@ -132,6 +152,14 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
     return <div className="empty-state">未指定目标 XCP 节点或窗口。</div>;
   }
 
+  if (project && !node) {
+    return (
+      <div className="empty-state">
+        未找到对应的 XCP 模块节点（{nodeId}），该模组可能已被删除。
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: 6 }}>
       {/* Industrial Top Toolbar */}
@@ -173,6 +201,21 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
         </div>
       </div>
 
+      {node?.config.enabled === false && (
+        <div
+          style={{
+            padding: "5px 8px",
+            background: "#fff8eb",
+            border: "1px solid #f59e0b",
+            borderRadius: 2,
+            color: "#92400e",
+            fontSize: 11.5,
+          }}
+        >
+          提示：所属 XCP 模组当前处于停用（Disabled）状态，仍可预先编排观测/标定变量列表。
+        </div>
+      )}
+
       {/* Search & Filter Row */}
       <div className="ind-toolbar" style={{ padding: "4px 8px", gap: 6 }}>
         <div style={{ position: "relative", flex: 1 }}>
@@ -194,7 +237,7 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
               paddingRight: 24,
               fontFamily: "var(--font-mono)",
             }}
-            placeholder="支持 * / ? 通配符模糊搜索（如 *tqEm*、DFES_*、*_C，空格分隔多条件；双击行直接添加）..."
+            placeholder="支持 * / ? 通配符模糊搜索（如 *tqEm 或 *tqEm*、DFES_*、*_C，空格分隔多条件；双击行直接添加）..."
             value={query}
             autoFocus
             onChange={(e) => {

@@ -1,7 +1,7 @@
 //! XCP Master Session & Manager: CTO transactions, DAQ/Polling acquisition, HEX vs ECU
 //! consistency checking & locking, bidirectional sync, real-time XCP load telemetry, and MDF4 recording.
 
-use crate::a2l::{A2lDatabase, A2lSummary, A2lSymbolSummary, CharacteristicValue};
+use crate::a2l::{A2lDatabase, A2lSummary, A2lSymbolSummary, CharacteristicValue, XcpCanVariant};
 use crate::hex::HexImage;
 use crate::mdf4::{Mdf4ChannelSpec, Mdf4Writer, XcpRecordingStatus};
 use crate::protocol::*;
@@ -120,6 +120,16 @@ pub struct XcpSlaveCaps {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastTxFrameInfo {
+    pub id: u32,
+    pub is_extended: bool,
+    pub is_fd: bool,
+    pub brs: bool,
+    pub dlc: u8,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XcpSessionStatus {
     pub node_id: String,
     pub bus_id: Option<String>,
@@ -140,6 +150,139 @@ pub struct XcpSessionStatus {
     pub load: XcpLoadStats,
     pub recording: XcpRecordingStatus,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_tx_frame: Option<LastTxFrameInfo>,
+}
+
+pub fn describe_variant_diffs(proto: &XcpProtocolConfig, variants: &[XcpCanVariant]) -> String {
+    if variants.is_empty() {
+        return "A2L 中未定义 XCP_ON_CAN 变体".to_string();
+    }
+    let mut lines = Vec::with_capacity(variants.len() + 1);
+    lines.push("A2L XCP_ON_CAN 变体比对:".to_string());
+    for v in variants {
+        let mut diffs = Vec::new();
+        if proto.master_can_id != v.master_can_id {
+            diffs.push(format!(
+                "master_can_id: cfg=0x{:X} vs a2l=0x{:X}",
+                proto.master_can_id, v.master_can_id
+            ));
+        }
+        if proto.slave_can_id != v.slave_can_id {
+            diffs.push(format!(
+                "slave_can_id: cfg=0x{:X} vs a2l=0x{:X}",
+                proto.slave_can_id, v.slave_can_id
+            ));
+        }
+        let v_ext = v.master_is_extended || v.slave_is_extended;
+        if proto.is_extended != v_ext {
+            diffs.push(format!(
+                "is_extended: cfg={} vs a2l={}",
+                proto.is_extended, v_ext
+            ));
+        }
+        if proto.is_fd != v.is_fd {
+            diffs.push(format!("is_fd: cfg={} vs a2l={}", proto.is_fd, v.is_fd));
+        }
+        if proto.brs != v.brs {
+            diffs.push(format!("BRS: cfg={} vs a2l={}", proto.brs, v.brs));
+        }
+        if proto.max_cto != v.max_cto {
+            diffs.push(format!("max_cto: cfg={} vs a2l={}", proto.max_cto, v.max_cto));
+        }
+        if (proto.max_dto as u16) != v.max_dto {
+            diffs.push(format!("max_dto: cfg={} vs a2l={}", proto.max_dto, v.max_dto));
+        }
+        if diffs.is_empty() {
+            lines.push(format!(
+                "  - Variant #{} '{}' (0x{:X}/0x{:X}, is_fd={}, BRS={}, max_cto={}): MATCH",
+                v.index, v.name, v.master_can_id, v.slave_can_id, v.is_fd, v.brs, v.max_cto
+            ));
+        } else {
+            lines.push(format!(
+                "  - Variant #{} '{}' (0x{:X}/0x{:X}, is_fd={}, BRS={}, max_cto={}): MISMATCH [{}]",
+                v.index,
+                v.name,
+                v.master_can_id,
+                v.slave_can_id,
+                v.is_fd,
+                v.brs,
+                v.max_cto,
+                diffs.join(", ")
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+#[inline]
+fn variant_core_matches(proto: &XcpProtocolConfig, v: &XcpCanVariant) -> bool {
+    let ext_ok = proto.is_extended || (v.master_can_id <= 0x7FF && v.slave_can_id <= 0x7FF);
+    ext_ok
+        && proto.master_can_id == v.master_can_id
+        && proto.slave_can_id == v.slave_can_id
+        && proto.is_fd == v.is_fd
+        && proto.max_cto == v.max_cto
+        && (proto.max_dto as u16) == v.max_dto
+}
+
+/// Validate XCP protocol configuration before sending CONNECT to prevent illegal or mixed configs.
+pub fn validate_xcp_protocol_config(
+    proto: &XcpProtocolConfig,
+    variants: &[XcpCanVariant],
+) -> Result<(), String> {
+    let diff_report = describe_variant_diffs(proto, variants);
+
+    if proto.master_can_id >= 0x2000_0000
+        || proto.slave_can_id >= 0x2000_0000
+        || proto.broadcast_can_id.map_or(false, |b| b >= 0x2000_0000)
+    {
+        return Err(format!(
+            "非法 CAN ID 配置: master=0x{:X}, slave=0x{:X} 包含未剥离的 ASAM 标志位 (>= 0x20000000)\n{}",
+            proto.master_can_id, proto.slave_can_id, diff_report
+        ));
+    }
+
+    if !proto.is_extended && (proto.master_can_id > 0x7FF || proto.slave_can_id > 0x7FF) {
+        return Err(format!(
+            "非法 CAN ID 配置: Standard 11-bit 模式 (is_extended=false) 不允许超过 0x7FF (master=0x{:X}, slave=0x{:X})\n{}",
+            proto.master_can_id, proto.slave_can_id, diff_report
+        ));
+    }
+
+    if !proto.is_fd && (proto.max_cto > 8 || proto.max_dto > 8 || proto.brs) {
+        return Err(format!(
+            "非法混合配置: Classic CAN 模式 (is_fd=false) 不支持 max_cto={} / max_dto={} (>8) 或 BRS={}\n{}",
+            proto.max_cto, proto.max_dto, proto.brs, diff_report
+        ));
+    }
+
+    if proto.is_fd
+        && proto.max_cto <= 8
+        && proto.max_dto <= 8
+        && variants.iter().any(|v| v.is_fd && v.max_cto > 8)
+    {
+        return Err(format!(
+            "非法混合配置: CAN-FD 模式 (is_fd=true) 但 max_cto={}, max_dto={} (<=8)，与 A2L CAN-FD 变体不匹配\n{}",
+            proto.max_cto, proto.max_dto, diff_report
+        ));
+    }
+
+    if !variants.is_empty() && !variants.iter().any(|v| variant_core_matches(proto, v)) {
+        return Err(format!(
+            "非法/不匹配的混合 XCP 配置 (master=0x{:X}, slave=0x{:X}, is_extended={}, is_fd={}, BRS={}, max_cto={}, max_dto={}) 与任何 A2L 变体均不匹配\n{}",
+            proto.master_can_id,
+            proto.slave_can_id,
+            proto.is_extended,
+            proto.is_fd,
+            proto.brs,
+            proto.max_cto,
+            proto.max_dto,
+            diff_report
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +406,7 @@ pub struct XcpSession {
     pub calibration_lock_reason: RwLock<Option<String>>,
     pub diffs: RwLock<Vec<XcpCalDiffEntry>>,
     pub last_error: RwLock<Option<String>>,
+    pub last_tx_frame: RwLock<Option<LastTxFrameInfo>>,
 
     pub live_values: RwLock<HashMap<String, XcpLiveValue>>,
     pub scope: Arc<ScopeBuffer>,
@@ -309,6 +453,7 @@ impl XcpSession {
             calibration_lock_reason: RwLock::new(None),
             diffs: RwLock::new(Vec::new()),
             last_error: RwLock::new(None),
+            last_tx_frame: RwLock::new(None),
             live_values: RwLock::new(HashMap::new()),
             scope: Arc::new(ScopeBuffer::new(50_000)),
             load: RwLock::new(LoadWindow::default()),
@@ -337,6 +482,25 @@ impl XcpSession {
         let db = A2lDatabase::load_file(path).map_err(|e| e.to_string())?;
         let summary = db.summary();
         *self.a2l.write() = Some(Arc::new(db));
+        *self.a2l_summary_cache.write() = Some(summary.clone());
+        self.emit_changed();
+        Ok(summary)
+    }
+
+    pub fn select_a2l_variant(&self, variant_index: usize) -> Result<A2lSummary, String> {
+        let db = self
+            .a2l
+            .read()
+            .clone()
+            .ok_or_else(|| "尚未加载 A2L 文件".to_string())?;
+        if variant_index >= db.can_variants.len() {
+            return Err(format!(
+                "A2L XCP_ON_CAN 变体索引 {} 越界（共 {} 个变体）",
+                variant_index,
+                db.can_variants.len()
+            ));
+        }
+        let summary = db.summary_for_variant(variant_index);
         *self.a2l_summary_cache.write() = Some(summary.clone());
         self.emit_changed();
         Ok(summary)
@@ -430,6 +594,7 @@ impl XcpSession {
             load,
             recording,
             last_error: self.last_error.read().clone(),
+            last_tx_frame: self.last_tx_frame.read().clone(),
         }
     }
 
@@ -570,8 +735,8 @@ impl XcpSession {
             while rx.try_recv().is_ok() {}
         }
 
-        let retries = proto.max_retries.max(1);
-        let timeout = Duration::from_millis(proto.timeout_ms.max(100) as u64);
+        let retries = proto.max_retries;
+        let timeout = Duration::from_millis(proto.timeout_ms.max(50) as u64);
         let mut last_err = "XCP CTO timeout".to_string();
 
         for attempt in 0..=retries {
@@ -582,13 +747,50 @@ impl XcpSession {
                 proto.is_extended,
                 proto.is_fd,
                 format!("xcp_master:{}", self.node_id),
-            );
+            )
+            .with_brs(proto.is_fd && proto.brs);
             frame.timestamp_us = self.host.now_us();
+            let tx_info = LastTxFrameInfo {
+                id: frame.id,
+                is_extended: frame.is_extended,
+                is_fd: frame.is_fd,
+                brs: frame.brs,
+                dlc: frame.dlc,
+                data: frame.data.clone(),
+            };
+            *self.last_tx_frame.write() = Some(tx_info.clone());
             let bits = frame.estimated_bits();
             let byte_len = frame.data.len();
 
             let t0 = Instant::now();
-            self.host.send_can_frame(frame).await?;
+            if let Err(bus_err) = self.host.send_can_frame(frame).await {
+                let data_hex: String = tx_info
+                    .data
+                    .iter()
+                    .map(|b| format!("{:02X}", b))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let variants = self
+                    .a2l
+                    .read()
+                    .as_ref()
+                    .map(|d| d.can_variants.clone())
+                    .unwrap_or_default();
+                let variant_report = describe_variant_diffs(&proto, &variants);
+                return Err(format!(
+                    "{}\n实际发送帧: CAN ID=0x{:X} (is_extended={}, is_fd={}, BRS={}, DLC={}, data=[{}], retry={}/{})\n{}",
+                    bus_err,
+                    tx_info.id,
+                    tx_info.is_extended,
+                    tx_info.is_fd,
+                    tx_info.brs,
+                    tx_info.dlc,
+                    data_hex,
+                    attempt + 1,
+                    retries + 1,
+                    variant_report
+                ));
+            }
             self.load.write().record(bits, byte_len, true, false);
 
             let resp = {
@@ -618,13 +820,32 @@ impl XcpSession {
                     break;
                 }
                 Err(_) => {
+                    let data_hex: String = tx_info
+                        .data
+                        .iter()
+                        .map(|b| format!("{:02X}", b))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let variants = self
+                        .a2l
+                        .read()
+                        .as_ref()
+                        .map(|d| d.can_variants.clone())
+                        .unwrap_or_default();
+                    let variant_report = describe_variant_diffs(&proto, &variants);
                     last_err = format!(
-                        "XCP 应答超时 ({} ms, Master 0x{:X} -> Slave 0x{:X}, 第 {}/{} 次尝试)",
+                        "XCP 应答超时 ({} ms, 重试 {}/{} 次): TX CAN ID=0x{:X} (is_extended={}, is_fd={}, BRS={}, DLC={}, data=[{}]), 期望 Slave=0x{:X}\n{}",
                         proto.timeout_ms,
-                        proto.master_can_id,
-                        proto.slave_can_id,
                         attempt + 1,
-                        retries + 1
+                        retries + 1,
+                        tx_info.id,
+                        tx_info.is_extended,
+                        tx_info.is_fd,
+                        tx_info.brs,
+                        tx_info.dlc,
+                        data_hex,
+                        proto.slave_can_id,
+                        variant_report
                     );
                 }
             }
@@ -642,6 +863,21 @@ impl XcpSession {
         self: &Arc<Self>,
         cfg: &XcpMasterConfig,
     ) -> Result<XcpSessionStatus, String> {
+        let proto = self.protocol.read().clone();
+        let variants = self
+            .a2l
+            .read()
+            .as_ref()
+            .map(|d| d.can_variants.clone())
+            .unwrap_or_default();
+        if let Err(err) = validate_xcp_protocol_config(&proto, &variants) {
+            *self.state.write() = XcpConnectionState::Error;
+            *self.last_error.write() = Some(err.clone());
+            self.host.push_log(&self.node_id, "error", err.clone());
+            self.emit_changed();
+            return Err(err);
+        }
+
         *self.state.write() = XcpConnectionState::Connecting;
         *self.last_error.write() = None;
         self.emit_changed();
@@ -1857,28 +2093,57 @@ impl XcpManager {
     }
 
     pub async fn remove_session(&self, node_id: &str) {
-        let sess_opt = {
-            let mut map = self.sessions.write();
-            let removed = map.remove(node_id);
-            self.session_count.store(map.len(), Ordering::Relaxed);
-            removed
-        };
+        let sess_opt = self.sessions.read().get(node_id).cloned();
         if let Some(s) = sess_opt {
             let _ = s.stop_recording();
-            let _ = s.disconnect().await;
+            if matches!(
+                *s.state.read(),
+                XcpConnectionState::Connected | XcpConnectionState::Measuring
+            ) {
+                if tokio::time::timeout(Duration::from_millis(400), s.disconnect())
+                    .await
+                    .is_err()
+                {
+                    s.polling_stop.store(true, Ordering::SeqCst);
+                    *s.state.write() = XcpConnectionState::Disconnected;
+                }
+            } else {
+                s.polling_stop.store(true, Ordering::SeqCst);
+                *s.state.write() = XcpConnectionState::Disconnected;
+            }
+            let mut map = self.sessions.write();
+            if let Some(cur) = map.get(node_id) {
+                if Arc::ptr_eq(cur, &s) {
+                    map.remove(node_id);
+                }
+            }
+            self.session_count.store(map.len(), Ordering::Relaxed);
         }
     }
 
     pub async fn clear_all(&self) {
-        let list: Vec<Arc<XcpSession>> = {
-            let mut map = self.sessions.write();
-            self.session_count.store(0, Ordering::Relaxed);
-            map.drain().map(|(_, v)| v).collect()
-        };
-        for s in list {
+        let list: Vec<Arc<XcpSession>> = self.sessions.read().values().cloned().collect();
+        for s in &list {
             let _ = s.stop_recording();
-            let _ = s.disconnect().await;
+            if matches!(
+                *s.state.read(),
+                XcpConnectionState::Connected | XcpConnectionState::Measuring
+            ) {
+                if tokio::time::timeout(Duration::from_millis(400), s.disconnect())
+                    .await
+                    .is_err()
+                {
+                    s.polling_stop.store(true, Ordering::SeqCst);
+                    *s.state.write() = XcpConnectionState::Disconnected;
+                }
+            } else {
+                s.polling_stop.store(true, Ordering::SeqCst);
+                *s.state.write() = XcpConnectionState::Disconnected;
+            }
         }
+        let mut map = self.sessions.write();
+        map.clear();
+        self.session_count.store(0, Ordering::Relaxed);
     }
 }
 
@@ -2183,5 +2448,334 @@ ASAP2_VERSION 1 71
         assert_eq!(st.a2l.unwrap().measurement_count, 1);
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    struct CaptureXcpHost {
+        tx_frames: Mutex<Vec<CanFrame>>,
+        session_ref: RwLock<Option<Arc<XcpSession>>>,
+        respond_to_fd: AtomicBool,
+    }
+
+    impl CaptureXcpHost {
+        fn new(respond_to_fd: bool) -> Arc<Self> {
+            Arc::new(Self {
+                tx_frames: Mutex::new(Vec::new()),
+                session_ref: RwLock::new(None),
+                respond_to_fd: AtomicBool::new(respond_to_fd),
+            })
+        }
+    }
+
+    impl XcpHostBridge for CaptureXcpHost {
+        fn send_can_frame(&self, frame: CanFrame) -> BoxFut<'_, Result<(), String>> {
+            self.tx_frames.lock().unwrap().push(frame.clone());
+            if self.respond_to_fd.load(Ordering::Relaxed) {
+                let cmd = frame.data.first().copied().unwrap_or(0);
+                let resp = match cmd {
+                    CMD_CONNECT => Some(vec![PID_RES, RES_CAL_PAG | RES_DAQ, 0x00, 64, 64, 0, 1, 1]),
+                    CMD_GET_STATUS => Some(vec![PID_RES, 0, 0, 0, 0, 0]),
+                    CMD_DISCONNECT => Some(vec![PID_RES]),
+                    _ => Some(vec![PID_RES]),
+                };
+                if let (Some(payload), Some(sess)) = (resp, self.session_ref.read().clone()) {
+                    let rx_frame = CanFrame::new_data(
+                        &frame.bus_id,
+                        0x6B3,
+                        payload,
+                        frame.is_extended,
+                        frame.is_fd,
+                        "mock_ecu_fd",
+                    )
+                    .with_brs(frame.brs);
+                    let mut rx_frame = rx_frame;
+                    rx_frame.direction = FrameDirection::Rx;
+                    sess.on_can_frame(&rx_frame);
+                }
+            }
+            Box::pin(async { Ok(()) })
+        }
+
+        fn bus_bitrate(&self, _bus_id: &str) -> (u32, u32, bool) {
+            (500_000, 2_000_000, true)
+        }
+
+        fn now_us(&self) -> u64 {
+            1000
+        }
+
+        fn on_xcp_value_update(
+            &self,
+            _node_id: &str,
+            _symbol: &str,
+            _physical: f64,
+            _text: Option<String>,
+            _timestamp_us: u64,
+        ) {
+        }
+
+        fn push_log(&self, _node_id: &str, _level: &str, _msg: String) {}
+    }
+
+    const TWO_VARIANT_A2L: &str = r#"
+ASAP2_VERSION 1 71
+/begin PROJECT P ""
+  /begin MODULE M ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin IF_DATA XCP
+      /begin PROTOCOL_LAYER 0x0100 0x07D0 0x2710 0 0 0 0 0 8 8 BYTE_ORDER_MSB_LAST ADDRESS_GRANULARITY_BYTE /end PROTOCOL_LAYER
+      /begin XCP_ON_CAN
+        CAN_ID_MASTER 0x6B0
+        CAN_ID_SLAVE 0x6B1
+        TRANSPORT_LAYER_INSTANCE "CAN1"
+      /end XCP_ON_CAN
+      /begin XCP_ON_CAN
+        CAN_ID_MASTER 0x400006B2
+        CAN_ID_SLAVE 0x400006B3
+        TRANSPORT_LAYER_INSTANCE "CAN1_FD"
+        /begin CAN_FD
+          MAX_DLC 64
+          CAN_FD_DATA_TRANSFER_BAUDRATE 2000000
+          SAMPLE_POINT 75
+        /end CAN_FD
+      /end XCP_ON_CAN
+    /end IF_DATA
+    /begin MEASUREMENT sigA "" UWORD NO_COMPU_METHOD 0 0 0 100 ECU_ADDRESS 0x1000 /end MEASUREMENT
+  /end MODULE
+/end PROJECT
+"#;
+
+    #[test]
+    fn test_validate_mixed_xcp_configs_and_explicit_ext_override() {
+        let db = A2lDatabase::parse_str(TWO_VARIANT_A2L).unwrap();
+        let variants = &db.can_variants;
+        assert_eq!(variants.len(), 2);
+
+        // 1. Valid Classic CAN1 (0x6B0/0x6B1, is_extended=false, is_fd=false, max_cto=8)
+        let mut p_classic = XcpProtocolConfig::default();
+        p_classic.master_can_id = 0x6B0;
+        p_classic.slave_can_id = 0x6B1;
+        p_classic.is_extended = false;
+        p_classic.is_fd = false;
+        p_classic.brs = false;
+        p_classic.max_cto = 8;
+        p_classic.max_dto = 8;
+        assert!(validate_xcp_protocol_config(&p_classic, variants).is_ok());
+
+        // 2. Valid INCA Standard CAN1_FD (0x6B2/0x6B3, is_extended=false, is_fd=true, brs=true, max_cto=64)
+        let mut p_fd = XcpProtocolConfig::default();
+        p_fd.master_can_id = 0x6B2;
+        p_fd.slave_can_id = 0x6B3;
+        p_fd.is_extended = false;
+        p_fd.is_fd = true;
+        p_fd.brs = true;
+        p_fd.max_cto = 64;
+        p_fd.max_dto = 64;
+        assert!(validate_xcp_protocol_config(&p_fd, variants).is_ok());
+
+        // 3. Explicit is_extended=true override on valid <=0x7FF CAN1_FD IDs is permitted
+        let mut p_fd_ext = p_fd.clone();
+        p_fd_ext.is_extended = true;
+        assert!(validate_xcp_protocol_config(&p_fd_ext, variants).is_ok());
+
+        // 4. Reject unmasked ASAM flag bits (0x400006B2)
+        let mut p_raw = p_fd.clone();
+        p_raw.master_can_id = 0x4000_06B2;
+        assert!(validate_xcp_protocol_config(&p_raw, variants).is_err());
+
+        // 5. Reject mixed Variant A IDs (0x6B0/0x6B1) + FD format/CTO
+        let mut p_mixed_id_fd = p_fd.clone();
+        p_mixed_id_fd.master_can_id = 0x6B0;
+        p_mixed_id_fd.slave_can_id = 0x6B1;
+        let err_mixed = validate_xcp_protocol_config(&p_mixed_id_fd, variants).unwrap_err();
+        assert!(err_mixed.contains("CAN1"));
+        assert!(err_mixed.contains("CAN1_FD"));
+
+        // 6. Reject is_fd=true + max_cto=8 when FD variant expects 64
+        let mut p_fd_cto8 = p_fd.clone();
+        p_fd_cto8.max_cto = 8;
+        p_fd_cto8.max_dto = 8;
+        assert!(validate_xcp_protocol_config(&p_fd_cto8, variants).is_err());
+
+        // 7. Reject classic CAN with BRS=true or max_cto=64
+        let mut p_cc_brs = p_classic.clone();
+        p_cc_brs.brs = true;
+        assert!(validate_xcp_protocol_config(&p_cc_brs, variants).is_err());
+
+        // 8. Reject standard mode with >0x7FF CAN ID
+        let mut p_std_over = p_classic.clone();
+        p_std_over.master_can_id = 0x18DA00F1;
+        assert!(validate_xcp_protocol_config(&p_std_over, variants).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_inca_standard_fd_connect_variable_dlc_and_timeout_diag() {
+        let db = Arc::new(A2lDatabase::parse_str(TWO_VARIANT_A2L).unwrap());
+
+        // Part A: Successful INCA 0x6B2/0x6B3 standard 11-bit CAN FD connection with BRS & variable DLC
+        let host_ok = CaptureXcpHost::new(true);
+        let (tx, _) = broadcast::channel(16);
+        let sess = XcpSession::new("xcp_fd".into(), host_ok.clone(), tx);
+        *host_ok.session_ref.write() = Some(sess.clone());
+        *sess.a2l.write() = Some(db.clone());
+        *sess.a2l_summary_cache.write() = Some(db.summary());
+
+        // Switch summary cache to Variant 1 (CAN1_FD)
+        let s1 = sess.select_a2l_variant(1).unwrap();
+        assert_eq!(s1.xcp_params.as_ref().unwrap().master_can_id, Some(0x6B2));
+        assert!(s1.xcp_params.as_ref().unwrap().is_fd);
+
+        let mut cfg = XcpMasterConfig::default();
+        cfg.protocol.master_can_id = 0x6B2;
+        cfg.protocol.slave_can_id = 0x6B3;
+        cfg.protocol.is_extended = false;
+        cfg.protocol.is_fd = true;
+        cfg.protocol.brs = true;
+        cfg.protocol.max_dlc_required = false;
+        cfg.protocol.max_cto = 64;
+        cfg.protocol.max_dto = 64;
+        cfg.protocol.auto_check_consistency_on_connect = false;
+        sess.update_binding(Some("bus_fd".into()), cfg.protocol.clone());
+
+        let status = sess.connect(&cfg).await.unwrap();
+        assert_eq!(status.state, XcpConnectionState::Connected);
+        let tx_frames = host_ok.tx_frames.lock().unwrap().clone();
+        assert_eq!(tx_frames.len(), 2); // CONNECT + GET_STATUS
+        // CONNECT: 11-bit std, FD, BRS=true, DLC=2, [0xFF, 0x00]
+        assert_eq!(tx_frames[0].id, 0x6B2);
+        assert!(!tx_frames[0].is_extended);
+        assert!(tx_frames[0].is_fd);
+        assert!(tx_frames[0].brs);
+        assert_eq!(tx_frames[0].dlc, 2);
+        assert_eq!(tx_frames[0].data, vec![0xFF, 0x00]);
+        // GET_STATUS: DLC=1, [0xFD]
+        assert_eq!(tx_frames[1].dlc, 1);
+        assert_eq!(tx_frames[1].data, vec![0xFD]);
+
+        // Verify variable ISO FD DLC for 10-byte CTO -> DLC=9, padded to 12 bytes
+        let _ = sess.raw_cto(vec![0xF0; 10]).await.unwrap();
+        let last_tx = sess.status().last_tx_frame.unwrap();
+        assert_eq!(last_tx.dlc, 9);
+        assert_eq!(last_tx.data.len(), 12);
+
+        // Part B: Timeout produces rich TX frame + retry + per-variant diff diagnostic
+        let host_to = CaptureXcpHost::new(false);
+        let (tx2, _) = broadcast::channel(16);
+        let sess_to = XcpSession::new("xcp_to".into(), host_to.clone(), tx2);
+        *sess_to.a2l.write() = Some(db);
+        cfg.protocol.timeout_ms = 50;
+        cfg.protocol.max_retries = 1;
+        sess_to.update_binding(Some("bus_fd".into()), cfg.protocol.clone());
+
+        let err = sess_to.connect(&cfg).await.unwrap_err();
+        assert!(err.contains("0x6B2"));
+        assert!(err.contains("is_extended=false"));
+        assert!(err.contains("is_fd=true"));
+        assert!(err.contains("BRS=true"));
+        assert!(err.contains("DLC=2"));
+        assert!(err.contains("FF 00"));
+        assert!(err.contains("2/2"));
+        assert!(err.contains("CAN1"));
+        assert!(err.contains("CAN1_FD"));
+
+        // Part C: Mixed configuration fails pre-connect BEFORE sending any frame
+        let host_mix = CaptureXcpHost::new(false);
+        let (tx3, _) = broadcast::channel(16);
+        let sess_mix = XcpSession::new("xcp_mix".into(), host_mix.clone(), tx3);
+        *sess_mix.a2l.write() = Some(Arc::new(A2lDatabase::parse_str(TWO_VARIANT_A2L).unwrap()));
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.protocol.master_can_id = 0x6B0;
+        bad_cfg.protocol.slave_can_id = 0x6B1;
+        bad_cfg.protocol.is_fd = true;
+        sess_mix.update_binding(Some("bus_fd".into()), bad_cfg.protocol.clone());
+        let mix_err = sess_mix.connect(&bad_cfg).await.unwrap_err();
+        assert!(mix_err.contains("MISMATCH"));
+        assert!(host_mix.tx_frames.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_xcp_manager_remove_session_routes_disconnect_reply_without_timeout_stall() {
+        struct ManagerRoutingHost {
+            mgr: RwLock<Option<std::sync::Weak<XcpManager>>>,
+            tx_cmds: Mutex<Vec<u8>>,
+        }
+
+        impl XcpHostBridge for ManagerRoutingHost {
+            fn send_can_frame(&self, frame: CanFrame) -> BoxFut<'_, Result<(), String>> {
+                let cmd = frame.data.first().copied().unwrap_or(0);
+                self.tx_cmds.lock().unwrap().push(cmd);
+                let resp = match cmd {
+                    CMD_CONNECT => vec![PID_RES, RES_CAL_PAG | RES_DAQ, 0x00, 8, 8, 0, 1, 1],
+                    CMD_GET_STATUS => vec![PID_RES, 0, 0, 0, 0, 0],
+                    CMD_DISCONNECT => vec![PID_RES],
+                    _ => vec![PID_RES],
+                };
+                if let Some(mgr) = self.mgr.read().as_ref().and_then(|w| w.upgrade()) {
+                    let mut rx_frame = CanFrame::new_data(
+                        &frame.bus_id,
+                        0x601,
+                        resp,
+                        false,
+                        false,
+                        "mock_ecu_mgr",
+                    );
+                    rx_frame.direction = FrameDirection::Rx;
+                    mgr.on_can_frame(&rx_frame);
+                }
+                Box::pin(async { Ok(()) })
+            }
+
+            fn bus_bitrate(&self, _bus_id: &str) -> (u32, u32, bool) {
+                (500_000, 2_000_000, false)
+            }
+
+            fn now_us(&self) -> u64 {
+                1000
+            }
+
+            fn on_xcp_value_update(
+                &self,
+                _node_id: &str,
+                _symbol: &str,
+                _physical: f64,
+                _text: Option<String>,
+                _timestamp_us: u64,
+            ) {
+            }
+
+            fn push_log(&self, _node_id: &str, _level: &str, _msg: String) {}
+        }
+
+        let host = Arc::new(ManagerRoutingHost {
+            mgr: RwLock::new(None),
+            tx_cmds: Mutex::new(Vec::new()),
+        });
+        let mgr = XcpManager::new(host.clone());
+        *host.mgr.write() = Some(Arc::downgrade(&mgr));
+
+        let sess = mgr.get_or_create("xcp_node_1");
+        let mut cfg = XcpMasterConfig::default();
+        cfg.protocol.master_can_id = 0x600;
+        cfg.protocol.slave_can_id = 0x601;
+        cfg.protocol.timeout_ms = 1000;
+        cfg.protocol.max_retries = 2;
+        cfg.protocol.auto_check_consistency_on_connect = false;
+        sess.update_binding(Some("bus_live".into()), cfg.protocol.clone());
+
+        let st = sess.connect(&cfg).await.unwrap();
+        assert_eq!(st.state, XcpConnectionState::Connected);
+        host.tx_cmds.lock().unwrap().clear();
+
+        let t0 = Instant::now();
+        mgr.remove_session("xcp_node_1").await;
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "remove_session stalled for {:?} instead of routing DISCONNECT PID_RES",
+            elapsed
+        );
+        assert!(mgr.get("xcp_node_1").is_none());
+        let sent = host.tx_cmds.lock().unwrap().clone();
+        assert_eq!(sent, vec![CMD_DISCONNECT]);
     }
 }
