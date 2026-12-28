@@ -21,6 +21,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait McpBackend: Send + Sync + 'static {
     fn get_topology_json(&self) -> Value;
     fn get_dbc_summary(&self, bus_id: Option<&str>) -> Value;
+    fn reload_dbcs(&self, _bus_id: Option<&str>) -> Result<Value, String> {
+        Err("reload_dbcs not implemented".to_string())
+    }
     fn get_sysvars_json(&self) -> Value;
     fn set_sysvar(&self, name: &str, value: Value) -> Result<Value, String>;
     fn define_sysvar(&self, args: Value) -> Result<Value, String>;
@@ -62,6 +65,14 @@ pub trait McpBackend: Send + Sync + 'static {
         case_ids: Option<Vec<String>>,
         stop_on_fail: Option<bool>,
     ) -> BoxFuture<'_, Result<Value, String>>;
+    fn export_test_report(
+        &self,
+        _node_id: &str,
+        _format: &str,
+        _output_path: Option<&str>,
+    ) -> Result<Value, String> {
+        Err("export_test_report not implemented".to_string())
+    }
     fn is_safe_mode_unlocked(&self) -> bool;
 
     // --- XCP Calibration & Experiment Panel MCP Interface ---
@@ -256,6 +267,10 @@ async fn dispatch_tool_call(
             let bus_id = args.get("bus_id").and_then(|v| v.as_str());
             Ok(backend.get_dbc_summary(bus_id))
         }
+        "dbc_reload" => {
+            let bus_id = args.get("bus_id").and_then(|v| v.as_str());
+            backend.reload_dbcs(bus_id)
+        }
         "sysvar_list" => {
             let filter_group = args.get("group").and_then(|v| v.as_str());
             let all = backend.get_sysvars_json();
@@ -339,6 +354,12 @@ async fn dispatch_tool_call(
                 });
             let stop_on_fail = args.get("stop_on_fail").and_then(|v| v.as_bool());
             backend.run_automation(node_id, case_ids, stop_on_fail).await
+        }
+        "automation_export_report" => {
+            let node_id = args.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("html");
+            let output_path = args.get("output_path").and_then(|v| v.as_str());
+            backend.export_test_report(node_id, format, output_path)
         }
         xcp_tool if xcp_tool.starts_with("xcp_") => {
             backend.xcp_dispatch(xcp_tool, args, allow_real).await
@@ -450,6 +471,16 @@ fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "bus_id": { "type": "string", "description": "Optional bus_id to filter" }
+                }
+            }
+        },
+        {
+            "name": "dbc_reload",
+            "description": "Force reload DBC files from disk for a CAN bus (or all buses if bus_id is omitted), refreshing the in-memory decode cache and Python stubs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bus_id": { "type": "string", "description": "Optional bus_id; omit to reload all CAN buses" }
                 }
             }
         },
@@ -613,6 +644,26 @@ fn mcp_tool_definitions() -> Value {
                     "stop_on_fail": {
                         "type": "boolean",
                         "description": "Optional override: halt remaining testcases on first failure."
+                    }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "automation_export_report",
+            "description": "Export the latest test run snapshot of an Automation Test Module to a CANoe-style HTML report, JSON snapshot, or JUnit XML file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "ID of the automation_script node" },
+                    "format": {
+                        "type": "string",
+                        "enum": ["html", "json", "junit_xml"],
+                        "description": "Report output format (default: html)"
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional output file path. If omitted, saves inside the module's configured reports directory."
                     }
                 },
                 "required": ["node_id"]
@@ -878,4 +929,107 @@ fn mcp_tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MockBackend {
+        unlocked: AtomicBool,
+    }
+
+    impl McpBackend for MockBackend {
+        fn get_topology_json(&self) -> Value { json!({}) }
+        fn get_dbc_summary(&self, _bus_id: Option<&str>) -> Value { json!({}) }
+        fn reload_dbcs(&self, bus_id: Option<&str>) -> Result<Value, String> {
+            Ok(json!({ "reloaded": true, "bus_id": bus_id }))
+        }
+        fn get_sysvars_json(&self) -> Value { json!([]) }
+        fn set_sysvar(&self, name: &str, _value: Value) -> Result<Value, String> {
+            if !self.is_safe_mode_unlocked() && name == "Real::Cal" {
+                Err("MCP 锁已锁定（Safe Mode）：请先解锁 MCP 锁".into())
+            } else {
+                Ok(json!({ "name": name }))
+            }
+        }
+        fn define_sysvar(&self, _args: Value) -> Result<Value, String> { Ok(json!({})) }
+        fn remove_sysvar(&self, _name: &str) -> Result<Value, String> { Ok(json!({})) }
+        fn add_topology_node(&self, _args: Value) -> Result<Value, String> { Ok(json!({})) }
+        fn update_topology_node(&self, _args: Value) -> Result<Value, String> { Ok(json!({})) }
+        fn delete_topology_node(&self, _node_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn connect_topology_nodes(&self, _args: Value) -> Result<Value, String> { Ok(json!({})) }
+        fn disconnect_topology_edge(&self, _args: Value) -> Result<Value, String> { Ok(json!({})) }
+        fn control_measurement(&self, _action: &str) -> BoxFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn send_frame(&self, _bus_id: &str, _id: u32, _data: Vec<u8>, _is_fd: bool, allow_real_hw: bool) -> Result<Value, String> {
+            if !allow_real_hw {
+                Err("MCP 锁已锁定（Safe Mode）：请先解锁 MCP 锁".into())
+            } else {
+                Ok(json!({ "sent": true }))
+            }
+        }
+        fn send_signal(&self, _bus_id: &str, _message: &str, _signals: Value, allow_real_hw: bool) -> Result<Value, String> {
+            if !allow_real_hw {
+                Err("MCP 锁已锁定（Safe Mode）：请先解锁 MCP 锁".into())
+            } else {
+                Ok(json!({ "sent": true }))
+            }
+        }
+        fn query_trace(&self, _bus_id: Option<&str>, _id_hex: Option<&str>, _text: Option<&str>, _limit: usize) -> Value { json!({}) }
+        fn get_scope_stats(&self, _signal_key: &str, _last_sec: Option<f64>) -> Value { json!({}) }
+        fn control_replay(&self, _node_id: &str, _action: &str, _value: Option<f64>) -> Result<Value, String> { Ok(json!({})) }
+        fn list_automation_cases(&self, _node_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn run_automation(&self, _node_id: &str, _case_ids: Option<Vec<String>>, _stop_on_fail: Option<bool>) -> BoxFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn is_safe_mode_unlocked(&self) -> bool {
+            self.unlocked.load(Ordering::Relaxed)
+        }
+        fn xcp_dispatch(&self, tool_name: &str, _args: Value, allow_real_hw: bool) -> BoxFuture<'_, Result<Value, String>> {
+            let t = tool_name.to_string();
+            Box::pin(async move {
+                if !allow_real_hw && (t == "xcp_write_characteristic" || t == "xcp_raw_cto") {
+                    Err("MCP 锁已锁定（Safe Mode）：请先解锁 MCP 锁".into())
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tool_defs_dbc_reload_and_lock_is_error() {
+        let defs = mcp_tool_definitions();
+        let arr = defs.as_array().unwrap();
+        assert!(arr.iter().any(|t| t["name"] == "dbc_reload"));
+
+        let backend = MockBackend { unlocked: AtomicBool::new(false) };
+
+        let reload_res = dispatch_tool_call(&backend, "dbc_reload", json!({ "bus_id": "bus_1" })).await.unwrap();
+        assert!(reload_res.get("isError").is_none());
+        assert!(reload_res["content"][0]["text"].as_str().unwrap().contains("bus_1"));
+
+        for (tool, args) in [
+            ("bus_send_frame", json!({ "bus_id": "b", "id": 1, "data": [1] })),
+            ("bus_send_signal", json!({ "bus_id": "b", "message": "M", "signals": {} })),
+            ("sysvar_set", json!({ "name": "Real::Cal", "value": 1 })),
+            ("xcp_write_characteristic", json!({ "node_id": "x", "symbol": "s", "value": 1 })),
+            ("xcp_raw_cto", json!({ "node_id": "x", "bytes": [253] })),
+        ] {
+            let res = dispatch_tool_call(&backend, tool, args).await.unwrap();
+            assert_eq!(res["isError"], json!(true), "expected isError=true for locked {}", tool);
+            assert!(res["content"][0]["text"].as_str().unwrap().contains("解锁 MCP 锁"));
+        }
+
+        backend.unlocked.store(true, Ordering::Relaxed);
+        let ok_res = dispatch_tool_call(&backend, "bus_send_frame", json!({ "bus_id": "b", "id": 1, "data": [1] })).await.unwrap();
+        assert!(ok_res.get("isError").is_none());
+    }
 }

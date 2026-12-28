@@ -1,3 +1,4 @@
+use crate::xcp_engine::mcp_lock_blocked_message;
 use canx_codec::{DbcDatabase, LogRecording};
 use canx_core::{
     BusMode, CanFrame, CanxProject, FrameDirection, MeasurementState, NodeKind, NodeLogEvent,
@@ -12,8 +13,9 @@ use canx_mcp::{BoxFuture, McpBackend};
 use canx_pybridge::{
     discover_test_suite as py_discover_test_suite, generate_python_stubs,
     resolve_python_executable, CoreToPyMessage, PyNodeDescriptor, PyToCoreMessage, PythonBridge,
-    TestCaseRuntime, TestCaseVerdict, TestRunSnapshot, TestRunStatus, TestStepEvent,
-    TestSuiteDiscovery, TestTreeNode,
+    ReportBlock, ReportExternalRef, ReportKeyValue, ReportRequirement, ReportTraceFrameRow,
+    TestCaseRuntime, TestCaseVerdict, TestReportMetadata, TestRunSnapshot, TestRunStatus,
+    TestStepEvent, TestSuiteDiscovery, TestTreeNode,
 };
 use canx_storage::{
     FixedTraceRow, ScopeBuffer, ScopeSeriesWindow, TraceBuffer, TracePage, TraceQuery, TraceStatRow,
@@ -58,6 +60,29 @@ pub struct CustomModuleEvent {
     pub timestamp_us: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalCustomModuleCandidate {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub ui_mode: canx_core::CustomUiMode,
+    pub enable_python: bool,
+    pub port_count: usize,
+    pub widget_count: usize,
+    pub source_module_dir: String,
+    pub config: canx_core::CustomModuleConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportCustomModuleResult {
+    pub project: CanxProject,
+    pub imported_node: TopologyNode,
+    pub original_id: String,
+    pub original_name: String,
+    pub id_renamed: bool,
+    pub name_renamed: bool,
+}
+
 struct ReplaySession {
     node_id: String,
     bus_id: String,
@@ -98,6 +123,7 @@ pub struct CanxEngine {
     pub project: RwLock<CanxProject>,
     pub dirty: AtomicBool,
     pub bus_dbcs: RwLock<HashMap<String, DbcDatabase>>,
+    pub bus_dbc_fingerprints: RwLock<HashMap<String, Vec<(PathBuf, u64)>>>,
     pub sysvars: Arc<SysVarStore>,
     pub trace: Arc<TraceBuffer>,
     pub scope: Arc<ScopeBuffer>,
@@ -176,6 +202,7 @@ impl CanxEngine {
             project: RwLock::new(project),
             dirty: AtomicBool::new(false),
             bus_dbcs: RwLock::new(HashMap::new()),
+            bus_dbc_fingerprints: RwLock::new(HashMap::new()),
             sysvars,
             trace: Arc::new(TraceBuffer::new(200_000)),
             scope: Arc::new(ScopeBuffer::new(50_000)),
@@ -911,15 +938,9 @@ impl CanxEngine {
         let (need_dbc_reload, need_channel_apply, need_replay_reload) = {
             let mut proj = self.project.write();
             let old_node = proj.nodes.iter().find(|n| n.id == node.id);
-            let old_dbcs = old_node.and_then(|n| match &n.kind {
-                NodeKind::CanBus(c) => Some(c.dbc_files.clone()),
-                _ => None,
-            });
-            let new_dbcs = match &node.kind {
-                NodeKind::CanBus(c) => Some(c.dbc_files.clone()),
-                _ => None,
-            };
-            let dbc_changed = old_dbcs != new_dbcs;
+            let is_can_bus = matches!(old_node.map(|n| &n.kind), Some(NodeKind::CanBus(_)))
+                || matches!(&node.kind, NodeKind::CanBus(_));
+            let dbc_changed = is_can_bus;
             let ch_touched = matches!(old_node.map(|n| &n.kind), Some(NodeKind::CanChannel(_)))
                 || matches!(&node.kind, NodeKind::CanChannel(_));
             let replay_touched = matches!(
@@ -1327,34 +1348,164 @@ impl CanxEngine {
         Ok(cloned)
     }
 
-    pub fn reload_all_dbcs(&self) {
+    pub fn reload_bus_dbcs(&self, bus_id: Option<&str>) -> Result<Value, String> {
         let root = self.project_root.read().clone();
         let proj = self.project.read().clone();
-        let mut map = HashMap::new();
 
-        for node in &proj.nodes {
-            if let NodeKind::CanBus(cfg) = &node.kind {
-                let mut merged = DbcDatabase::default();
-                for rel in &cfg.dbc_files {
-                    let p = resolve_path(&root, rel);
-                    match DbcDatabase::from_file(&p) {
-                        Ok(db) => merged.merge_from(db),
-                        Err(e) => {
-                            self.push_log(
-                                &node.id,
-                                "warn",
-                                format!("Failed to load DBC '{}': {}", p.display(), e),
-                            );
-                        }
-                    }
-                }
-                map.insert(node.id.clone(), merged);
+        if let Some(bid) = bus_id {
+            let exists = proj
+                .nodes
+                .iter()
+                .any(|n| n.id == bid && matches!(n.kind, NodeKind::CanBus(_)));
+            if !exists {
+                return Err(format!("CAN 总线 '{}' 不存在", bid));
             }
         }
-        *self.bus_dbcs.write() = map;
+
+        let mut updated_dbcs: HashMap<String, DbcDatabase> = if bus_id.is_some() {
+            self.bus_dbcs.read().clone()
+        } else {
+            HashMap::new()
+        };
+        let mut updated_fps: HashMap<String, Vec<(PathBuf, u64)>> = if bus_id.is_some() {
+            self.bus_dbc_fingerprints.read().clone()
+        } else {
+            HashMap::new()
+        };
+
+        let mut buses_summary = Vec::new();
+        for node in &proj.nodes {
+            let NodeKind::CanBus(cfg) = &node.kind else {
+                continue;
+            };
+            if let Some(target_bid) = bus_id {
+                if node.id != target_bid {
+                    continue;
+                }
+            }
+            let mut merged = DbcDatabase::default();
+            let mut fps = Vec::with_capacity(cfg.dbc_files.len());
+            let mut loaded_files = 0usize;
+            let mut total_messages = 0usize;
+            let mut errors = Vec::new();
+            for rel in &cfg.dbc_files {
+                let p = resolve_path(&root, rel);
+                let fp = file_bytes_fingerprint(&p);
+                fps.push((p.clone(), fp));
+                match DbcDatabase::from_file(&p) {
+                    Ok(db) => {
+                        loaded_files += 1;
+                        total_messages += db.messages_by_id.len();
+                        merged.merge_from(db);
+                    }
+                    Err(e) => {
+                        let msg = format!("Failed to load DBC '{}': {}", p.display(), e);
+                        self.push_log(&node.id, "warn", &msg);
+                        errors.push(msg);
+                    }
+                }
+            }
+            updated_dbcs.insert(node.id.clone(), merged);
+            updated_fps.insert(node.id.clone(), fps);
+            buses_summary.push(json!({
+                "bus_id": node.id,
+                "bus_name": node.name,
+                "file_count": cfg.dbc_files.len(),
+                "loaded_files": loaded_files,
+                "message_count": total_messages,
+                "errors": errors,
+            }));
+        }
+
+        *self.bus_dbcs.write() = updated_dbcs;
+        *self.bus_dbc_fingerprints.write() = updated_fps;
+        self.sync_stubs();
+
+        Ok(json!({
+            "reloaded": true,
+            "buses": buses_summary,
+        }))
+    }
+
+    pub fn reload_dbcs_if_modified(&self) -> bool {
+        let root = self.project_root.read().clone();
+        let proj = self.project.read().clone();
+
+        let bus_configs: Vec<(String, Vec<String>)> = proj
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::CanBus(cfg) => Some((n.id.clone(), cfg.dbc_files.clone())),
+                _ => None,
+            })
+            .collect();
+
+        let mut modified_buses = Vec::new();
+        let mut bus_set_changed = false;
+        {
+            let fps_map = self.bus_dbc_fingerprints.read();
+            if fps_map.len() != bus_configs.len() {
+                bus_set_changed = true;
+            }
+            for (bid, dbc_files) in &bus_configs {
+                let current_fps: Vec<(PathBuf, u64)> = dbc_files
+                    .iter()
+                    .map(|rel| {
+                        let p = resolve_path(&root, rel);
+                        let fp = file_bytes_fingerprint(&p);
+                        (p, fp)
+                    })
+                    .collect();
+                if fps_map.get(bid) != Some(&current_fps) {
+                    modified_buses.push(bid.clone());
+                }
+            }
+        }
+
+        if !bus_set_changed && modified_buses.is_empty() {
+            return false;
+        }
+
+        if bus_set_changed {
+            let _ = self.reload_bus_dbcs(None);
+        } else {
+            let mut dbcs = self.bus_dbcs.read().clone();
+            let mut fps_map = self.bus_dbc_fingerprints.read().clone();
+            for bid in &modified_buses {
+                if let Some(cfg) = bus_configs.iter().find(|(id, _)| id == bid).map(|(_, c)| c) {
+                    let mut merged = DbcDatabase::default();
+                    let mut fps = Vec::with_capacity(cfg.len());
+                    for rel in cfg {
+                        let p = resolve_path(&root, rel);
+                        fps.push((p.clone(), file_bytes_fingerprint(&p)));
+                        match DbcDatabase::from_file(&p) {
+                            Ok(db) => merged.merge_from(db),
+                            Err(e) => {
+                                self.push_log(
+                                    bid,
+                                    "warn",
+                                    format!("Failed to load DBC '{}': {}", p.display(), e),
+                                );
+                            }
+                        }
+                    }
+                    dbcs.insert(bid.clone(), merged);
+                    fps_map.insert(bid.clone(), fps);
+                }
+            }
+            *self.bus_dbcs.write() = dbcs;
+            *self.bus_dbc_fingerprints.write() = fps_map;
+            self.sync_stubs();
+        }
+        true
+    }
+
+    pub fn reload_all_dbcs(&self) {
+        let _ = self.reload_bus_dbcs(None);
     }
 
     pub fn list_bus_dbc_files(&self, bus_id: &str) -> Vec<Value> {
+        self.reload_dbcs_if_modified();
         let root = self.project_root.read().clone();
         let proj = self.project.read().clone();
         let Some(node) = proj.nodes.iter().find(|n| n.id == bus_id) else {
@@ -1413,6 +1564,7 @@ impl CanxEngine {
         bus_id: Option<&str>,
         dbc_path: Option<&str>,
     ) -> Result<Value, String> {
+        self.reload_dbcs_if_modified();
         let root = self.project_root.read().clone();
         let proj = self.project.read().clone();
 
@@ -1705,6 +1857,7 @@ impl CanxEngine {
         if *self.state.read() == MeasurementState::Running {
             return Ok(());
         }
+        self.reload_dbcs_if_modified();
         // Clear previous live-bus and sysvar scope samples so fresh measurement starts cleanly from t=0
         {
             let proj = self.project.read();
@@ -2160,6 +2313,7 @@ impl CanxEngine {
                 suite_name,
                 total_cases,
                 case_order,
+                tree,
             } => {
                 self.run_case_orders
                     .write()
@@ -2178,7 +2332,9 @@ impl CanxEngine {
                         snap.skipped_count = 0;
                         snap.current_case_id = None;
                         snap.started_at_ms = Some(now_epoch_ms());
+                        snap.finished_at_ms = None;
                         snap.elapsed_ms = 0;
+                        snap.tree = tree;
                         snap.summary = format!("Running 0/{} test cases...", total_cases);
                         // Reset only the selected cases while preserving verdicts of unselected cases
                         for cid in &case_order {
@@ -2189,6 +2345,8 @@ impl CanxEngine {
                                 entry.error = None;
                                 entry.started_at_ms = None;
                                 entry.finished_at_ms = None;
+                                entry.comments.clear();
+                                entry.requirements.clear();
                             }
                         }
                         Some(snap.clone())
@@ -2207,6 +2365,9 @@ impl CanxEngine {
                 name,
                 group_path,
                 timestamp_ms,
+                description,
+                req_ids,
+                tags,
             } => {
                 let snap_opt = {
                     let mut map = self.test_runs.write();
@@ -2228,6 +2389,11 @@ impl CanxEngine {
                                 error: None,
                                 started_at_ms: Some(timestamp_ms),
                                 finished_at_ms: None,
+                                description,
+                                req_ids,
+                                tags,
+                                requirements: Vec::new(),
+                                comments: Vec::new(),
                             },
                         );
                         snap.summary = format!(
@@ -2243,6 +2409,114 @@ impl CanxEngine {
                 };
                 if let Some(snap) = snap_opt {
                     let _ = self.test_run_events.send(snap);
+                }
+            }
+            PyToCoreMessage::TestReportMeta {
+                run_id: _,
+                node_id,
+                case_id,
+                action,
+                key,
+                value,
+                extra,
+            } => {
+                let snap_opt = {
+                    let mut map = self.test_runs.write();
+                    if let Some(snap) = map.get_mut(&node_id) {
+                        match action.as_str() {
+                            "title" => snap.report_meta.title = Some(value),
+                            "sut_info" => snap.report_meta.sut_info.push(ReportKeyValue { key, value }),
+                            "engineer_info" => snap.report_meta.engineer_info.push(ReportKeyValue { key, value }),
+                            "setup_info" => snap.report_meta.setup_info.push(ReportKeyValue { key, value }),
+                            "external_ref" => snap.report_meta.external_refs.push(ReportExternalRef {
+                                title: key,
+                                url: value,
+                                description: extra.unwrap_or_default(),
+                            }),
+                            "case_description" => {
+                                if let Some(cid) = case_id.as_deref() {
+                                    if let Some(c) = snap.cases.get_mut(cid) {
+                                        c.description = value;
+                                    }
+                                }
+                            }
+                            "case_requirement" => {
+                                if let Some(cid) = case_id.as_deref() {
+                                    if let Some(c) = snap.cases.get_mut(cid) {
+                                        if !c.req_ids.contains(&key) {
+                                            c.req_ids.push(key.clone());
+                                        }
+                                        c.requirements.push(ReportRequirement {
+                                            id: key,
+                                            title: value,
+                                            url: extra,
+                                        });
+                                    }
+                                }
+                            }
+                            "case_comment" => {
+                                if let Some(cid) = case_id.as_deref() {
+                                    if let Some(c) = snap.cases.get_mut(cid) {
+                                        c.comments.push(value);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap_opt {
+                    let _ = self.test_run_events.send(snap);
+                }
+            }
+            PyToCoreMessage::RequestReportCapture {
+                run_id: _,
+                node_id,
+                req_id,
+                kind,
+                params,
+            } => {
+                let resp = match kind.as_str() {
+                    "scope" => match self.capture_scope_series(&node_id, &params) {
+                        Ok(data) => CoreToPyMessage::ReportCaptureResponse {
+                            req_id,
+                            ok: true,
+                            data,
+                            error: None,
+                        },
+                        Err(e) => CoreToPyMessage::ReportCaptureResponse {
+                            req_id,
+                            ok: false,
+                            data: Value::Null,
+                            error: Some(e),
+                        },
+                    },
+                    "trace" => match self.capture_trace_rows(&node_id, &params) {
+                        Ok(frames) => CoreToPyMessage::ReportCaptureResponse {
+                            req_id,
+                            ok: true,
+                            data: json!({ "frames": frames }),
+                            error: None,
+                        },
+                        Err(e) => CoreToPyMessage::ReportCaptureResponse {
+                            req_id,
+                            ok: false,
+                            data: Value::Null,
+                            error: Some(e),
+                        },
+                    },
+                    other => CoreToPyMessage::ReportCaptureResponse {
+                        req_id,
+                        ok: false,
+                        data: Value::Null,
+                        error: Some(format!("Unknown report capture kind: {}", other)),
+                    },
+                };
+                if let Some(ref bridge) = *self.py_bridge.lock().await {
+                    bridge.send(resp);
                 }
             }
             PyToCoreMessage::TestStep {
@@ -2280,6 +2554,19 @@ impl CanxEngine {
                 error,
                 timestamp_ms,
             } => {
+                let auto_trace_cfg = if verdict == TestCaseVerdict::Failed {
+                    self.get_report_config_for_node(&node_id)
+                        .filter(|c| c.auto_capture_trace_on_fail && c.auto_capture_trace_count > 0)
+                        .map(|c| c.auto_capture_trace_count)
+                } else {
+                    None
+                };
+                let auto_trace_frames = auto_trace_cfg.and_then(|count| {
+                    self.capture_trace_rows(&node_id, &json!({ "last_n": count }))
+                        .ok()
+                        .filter(|f| !f.is_empty())
+                });
+
                 let snap_opt = {
                     let mut map = self.test_runs.write();
                     if let Some(snap) = map.get_mut(&node_id) {
@@ -2297,15 +2584,25 @@ impl CanxEngine {
                         if let Some(st) = snap.started_at_ms {
                             snap.elapsed_ms = timestamp_ms.saturating_sub(st);
                         }
-                        let started = snap
+                        let (started, desc, req_ids, tags, requirements, comments) = snap
                             .cases
                             .get(&case_id)
-                            .and_then(|c| c.started_at_ms);
+                            .map(|c| {
+                                (
+                                    c.started_at_ms,
+                                    c.description.clone(),
+                                    c.req_ids.clone(),
+                                    c.tags.clone(),
+                                    c.requirements.clone(),
+                                    c.comments.clone(),
+                                )
+                            })
+                            .unwrap_or_default();
                         snap.cases.insert(
                             case_id.clone(),
                             TestCaseRuntime {
-                                case_id,
-                                name,
+                                case_id: case_id.clone(),
+                                name: name.clone(),
                                 group_path,
                                 verdict,
                                 runtime_ms,
@@ -2313,8 +2610,35 @@ impl CanxEngine {
                                 error,
                                 started_at_ms: started,
                                 finished_at_ms: Some(timestamp_ms),
+                                description: desc,
+                                req_ids,
+                                tags,
+                                requirements,
+                                comments,
                             },
                         );
+                        if let Some(frames) = auto_trace_frames {
+                            let elapsed_ms = snap
+                                .started_at_ms
+                                .map(|st| timestamp_ms.saturating_sub(st))
+                                .unwrap_or(snap.elapsed_ms);
+                            snap.steps.push(TestStepEvent {
+                                timestamp_ms,
+                                elapsed_ms,
+                                case_id,
+                                case_name: name,
+                                level: "info".to_string(),
+                                message: format!("Auto-captured CAN trace on failure ({} frames)", frames.len()),
+                                detail: None,
+                                ident: Some("AUTO".to_string()),
+                                phase: Some("after_each".to_string()),
+                                indent: 0,
+                                block: Some(ReportBlock::TraceSnippet {
+                                    title: "Auto-captured CAN Trace on Failure".to_string(),
+                                    frames,
+                                }),
+                            });
+                        }
                         Some(snap.clone())
                     } else {
                         None
@@ -2386,6 +2710,7 @@ impl CanxEngine {
                             TestRunStatus::Completed
                         };
                         snap.current_case_id = None;
+                        snap.finished_at_ms = Some(now_epoch_ms());
                         snap.elapsed_ms = runtime_ms;
                         snap.summary = summary.clone();
                         let mut ordered = Vec::new();
@@ -2402,7 +2727,14 @@ impl CanxEngine {
                         (None, Vec::new())
                     }
                 };
-                if let Some(snap) = snap_opt {
+                if let Some(mut snap) = snap_opt {
+                    let saved = self.auto_save_reports_for_node(&node_id, &snap);
+                    if !saved.is_empty() {
+                        snap.last_saved_reports = saved.clone();
+                        if let Some(entry) = self.test_runs.write().get_mut(&node_id) {
+                            entry.last_saved_reports = saved;
+                        }
+                    }
                     let _ = self.test_run_events.send(snap);
                 }
                 if let Some(tx) = self.auto_waiters.write().remove(&run_id) {
@@ -2647,6 +2979,176 @@ impl CanxEngine {
             NodeKind::CustomModule(cfg) => Ok((node.name.clone(), cfg.clone())),
             _ => Err(format!("Node '{}' is not a CustomModule", node_id)),
         }
+    }
+
+    pub fn inspect_external_custom_modules(
+        &self,
+        source_path: &str,
+    ) -> Result<Vec<ExternalCustomModuleCandidate>, String> {
+        let (_, candidates) = discover_external_custom_modules_inner(source_path)?;
+        Ok(candidates)
+    }
+
+    pub fn import_custom_module(
+        &self,
+        source_path: &str,
+        source_module_id: Option<&str>,
+        x: Option<f64>,
+        y: Option<f64>,
+    ) -> Result<ImportCustomModuleResult, String> {
+        let (source_proj_root, candidates) = discover_external_custom_modules_inner(source_path)?;
+        let candidate = match source_module_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(req_id) => candidates
+                .into_iter()
+                .find(|c| c.id == req_id)
+                .ok_or_else(|| format!("在 '{}' 中未找到 ID 为 '{}' 的自定义模组", source_path, req_id))?,
+            None => {
+                if candidates.len() == 1 {
+                    candidates.into_iter().next().unwrap()
+                } else {
+                    let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+                    return Err(format!(
+                        "在 '{}' 中检测到 {} 个自定义模组 ({})，请指定 source_module_id 选择要导入的模组",
+                        source_path,
+                        candidates.len(),
+                        ids.join(", ")
+                    ));
+                }
+            }
+        };
+
+        let original_id = candidate.id.clone();
+        let original_name = candidate.name.clone();
+        let base_id = sanitize_module_id(&original_id);
+
+        let target_root = self.project_root.read().clone();
+        let (new_id, new_name, pos_x, pos_y) = {
+            let proj = self.project.read();
+            let mut cid = base_id.clone();
+            let mut idx = 1usize;
+            while proj.nodes.iter().any(|n| n.id == cid)
+                || target_root.join("modules").join(&cid).exists()
+            {
+                cid = format!("{}_import_{}", base_id, idx);
+                idx += 1;
+            }
+
+            let base_name = if original_name.trim().is_empty() {
+                cid.clone()
+            } else {
+                original_name.trim().to_string()
+            };
+            let cname = if !proj.nodes.iter().any(|n| n.name == base_name) {
+                base_name
+            } else {
+                let first = format!("{} (Imported)", base_name);
+                if !proj.nodes.iter().any(|n| n.name == first) {
+                    first
+                } else {
+                    let mut nidx = 2usize;
+                    loop {
+                        let cand = format!("{} (Imported {})", base_name, nidx);
+                        if !proj.nodes.iter().any(|n| n.name == cand) {
+                            break cand;
+                        }
+                        nidx += 1;
+                    }
+                }
+            };
+
+            let (px, py) = match (x, y) {
+                (Some(xv), Some(yv)) => (xv, yv),
+                _ => {
+                    let count = proj.nodes.len();
+                    let mut cx = x.unwrap_or_else(|| 160.0 + ((count % 4) as f64) * 230.0);
+                    let mut cy = y.unwrap_or_else(|| 80.0 + ((count / 4) as f64) * 140.0);
+                    while proj.nodes.iter().any(|n| {
+                        (n.position.x - cx).abs() < 40.0 && (n.position.y - cy).abs() < 40.0
+                    }) {
+                        cx += 48.0;
+                        cy += 48.0;
+                    }
+                    (cx, cy)
+                }
+            };
+
+            (cid, cname, px, py)
+        };
+
+        let id_renamed = new_id != original_id;
+        let name_renamed = new_name != original_name;
+
+        let source_mod_dir = PathBuf::from(&candidate.source_module_dir);
+        let target_mod_dir = target_root.join("modules").join(&new_id);
+        if source_mod_dir.is_dir() {
+            copy_dir_filtered(&source_mod_dir, &target_mod_dir)?;
+        } else {
+            std::fs::create_dir_all(&target_mod_dir).map_err(|e| e.to_string())?;
+        }
+
+        let mut new_cfg = candidate.config.clone();
+        new_cfg.module_dir = format!("modules/{}", new_id);
+        new_cfg.script_path = place_imported_module_file(
+            source_proj_root.as_deref(),
+            &source_mod_dir,
+            &target_mod_dir,
+            &new_id,
+            &candidate.config.script_path,
+            "logic.py",
+        )?;
+        new_cfg.html_path = place_imported_module_file(
+            source_proj_root.as_deref(),
+            &source_mod_dir,
+            &target_mod_dir,
+            &new_id,
+            &candidate.config.html_path,
+            "ui/index.html",
+        )?;
+
+        let mut seen_port_ids = HashSet::new();
+        for port in &mut new_cfg.ports {
+            if port.id.trim().is_empty() || !seen_port_ids.insert(port.id.clone()) {
+                let base_pid = if port.id.trim().is_empty() {
+                    "port".to_string()
+                } else {
+                    port.id.clone()
+                };
+                let mut pidx = 2usize;
+                let mut cand = format!("{}_{}", base_pid, pidx);
+                while !seen_port_ids.insert(cand.clone()) {
+                    pidx += 1;
+                    cand = format!("{}_{}", base_pid, pidx);
+                }
+                port.id = cand;
+            }
+        }
+
+        let imported_node = TopologyNode {
+            id: new_id.clone(),
+            name: new_name.clone(),
+            position: canx_core::NodePosition { x: pos_x, y: pos_y },
+            kind: NodeKind::CustomModule(new_cfg),
+        };
+
+        let project = self.update_node(imported_node.clone())?;
+        self.sync_stubs();
+        self.push_log(
+            "system",
+            "info",
+            format!(
+                "已导入外部自定义模组 '{}' -> '{}' (id={})",
+                original_name, new_name, new_id
+            ),
+        );
+
+        Ok(ImportCustomModuleResult {
+            project,
+            imported_node,
+            original_id,
+            original_name,
+            id_renamed,
+            name_renamed,
+        })
     }
 
     /// Route a frame on a Live CAN Bus: verify origin connectivity/enabled, bus enabled & CAN 2.0 vs FD guard,
@@ -3109,7 +3611,7 @@ impl CanxEngine {
         if self.active_run_by_node.read().contains_key(node_id) {
             return Err("测试模块正在运行中，请先停止后再清空结果".to_string());
         }
-        let (node_name, script_path, stop_on_fail) = {
+        let (node_name, script_path, stop_on_fail, report_cfg) = {
             let proj = self.project.read();
             let node = proj
                 .nodes
@@ -3117,12 +3619,16 @@ impl CanxEngine {
                 .find(|n| n.id == node_id)
                 .ok_or_else(|| format!("Automation node '{}' not found", node_id))?;
             match &node.kind {
-                NodeKind::AutomationScript(sc) => {
-                    (node.name.clone(), sc.script_path.clone(), sc.stop_on_fail)
-                }
+                NodeKind::AutomationScript(sc) => (
+                    node.name.clone(),
+                    sc.script_path.clone(),
+                    sc.stop_on_fail,
+                    sc.report_config.clone(),
+                ),
                 _ => return Err(format!("Node '{}' is not an Automation Script", node_id)),
             }
         };
+        let report_meta = self.build_seeded_report_meta(node_id, &report_cfg);
         let fresh = TestRunSnapshot {
             node_id: node_id.to_string(),
             run_id: None,
@@ -3138,10 +3644,14 @@ impl CanxEngine {
             skipped_count: 0,
             current_case_id: None,
             started_at_ms: None,
+            finished_at_ms: None,
             elapsed_ms: 0,
             summary: "Ready".to_string(),
             cases: HashMap::new(),
             steps: Vec::new(),
+            tree: Vec::new(),
+            report_meta,
+            last_saved_reports: Vec::new(),
         };
         self.test_runs
             .write()
@@ -3166,7 +3676,7 @@ impl CanxEngine {
             return Err("仿真测量未运行，请先点击「开始测量」启动仿真后再运行 Test Module".to_string());
         }
 
-        let (node_name, script_path, buses, disabled_ids, cfg_stop_on_fail) = {
+        let (node_name, script_path, buses, disabled_ids, cfg_stop_on_fail, report_cfg) = {
             let proj = self.project.read();
             let node = proj
                 .nodes
@@ -3184,6 +3694,7 @@ impl CanxEngine {
                         enabled_connected_buses(&proj, node_id),
                         sc.disabled_case_ids.clone(),
                         sc.stop_on_fail,
+                        sc.report_config.clone(),
                     )
                 }
                 _ => return Err(format!("Node '{}' is not an Automation Script", node_id)),
@@ -3226,6 +3737,7 @@ impl CanxEngine {
             .insert(node_id.to_string(), run_id.clone());
 
         // Prepare snapshot (preserve unselected cases' previous verdicts if same script)
+        let report_meta = self.build_seeded_report_meta(node_id, &report_cfg);
         let init_snap = {
             let mut map = self.test_runs.write();
             let prev_cases = map
@@ -3248,10 +3760,14 @@ impl CanxEngine {
                 skipped_count: 0,
                 current_case_id: None,
                 started_at_ms: Some(now_epoch_ms()),
+                finished_at_ms: None,
                 elapsed_ms: 0,
                 summary: "Starting test suite...".to_string(),
                 cases: prev_cases,
                 steps: Vec::new(),
+                tree: Vec::new(),
+                report_meta,
+                last_saved_reports: Vec::new(),
             };
             map.insert(node_id.to_string(), snap.clone());
             snap
@@ -3373,7 +3889,429 @@ impl CanxEngine {
         }
     }
 
-    /// Export the latest test run snapshot of a Test Module to a standalone CANoe-style HTML or JSON report.
+    fn get_report_config_for_node(&self, node_id: &str) -> Option<canx_core::TestReportConfig> {
+        let proj = self.project.read();
+        proj.nodes.iter().find(|n| n.id == node_id).and_then(|n| {
+            if let NodeKind::AutomationScript(sc) = &n.kind {
+                Some(sc.report_config.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn resolve_report_dir(&self, node_id: &str) -> PathBuf {
+        let root = self.project_root.read().clone();
+        let (node_name, custom_dir) = {
+            let proj = self.project.read();
+            match proj.nodes.iter().find(|n| n.id == node_id) {
+                Some(n) => {
+                    let dir = if let NodeKind::AutomationScript(sc) = &n.kind {
+                        sc.report_config.auto_save_dir.clone()
+                    } else {
+                        None
+                    };
+                    (n.name.clone(), dir)
+                }
+                None => (node_id.to_string(), None),
+            }
+        };
+        if let Some(dir_str) = custom_dir.filter(|s| !s.trim().is_empty()) {
+            resolve_path(&root, &dir_str)
+        } else {
+            root.join("reports")
+                .join(crate::test_report::sanitize_filename(&node_name))
+        }
+    }
+
+    fn collect_report_environment_info(&self, node_id: &str) -> Vec<ReportKeyValue> {
+        let mut items = vec![
+            ReportKeyValue {
+                key: "CanX Version".to_string(),
+                value: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            ReportKeyValue {
+                key: "OS / Arch".to_string(),
+                value: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+            },
+        ];
+        let host = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_default();
+        if !host.is_empty() {
+            items.push(ReportKeyValue {
+                key: "Host".to_string(),
+                value: host,
+            });
+        }
+        let proj = self.project.read();
+        let buses = proj.connected_buses(node_id);
+        if !buses.is_empty() {
+            let mut bus_descs = Vec::new();
+            let mut dbcs = Vec::new();
+            for bus_id in &buses {
+                if let Some(bn) = proj.nodes.iter().find(|n| n.id == *bus_id) {
+                    if let NodeKind::CanBus(bc) = &bn.kind {
+                        let mode = if bc.mode == BusMode::Live {
+                            "Live"
+                        } else {
+                            "Replay"
+                        };
+                        let fd = if bc.is_fd {
+                            format!("CAN-FD {}/{}kbps", bc.bitrate / 1000, bc.data_bitrate / 1000)
+                        } else {
+                            format!("CAN {}kbps", bc.bitrate / 1000)
+                        };
+                        bus_descs.push(format!("{} ({}, {})", bn.name, mode, fd));
+                        for f in &bc.dbc_files {
+                            let fname = Path::new(f)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(f);
+                            dbcs.push(fname.to_string());
+                        }
+                    }
+                }
+            }
+            if !bus_descs.is_empty() {
+                items.push(ReportKeyValue {
+                    key: "Connected Buses".to_string(),
+                    value: bus_descs.join("; "),
+                });
+            }
+            if !dbcs.is_empty() {
+                items.push(ReportKeyValue {
+                    key: "DBC Databases".to_string(),
+                    value: dbcs.join(", "),
+                });
+            }
+        }
+        // Hardware channel summary
+        let mut ch_descs = Vec::new();
+        for n in &proj.nodes {
+            if let NodeKind::CanChannel(cc) = &n.kind {
+                if cc.enabled {
+                    ch_descs.push(format!(
+                        "CH{} → {:?}:{}",
+                        cc.logical_channel, cc.mapping.driver_kind, cc.mapping.hardware_channel
+                    ));
+                }
+            }
+        }
+        if !ch_descs.is_empty() {
+            items.push(ReportKeyValue {
+                key: "HW Channels".to_string(),
+                value: ch_descs.join("; "),
+            });
+        }
+        items
+    }
+
+    fn build_seeded_report_meta(
+        &self,
+        node_id: &str,
+        cfg: &canx_core::TestReportConfig,
+    ) -> TestReportMetadata {
+        TestReportMetadata {
+            title: cfg.report_title.clone().filter(|s| !s.trim().is_empty()),
+            sut_info: cfg
+                .default_sut_info
+                .iter()
+                .map(|(k, v)| ReportKeyValue {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+            engineer_info: cfg
+                .default_engineer_info
+                .iter()
+                .map(|(k, v)| ReportKeyValue {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+            setup_info: cfg
+                .default_setup_info
+                .iter()
+                .map(|(k, v)| ReportKeyValue {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+            external_refs: Vec::new(),
+            environment_info: if cfg.include_environment_info {
+                self.collect_report_environment_info(node_id)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn capture_scope_series(&self, node_id: &str, params: &Value) -> Result<Value, String> {
+        let raw_signals: Vec<String> = params
+            .get("signals")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if raw_signals.is_empty() {
+            return Err("No signals specified for capture_scope".to_string());
+        }
+        let window_sec = params
+            .get("window_sec")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(5.0)
+            .max(0.1);
+        let max_points = params
+            .get("max_points")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(400)
+            .clamp(32, 2000) as usize;
+
+        let connected = self.project.read().connected_buses(node_id);
+        let all_keys = self.scope.list_keys();
+
+        let mut resolved_keys = Vec::with_capacity(raw_signals.len());
+        for sig in &raw_signals {
+            if all_keys.contains(sig) || sig.contains("::") {
+                resolved_keys.push(sig.clone());
+            } else {
+                // Match bare "Msg.Sig" against connected buses first, then any bus
+                let found = connected
+                    .iter()
+                    .find_map(|b| {
+                        let cand = format!("{}::{}", b, sig);
+                        if all_keys.contains(&cand) {
+                            Some(cand)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        let suffix = format!("::{}", sig);
+                        all_keys.iter().find(|k| k.ends_with(&suffix)).cloned()
+                    });
+                resolved_keys.push(found.unwrap_or_else(|| sig.clone()));
+            }
+        }
+
+        // First probe latest max_t_sec across requested keys so window aligns to live signal clock
+        let probe = self.scope.query_window(&resolved_keys, None, None, 64);
+        let latest_t = probe
+            .iter()
+            .filter_map(|w| w.max_t_sec)
+            .fold(None::<f64>, |acc, t| Some(acc.map_or(t, |a| a.max(t))));
+        let (t_start, t_end) = match latest_t {
+            Some(max_t) => (Some((max_t - window_sec).max(0.0)), Some(max_t)),
+            None => (None, None),
+        };
+        let windows = self
+            .scope
+            .query_window(&resolved_keys, t_start, t_end, max_points);
+        let mut series = Vec::with_capacity(windows.len());
+        for w in windows {
+            let pts: Vec<[f64; 2]> = w.points.iter().map(|p| [p.t_sec, p.value]).collect();
+            let short_name = w
+                .key
+                .split("::")
+                .nth(1)
+                .unwrap_or(&w.key)
+                .to_string();
+            series.push(json!({
+                "name": short_name,
+                "unit": "",
+                "color": Value::Null,
+                "points": pts,
+            }));
+        }
+        Ok(json!({ "series": series }))
+    }
+
+    fn capture_trace_rows(
+        &self,
+        node_id: &str,
+        params: &Value,
+    ) -> Result<Vec<ReportTraceFrameRow>, String> {
+        let connected = self.project.read().connected_buses(node_id);
+        let req_bus = params
+            .get("bus_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| vec![s.to_string()]);
+        let bus_ids = req_bus.unwrap_or(connected);
+        let last_n = params
+            .get("last_n")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30)
+            .clamp(1, 200) as usize;
+        let can_ids: Option<HashSet<u32>> = params
+            .get("can_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect()
+            });
+        let messages: Option<HashSet<String>> = params
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            });
+        let window_sec = params.get("window_sec").and_then(|v| v.as_f64());
+
+        let page = self.trace.query_chronological(&TraceQuery {
+            bus_ids,
+            id_hex: None,
+            text: None,
+            limit: Some(if can_ids.is_some() || messages.is_some() || window_sec.is_some() {
+                1000
+            } else {
+                last_n
+            }),
+            offset: None,
+        });
+
+        let min_ts_us = window_sec.and_then(|w| {
+            page.entries
+                .last()
+                .map(|last| last.frame.timestamp_us.saturating_sub((w.max(0.0) * 1_000_000.0) as u64))
+        });
+
+        let mut rows: Vec<ReportTraceFrameRow> = page
+            .entries
+            .into_iter()
+            .filter(|e| {
+                if let Some(min_us) = min_ts_us {
+                    if e.frame.timestamp_us < min_us {
+                        return false;
+                    }
+                }
+                if let Some(ref ids) = can_ids {
+                    if !ids.contains(&e.frame.id) {
+                        return false;
+                    }
+                }
+                if let Some(ref msgs) = messages {
+                    let ok = e
+                        .message_name
+                        .as_deref()
+                        .map_or(false, |m| msgs.contains(&m.to_ascii_lowercase()));
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|e| {
+                let data_hex = e
+                    .frame
+                    .data
+                    .iter()
+                    .map(|b| format!("{:02X}", b))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let signals_summary = e
+                    .signals
+                    .iter()
+                    .take(8)
+                    .map(|s| {
+                        if s.unit.is_empty() {
+                            format!("{}={:.2}", s.name, s.physical_value)
+                        } else {
+                            format!("{}={:.2}{}", s.name, s.physical_value, s.unit)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let direction = match e.frame.direction {
+                    FrameDirection::Rx => "rx",
+                    FrameDirection::Tx => "tx",
+                    FrameDirection::Replay => "replay",
+                };
+                ReportTraceFrameRow {
+                    timestamp_sec: e.frame.timestamp_us as f64 / 1_000_000.0,
+                    bus_id: e.frame.bus_id,
+                    channel: e.frame.channel,
+                    id: e.frame.id,
+                    is_extended: e.frame.is_extended,
+                    is_fd: e.frame.is_fd,
+                    direction: direction.to_string(),
+                    dlc: e.frame.dlc,
+                    data_hex,
+                    message_name: e.message_name,
+                    signals_summary,
+                }
+            })
+            .collect();
+
+        if rows.len() > last_n {
+            let drain = rows.len() - last_n;
+            rows.drain(0..drain);
+        }
+        Ok(rows)
+    }
+
+    fn auto_save_reports_for_node(&self, node_id: &str, snap: &TestRunSnapshot) -> Vec<String> {
+        let Some(cfg) = self.get_report_config_for_node(node_id) else {
+            return Vec::new();
+        };
+        if !cfg.auto_save_enabled {
+            return Vec::new();
+        }
+        let dir = self.resolve_report_dir(node_id);
+        let root = self.project_root.read().clone();
+        let project_name = self.project.read().name.clone();
+        let ts_tag = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let base_name = format!(
+            "{}_{}",
+            crate::test_report::sanitize_filename(&snap.suite_name),
+            ts_tag
+        );
+        let formats = if cfg.auto_save_formats.is_empty() {
+            vec!["html".to_string()]
+        } else {
+            cfg.auto_save_formats.clone()
+        };
+        let mut saved = Vec::new();
+        for fmt in formats {
+            let ext = match fmt.to_ascii_lowercase().as_str() {
+                "json" => "json",
+                "junit_xml" | "junit" | "xml" => "xml",
+                _ => "html",
+            };
+            let out_path = dir.join(format!("{}.{}", base_name, ext));
+            match crate::test_report::write_test_report_file(
+                &project_name,
+                &root,
+                snap,
+                &cfg,
+                &fmt,
+                &out_path,
+            ) {
+                Ok(p) => {
+                    let s = p.to_string_lossy().to_string();
+                    self.push_log(node_id, "info", format!("Auto-saved test report: {}", s));
+                    saved.push(s);
+                }
+                Err(e) => {
+                    self.push_log(
+                        node_id,
+                        "error",
+                        format!("Failed to auto-save {} report: {}", fmt, e),
+                    );
+                }
+            }
+        }
+        saved
+    }
+
+    /// Export the latest test run snapshot of a Test Module to a CANoe-style HTML, JSON, or JUnit XML report.
     pub fn export_test_report(
         &self,
         node_id: &str,
@@ -3386,23 +4324,97 @@ impl CanxEngine {
             .get(node_id)
             .cloned()
             .ok_or_else(|| "暂无测试执行结果可导出，请先运行至少一条用例".to_string())?;
+        let cfg = self.get_report_config_for_node(node_id).unwrap_or_default();
+        let root = self.project_root.read().clone();
+        let project_name = self.project.read().name.clone();
         let out_path = PathBuf::from(output_path);
-        if let Some(parent) = out_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let written = crate::test_report::write_test_report_file(
+            &project_name,
+            &root,
+            &snap,
+            &cfg,
+            format,
+            &out_path,
+        )?;
+        Ok(written.to_string_lossy().to_string())
+    }
+
+    pub fn list_test_reports(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<crate::test_report::SavedReportEntry>, String> {
+        let dir = self.resolve_report_dir(node_id);
+        if !dir.exists() {
+            return Ok(Vec::new());
         }
-        match format.to_lowercase().as_str() {
-            "json" => {
-                let text = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
-                std::fs::write(&out_path, text).map_err(|e| e.to_string())?;
+        let mut entries = Vec::new();
+        let rd = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+        for item in rd.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
             }
-            "html" => {
-                let project_name = self.project.read().name.clone();
-                let html = render_html_test_report(&project_name, &snap);
-                std::fs::write(&out_path, html).map_err(|e| e.to_string())?;
-            }
-            other => return Err(format!("Unsupported report format: {}", other)),
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let fmt = match ext.as_str() {
+                "html" | "htm" => "html",
+                "json" => "json",
+                "xml" => "junit_xml",
+                _ => continue,
+            };
+            let meta = item.metadata().ok();
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_ms = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            entries.push(crate::test_report::SavedReportEntry {
+                file_name: path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                path: path.to_string_lossy().to_string(),
+                format: fmt.to_string(),
+                size_bytes,
+                modified_ms,
+            });
         }
-        Ok(out_path.to_string_lossy().to_string())
+        entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+        Ok(entries)
+    }
+
+    pub fn open_file_in_os(&self, path: &str) -> Result<(), String> {
+        let p = Path::new(path);
+        if !p.exists() {
+            return Err(format!("Report file not found: {}", path));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", path])
+                .spawn()
+                .map_err(|e| format!("Failed to open file: {}", e))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("Failed to open file: {}", e))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("Failed to open file: {}", e))?;
+        }
+        Ok(())
     }
 
     pub fn list_hardware_devices(&self) -> Vec<DetectedDevice> {
@@ -3537,6 +4549,40 @@ impl CanxEngine {
     }
 }
 
+impl CanxEngine {
+    fn check_mcp_xcp_sysvar_lock(&self, sysvar_name: &str, op: &str) -> Result<(), String> {
+        if self.is_safe_mode_unlocked() {
+            return Ok(());
+        }
+        let base_name = sysvar_name.split('.').next().unwrap_or(sysvar_name);
+        let rev = self.xcp_cal_sysvar_index.read();
+        let targets: Vec<(String, String)> = rev
+            .get(sysvar_name)
+            .into_iter()
+            .chain(if base_name != sysvar_name {
+                rev.get(base_name)
+            } else {
+                None
+            })
+            .flat_map(|list| list.iter().cloned())
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let proj = self.project.read();
+        for (nid, sym) in targets {
+            if proj
+                .connected_buses(&nid)
+                .iter()
+                .any(|b| proj.bus_has_real_hardware(b))
+            {
+                return Err(mcp_lock_blocked_message(&format!("{} -> {}", op, sym)));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl McpBackend for CanxEngine {
     fn get_topology_json(&self) -> Value {
         let proj = self.project.read().clone();
@@ -3556,6 +4602,7 @@ impl McpBackend for CanxEngine {
     }
 
     fn get_dbc_summary(&self, bus_id: Option<&str>) -> Value {
+        self.reload_dbcs_if_modified();
         let dbcs = self.bus_dbcs.read();
         let mut out = serde_json::Map::new();
         for (bid, db) in dbcs.iter() {
@@ -3592,11 +4639,16 @@ impl McpBackend for CanxEngine {
         Value::Object(out)
     }
 
+    fn reload_dbcs(&self, bus_id: Option<&str>) -> Result<Value, String> {
+        self.reload_bus_dbcs(bus_id)
+    }
+
     fn get_sysvars_json(&self) -> Value {
         serde_json::to_value(self.sysvars.list()).unwrap_or(Value::Null)
     }
 
     fn set_sysvar(&self, name: &str, value: Value) -> Result<Value, String> {
+        self.check_mcp_xcp_sysvar_lock(name, &format!("sysvar_set({})", name))?;
         let sv = json_to_sysvar(value);
         if self.sysvars.get(name).is_none() && !name.contains('.') {
             self.sysvars.define(SysVarDef {
@@ -3640,6 +4692,10 @@ impl McpBackend for CanxEngine {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(old) = old_name {
+            self.check_mcp_xcp_sysvar_lock(old, "sysvar_define (XCP calibration)")?;
+        }
+        self.check_mcp_xcp_sysvar_lock(&name, "sysvar_define (XCP calibration)")?;
         let group = args
             .get("group")
             .and_then(|v| v.as_str())
@@ -4076,7 +5132,10 @@ impl McpBackend for CanxEngine {
             (bus.name.clone(), b_enabled, b_fd, replay, proj.bus_has_real_hardware(bus_id))
         };
         if has_real_hw && !allow_real_hw {
-            return Err("Safe Mode blocked TX on real hardware bus. Unlock MCP Safe Mode in CanX toolbar first.".to_string());
+            return Err(mcp_lock_blocked_message(&format!(
+                "bus_send_frame(bus={}, id=0x{:X})",
+                bus_id, id
+            )));
         }
         if !bus_enabled {
             return Err(format!("CAN 总线 '{}' 已停用，拒绝发送帧 0x{:X}", bus_name, id));
@@ -4128,7 +5187,10 @@ impl McpBackend for CanxEngine {
             (bus.name.clone(), b_enabled, b_fd, replay, proj.bus_has_real_hardware(bus_id))
         };
         if has_real_hw && !allow_real_hw {
-            return Err("Safe Mode blocked signal TX on real hardware bus.".to_string());
+            return Err(mcp_lock_blocked_message(&format!(
+                "bus_send_signal(bus={}, message={})",
+                bus_id, message
+            )));
         }
         if !bus_enabled {
             return Err(format!("CAN 总线 '{}' 已停用，拒绝发送信号 '{}'", bus_name, message));
@@ -4225,6 +5287,7 @@ pub struct EngineMcpAdapter(pub Arc<CanxEngine>);
 impl McpBackend for EngineMcpAdapter {
     fn get_topology_json(&self) -> Value { self.0.get_topology_json() }
     fn get_dbc_summary(&self, bus_id: Option<&str>) -> Value { self.0.get_dbc_summary(bus_id) }
+    fn reload_dbcs(&self, bus_id: Option<&str>) -> Result<Value, String> { self.0.reload_bus_dbcs(bus_id) }
     fn get_sysvars_json(&self) -> Value { self.0.get_sysvars_json() }
     fn set_sysvar(&self, name: &str, value: Value) -> Result<Value, String> { self.0.set_sysvar(name, value) }
     fn define_sysvar(&self, args: Value) -> Result<Value, String> { self.0.define_sysvar(args) }
@@ -4300,6 +5363,32 @@ impl McpBackend for EngineMcpAdapter {
                 .await?;
             Ok(serde_json::to_value(res).unwrap_or(Value::Null))
         })
+    }
+    fn export_test_report(
+        &self,
+        node_id: &str,
+        format: &str,
+        output_path: Option<&str>,
+    ) -> Result<Value, String> {
+        let default_target;
+        let out_str = if let Some(p) = output_path.filter(|s| !s.trim().is_empty()) {
+            p
+        } else {
+            let ext = match format.to_ascii_lowercase().as_str() {
+                "json" => "json",
+                "junit_xml" | "junit" | "xml" => "xml",
+                _ => "html",
+            };
+            let dir = self.0.resolve_report_dir(node_id);
+            let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            default_target = dir
+                .join(format!("{}_{}.{}", crate::test_report::sanitize_filename(node_id), ts, ext))
+                .to_string_lossy()
+                .to_string();
+            &default_target
+        };
+        let written = self.0.export_test_report(node_id, format, out_str)?;
+        Ok(json!({ "path": written, "format": format }))
     }
     fn is_safe_mode_unlocked(&self) -> bool { self.0.is_safe_mode_unlocked() }
 
@@ -4541,7 +5630,12 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
     let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".canx" || name == "__pycache__" || name == ".mcp.json" || name == ".git" {
+        if name == ".canx"
+            || name == "__pycache__"
+            || name == ".mcp.json"
+            || name == ".git"
+            || name.ends_with(".pyc")
+        {
             continue;
         }
         let s_path = entry.path();
@@ -4553,6 +5647,436 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+fn file_bytes_fingerprint(path: &Path) -> u64 {
+    match std::fs::read(path) {
+        Ok(bytes) => fnv1a_64(&bytes),
+        Err(_) => 0,
+    }
+}
+
+fn clean_abs_path(p: &Path) -> PathBuf {
+    let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let s = canon.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", unc))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        canon
+    }
+}
+
+fn sanitize_module_id(raw: &str) -> String {
+    let mapped: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = mapped.trim_matches('_');
+    if trimmed.is_empty() {
+        "custom_module".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct ModuleYamlManifest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    ui_mode: canx_core::CustomUiMode,
+    #[serde(default = "default_true_bool")]
+    enable_python: bool,
+    #[serde(default)]
+    script_path: String,
+    #[serde(default)]
+    html_path: String,
+    #[serde(default)]
+    ports: Vec<canx_core::ModulePort>,
+    #[serde(default)]
+    panel_widgets: Option<Vec<canx_core::PanelWidget>>,
+}
+
+fn hydrate_panel_widgets(mod_dir: &Path, widgets: &mut Vec<canx_core::PanelWidget>) {
+    if !widgets.is_empty() {
+        return;
+    }
+    let panel_json = mod_dir.join("panel.json");
+    if panel_json.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&panel_json) {
+            if let Ok(parsed) = serde_json::from_str::<Vec<canx_core::PanelWidget>>(&text) {
+                *widgets = parsed;
+            }
+        }
+    }
+}
+
+fn candidate_from_module_dir(
+    mod_dir: &Path,
+    manifest_opt: Option<ModuleYamlManifest>,
+) -> ExternalCustomModuleCandidate {
+    let mod_dir_clean = clean_abs_path(mod_dir);
+    let folder_name = mod_dir_clean
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom_module")
+        .to_string();
+
+    let (id, name, description, ui_mode, enable_python, script_path, html_path, ports, mut panel_widgets) =
+        match manifest_opt {
+            Some(m) => {
+                let cid = m
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&folder_name)
+                    .to_string();
+                let cname = m
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&cid)
+                    .to_string();
+                let sp = if m.script_path.trim().is_empty() {
+                    format!("modules/{}/logic.py", folder_name)
+                } else {
+                    m.script_path
+                };
+                let hp = if m.html_path.trim().is_empty() {
+                    format!("modules/{}/ui/index.html", folder_name)
+                } else {
+                    m.html_path
+                };
+                (
+                    cid,
+                    cname,
+                    m.description,
+                    m.ui_mode,
+                    m.enable_python,
+                    sp,
+                    hp,
+                    m.ports,
+                    m.panel_widgets.unwrap_or_default(),
+                )
+            }
+            None => {
+                let ui_mode = if mod_dir_clean.join("panel.json").is_file() {
+                    canx_core::CustomUiMode::Panel
+                } else if mod_dir_clean.join("ui").join("index.html").is_file() {
+                    canx_core::CustomUiMode::Html
+                } else {
+                    canx_core::CustomUiMode::Panel
+                };
+                (
+                    folder_name.clone(),
+                    folder_name.clone(),
+                    String::new(),
+                    ui_mode,
+                    true,
+                    format!("modules/{}/logic.py", folder_name),
+                    format!("modules/{}/ui/index.html", folder_name),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+        };
+
+    hydrate_panel_widgets(&mod_dir_clean, &mut panel_widgets);
+    let cfg = canx_core::CustomModuleConfig {
+        enabled: true,
+        module_dir: format!("modules/{}", folder_name),
+        description: description.clone(),
+        ui_mode,
+        enable_python,
+        script_path,
+        html_path,
+        ports,
+        panel_widgets,
+    };
+
+    ExternalCustomModuleCandidate {
+        id,
+        name,
+        description,
+        ui_mode: cfg.ui_mode,
+        enable_python: cfg.enable_python,
+        port_count: cfg.ports.len(),
+        widget_count: cfg.panel_widgets.len(),
+        source_module_dir: mod_dir_clean.to_string_lossy().to_string(),
+        config: cfg,
+    }
+}
+
+fn discover_external_custom_modules_inner(
+    source_path: &str,
+) -> Result<(Option<PathBuf>, Vec<ExternalCustomModuleCandidate>), String> {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err("外部工程或模组路径不能为空".to_string());
+    }
+    let raw = PathBuf::from(trimmed);
+    if !raw.exists() {
+        return Err(format!("路径不存在：{}", raw.display()));
+    }
+    let abs = clean_abs_path(&raw);
+
+    let is_proj_file = abs.is_file()
+        && abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case("project.canx.yaml"))
+            .unwrap_or(false);
+    let is_proj_dir = abs.is_dir() && abs.join("project.canx.yaml").is_file();
+
+    if is_proj_file || is_proj_dir {
+        let proj_root = if is_proj_file {
+            abs.parent().unwrap().to_path_buf()
+        } else {
+            abs
+        };
+        let yaml_path = proj_root.join("project.canx.yaml");
+        let text = std::fs::read_to_string(&yaml_path)
+            .map_err(|e| format!("无法读取外部工程配置 {}: {}", yaml_path.display(), e))?;
+        let proj: CanxProject = serde_yaml::from_str(&text)
+            .map_err(|e| format!("外部工程配置格式无效 ({}): {}", yaml_path.display(), e))?;
+
+        let mut candidates = Vec::new();
+        let mut seen_dirs = HashSet::<PathBuf>::new();
+        for node in proj.nodes {
+            if let NodeKind::CustomModule(mut cfg) = node.kind {
+                let mod_dir = if cfg.module_dir.trim().is_empty() {
+                    proj_root.join("modules").join(&node.id)
+                } else {
+                    resolve_path(&proj_root, &cfg.module_dir)
+                };
+                let mod_dir_clean = clean_abs_path(&mod_dir);
+                seen_dirs.insert(mod_dir_clean.clone());
+                hydrate_panel_widgets(&mod_dir_clean, &mut cfg.panel_widgets);
+                candidates.push(ExternalCustomModuleCandidate {
+                    id: node.id,
+                    name: node.name,
+                    description: cfg.description.clone(),
+                    ui_mode: cfg.ui_mode,
+                    enable_python: cfg.enable_python,
+                    port_count: cfg.ports.len(),
+                    widget_count: cfg.panel_widgets.len(),
+                    source_module_dir: mod_dir_clean.to_string_lossy().to_string(),
+                    config: cfg,
+                });
+            }
+        }
+
+        let modules_dir = proj_root.join("modules");
+        if modules_dir.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&modules_dir) {
+                let mut subdirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subdirs.sort();
+                for d in subdirs {
+                    let d_clean = clean_abs_path(&d);
+                    if seen_dirs.contains(&d_clean) {
+                        continue;
+                    }
+                    let myaml = d_clean.join("module.yaml");
+                    if !myaml.is_file() {
+                        continue;
+                    }
+                    if let Ok(m_text) = std::fs::read_to_string(&myaml) {
+                        if let Ok(manifest) = serde_yaml::from_str::<ModuleYamlManifest>(&m_text) {
+                            seen_dirs.insert(d_clean.clone());
+                            candidates.push(candidate_from_module_dir(&d_clean, Some(manifest)));
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Err(format!(
+                "外部工程 '{}' 中未发现任何自定义模组 (CustomModule)",
+                proj_root.display()
+            ));
+        }
+        return Ok((Some(proj_root), candidates));
+    }
+
+    let is_mod_yaml = abs.is_file()
+        && abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case("module.yaml"))
+            .unwrap_or(false);
+    let mod_dir_clean = if is_mod_yaml {
+        clean_abs_path(abs.parent().unwrap())
+    } else if abs.is_dir() {
+        abs
+    } else {
+        return Err(format!(
+            "不支持的文件类型 '{}'：请选择 CanX 工程目录、project.canx.yaml、自定义模组目录或 module.yaml",
+            abs.display()
+        ));
+    };
+
+    let has_module_marker = mod_dir_clean.join("module.yaml").is_file()
+        || mod_dir_clean.join("panel.json").is_file()
+        || mod_dir_clean.join("logic.py").is_file()
+        || mod_dir_clean.join("ui").join("index.html").is_file();
+    if !has_module_marker {
+        return Err(format!(
+            "目录 '{}' 中未找到 CanX 工程 (project.canx.yaml) 或自定义模组文件 (module.yaml / panel.json / logic.py / ui/index.html)",
+            mod_dir_clean.display()
+        ));
+    }
+
+    let inferred_proj_root = mod_dir_clean
+        .parent()
+        .and_then(|p| p.parent())
+        .map(clean_abs_path)
+        .filter(|p| p.join("project.canx.yaml").is_file());
+
+    if let Some(ref pr) = inferred_proj_root {
+        let proj_yaml = pr.join("project.canx.yaml");
+        if let Ok(text) = std::fs::read_to_string(&proj_yaml) {
+            if let Ok(proj) = serde_yaml::from_str::<CanxProject>(&text) {
+                for node in proj.nodes {
+                    if let NodeKind::CustomModule(mut cfg) = node.kind {
+                        let resolved_dir = if cfg.module_dir.trim().is_empty() {
+                            pr.join("modules").join(&node.id)
+                        } else {
+                            resolve_path(pr, &cfg.module_dir)
+                        };
+                        if clean_abs_path(&resolved_dir) == mod_dir_clean {
+                            hydrate_panel_widgets(&mod_dir_clean, &mut cfg.panel_widgets);
+                            let cand = ExternalCustomModuleCandidate {
+                                id: node.id,
+                                name: node.name,
+                                description: cfg.description.clone(),
+                                ui_mode: cfg.ui_mode,
+                                enable_python: cfg.enable_python,
+                                port_count: cfg.ports.len(),
+                                widget_count: cfg.panel_widgets.len(),
+                                source_module_dir: mod_dir_clean.to_string_lossy().to_string(),
+                                config: cfg,
+                            };
+                            return Ok((Some(pr.clone()), vec![cand]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let myaml_path = mod_dir_clean.join("module.yaml");
+    let manifest_opt = if myaml_path.is_file() {
+        let text = std::fs::read_to_string(&myaml_path)
+            .map_err(|e| format!("无法读取 {}: {}", myaml_path.display(), e))?;
+        let manifest: ModuleYamlManifest = serde_yaml::from_str(&text)
+            .map_err(|e| format!("module.yaml 格式无效 ({}): {}", myaml_path.display(), e))?;
+        Some(manifest)
+    } else {
+        None
+    };
+
+    Ok((
+        inferred_proj_root,
+        vec![candidate_from_module_dir(&mod_dir_clean, manifest_opt)],
+    ))
+}
+
+fn place_imported_module_file(
+    source_proj_root: Option<&Path>,
+    source_mod_dir: &Path,
+    target_mod_dir: &Path,
+    new_id: &str,
+    raw_cfg_path: &str,
+    default_rel: &str,
+) -> Result<String, String> {
+    let trimmed = raw_cfg_path.trim();
+    let resolved_src = if trimmed.is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p.is_file().then_some(p)
+        } else if let Some(pr) = source_proj_root.filter(|pr| pr.join(&p).is_file()) {
+            Some(pr.join(&p))
+        } else if source_mod_dir.join(&p).is_file() {
+            Some(source_mod_dir.join(&p))
+        } else if let Some(grand) = source_mod_dir
+            .parent()
+            .and_then(|x| x.parent())
+            .filter(|g| g.join(&p).is_file())
+        {
+            Some(grand.join(&p))
+        } else {
+            let comps: Vec<_> = p.components().collect();
+            if comps.len() >= 3
+                && comps[0].as_os_str().to_string_lossy() == "modules"
+            {
+                let rest: PathBuf = comps[2..].iter().collect();
+                let cand = source_mod_dir.join(rest);
+                cand.is_file().then_some(cand)
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(src_file) = resolved_src {
+        let canon_src = clean_abs_path(&src_file);
+        let canon_mod = clean_abs_path(source_mod_dir);
+        if let Ok(rel_inside) = canon_src.strip_prefix(&canon_mod) {
+            return Ok(format!(
+                "modules/{}/{}",
+                new_id,
+                rel_inside.to_string_lossy().replace('\\', "/")
+            ));
+        }
+        let dst = target_mod_dir.join(default_rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::copy(&canon_src, &dst)
+            .map_err(|e| format!("复制外部文件 '{}' 失败: {}", canon_src.display(), e))?;
+        return Ok(format!("modules/{}/{}", new_id, default_rel));
+    }
+
+    Ok(format!("modules/{}/{}", new_id, default_rel))
 }
 
 fn build_template_project(name: &str, description: &str, template: &str) -> CanxProject {
@@ -4870,188 +6394,6 @@ fn collect_tree_case_ids(nodes: &[TestTreeNode], out: &mut Vec<String>) {
             canx_pybridge::TestNodeKind::Group => collect_tree_case_ids(&n.children, out),
         }
     }
-}
-
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-fn render_html_test_report(project_name: &str, snap: &TestRunSnapshot) -> String {
-    let mut case_list: Vec<&TestCaseRuntime> = snap.cases.values().collect();
-    case_list.sort_by_key(|c| (c.started_at_ms.unwrap_or(u64::MAX), c.case_id.clone()));
-
-    let overall_badge = if snap.failed_count > 0 {
-        format!("<span class='badge fail'>FAILED ({})</span>", snap.failed_count)
-    } else if snap.aborted_count > 0 || snap.status == TestRunStatus::Stopped {
-        "<span class='badge warn'>STOPPED / ABORTED</span>".to_string()
-    } else if snap.passed_count > 0 {
-        format!("<span class='badge pass'>PASSED ({})</span>", snap.passed_count)
-    } else {
-        "<span class='badge neutral'>NOT RUN</span>".to_string()
-    };
-
-    let mut rows_html = String::new();
-    for c in &case_list {
-        let (v_cls, v_label) = match c.verdict {
-            TestCaseVerdict::Passed => ("pass", "✓ PASS"),
-            TestCaseVerdict::Failed => ("fail", "✗ FAIL"),
-            TestCaseVerdict::Aborted => ("warn", "⊘ ABORTED"),
-            TestCaseVerdict::Skipped => ("neutral", "– SKIPPED"),
-            TestCaseVerdict::Running => ("neutral", "● RUNNING"),
-            TestCaseVerdict::NotRun => ("neutral", "? NOT RUN"),
-        };
-        let group_str = if c.group_path.is_empty() {
-            "—".to_string()
-        } else {
-            escape_html(&c.group_path.join(" / "))
-        };
-        let case_steps: Vec<&TestStepEvent> = snap
-            .steps
-            .iter()
-            .filter(|s| s.case_id == c.case_id)
-            .collect();
-        let mut steps_html = String::new();
-        for st in case_steps {
-            let lvl_cls = match st.level.as_str() {
-                "pass" => "pass",
-                "fail" | "error" => "fail",
-                "warn" => "warn",
-                _ => "neutral",
-            };
-            let detail_block = match &st.detail {
-                Some(d) if !d.trim().is_empty() => {
-                    format!("<pre class='detail'>{}</pre>", escape_html(d))
-                }
-                _ => String::new(),
-            };
-            steps_html.push_str(&format!(
-                "<tr><td class='mono'>{:.3}s</td><td><span class='badge {}'>{}</span></td><td>{}{}</td></tr>",
-                st.elapsed_ms as f64 / 1000.0,
-                lvl_cls,
-                escape_html(&st.level.to_uppercase()),
-                escape_html(&st.message),
-                detail_block
-            ));
-        }
-        let err_block = match &c.error {
-            Some(e) if !e.trim().is_empty() => {
-                format!("<div class='err-box'><pre>{}</pre></div>", escape_html(e))
-            }
-            _ => String::new(),
-        };
-        rows_html.push_str(&format!(
-            "<details class='case-card {}' {}>
-              <summary>
-                <span class='case-name'>{}</span>
-                <span class='case-group'>{}</span>
-                <span class='badge {}'>{}</span>
-                <span class='mono runtime'>{:.3} s</span>
-              </summary>
-              <div class='case-body'>
-                <div class='case-summary'>{}</div>
-                {}
-                <table class='step-table'>
-                  <thead><tr><th style='width:80px'>Elapsed</th><th style='width:80px'>Level</th><th>Message / Details</th></tr></thead>
-                  <tbody>{}</tbody>
-                </table>
-              </div>
-            </details>",
-            v_cls,
-            if c.verdict == TestCaseVerdict::Failed { "open" } else { "" },
-            escape_html(&c.name),
-            group_str,
-            v_cls,
-            v_label,
-            c.runtime_ms as f64 / 1000.0,
-            escape_html(&c.summary),
-            err_block,
-            if steps_html.is_empty() {
-                "<tr><td colspan='3' style='color:#64748b'>No steps recorded.</td></tr>".to_string()
-            } else {
-                steps_html
-            }
-        ));
-    }
-
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8" />
-<title>CanX Test Report — {suite}</title>
-<style>
-  body {{ font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; background: #eef1f5; color: #1a1f26; margin: 0; padding: 20px; font-size: 13px; }}
-  .wrap {{ max-width: 1120px; margin: 0 auto; background: #fff; border: 1px solid #c5ccd6; border-radius: 4px; box-shadow: 0 2px 8px rgba(15,23,42,.08); overflow: hidden; }}
-  .hdr {{ background: linear-gradient(180deg, #f6f8fa 0%, #e7ebf0 100%); border-bottom: 1px solid #9aa4b2; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; }}
-  .hdr h1 {{ margin: 0 0 4px; font-size: 18px; }}
-  .meta {{ color: #4a5565; font-size: 12px; font-family: Consolas, monospace; }}
-  .kpis {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; padding: 14px 20px; background: #f8fafc; border-bottom: 1px solid #dadfe6; }}
-  .kpi {{ background: #fff; border: 1px solid #dadfe6; border-radius: 3px; padding: 10px 12px; }}
-  .kpi .lbl {{ font-size: 11px; color: #64748b; text-transform: uppercase; }}
-  .kpi .val {{ font-size: 20px; font-weight: 700; font-family: Consolas, monospace; margin-top: 2px; }}
-  .content {{ padding: 16px 20px; }}
-  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 11px; font-weight: 700; font-family: Consolas, monospace; }}
-  .badge.pass {{ background: #dcfce7; color: #166534; border: 1px solid #86efac; }}
-  .badge.fail {{ background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }}
-  .badge.warn {{ background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }}
-  .badge.neutral {{ background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }}
-  .mono {{ font-family: Consolas, monospace; }}
-  details.case-card {{ border: 1px solid #cbd5e1; border-radius: 3px; margin-bottom: 8px; background: #fff; }}
-  details.case-card.fail {{ border-left: 4px solid #dc2626; }}
-  details.case-card.pass {{ border-left: 4px solid #16a34a; }}
-  details.case-card.warn {{ border-left: 4px solid #d97706; }}
-  details.case-card summary {{ cursor: pointer; padding: 8px 12px; display: grid; grid-template-columns: 1fr 240px 110px 90px; gap: 8px; align-items: center; background: #f8fafc; }}
-  details.case-card summary:hover {{ background: #eef4fc; }}
-  .case-name {{ font-weight: 600; }}
-  .case-group {{ color: #64748b; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-  .runtime {{ text-align: right; color: #334155; }}
-  .case-body {{ padding: 10px 14px; border-top: 1px solid #e2e8f0; }}
-  .case-summary {{ font-weight: 500; margin-bottom: 8px; color: #334155; }}
-  .err-box {{ background: #fef2f2; border: 1px solid #fecaca; padding: 8px; border-radius: 3px; margin-bottom: 8px; overflow-x: auto; }}
-  .err-box pre, pre.detail {{ margin: 4px 0 0; font-family: Consolas, monospace; font-size: 11.5px; white-space: pre-wrap; color: #7f1d1d; }}
-  pre.detail {{ color: #334155; background: #f8fafc; padding: 4px 6px; border: 1px solid #e2e8f0; border-radius: 2px; }}
-  table.step-table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
-  table.step-table th, table.step-table td {{ border: 1px solid #e2e8f0; padding: 5px 8px; text-align: left; vertical-align: top; }}
-  table.step-table th {{ background: #f1f5f9; font-weight: 600; }}
-</style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="hdr">
-      <div>
-        <h1>CanX Test Report — {suite}</h1>
-        <div class="meta">Project: {project} | Script: {script} | Total Time: {elapsed:.3} s</div>
-      </div>
-      <div>{overall_badge}</div>
-    </div>
-    <div class="kpis">
-      <div class="kpi"><div class="lbl">Selected</div><div class="val">{total}</div></div>
-      <div class="kpi"><div class="lbl">Executed</div><div class="val">{executed}</div></div>
-      <div class="kpi"><div class="lbl">Passed</div><div class="val" style="color:#167936">{passed}</div></div>
-      <div class="kpi"><div class="lbl">Failed</div><div class="val" style="color:#c62828">{failed}</div></div>
-      <div class="kpi"><div class="lbl">Runtime</div><div class="val">{elapsed:.3}s</div></div>
-    </div>
-    <div class="content">
-      {rows}
-    </div>
-  </div>
-</body>
-</html>"#,
-        suite = escape_html(&snap.suite_name),
-        project = escape_html(project_name),
-        script = escape_html(&snap.script_path),
-        elapsed = snap.elapsed_ms as f64 / 1000.0,
-        overall_badge = overall_badge,
-        total = snap.total_selected,
-        executed = snap.executed_count,
-        passed = snap.passed_count,
-        failed = snap.failed_count,
-        rows = rows_html,
-    )
 }
 
 fn default_custom_module_python(name: &str, cfg: &canx_core::CustomModuleConfig) -> String {
@@ -5875,6 +7217,138 @@ with suite.group("Sequence"):
     }
 
     #[tokio::test]
+    async fn test_rich_canoe_report_capture_autosave_and_junit() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_rich_rep_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_dir.join("databases")).unwrap();
+
+        std::fs::write(
+            tmp_dir.join("databases/pt.dbc"),
+            r#"VERSION ""
+NS_ :
+BS_:
+BU_: BMS
+BO_ 256 BMS_Status: 8 BMS
+ SG_ PackSOC : 0|16@1+ (0.1,0) [0|100] "%" Vector__XXX
+"#,
+        )
+        .unwrap();
+
+        let eng = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        eng.add_topology_node(json!({
+            "id": "bus_pt",
+            "kind": "can_bus",
+            "name": "PT_CAN",
+            "config": { "mode": "live", "bitrate": 500000, "dbc_files": ["databases/pt.dbc"] }
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "ch_1",
+            "kind": "can_channel",
+            "name": "CH1",
+            "connect_to_bus": "bus_pt",
+            "config": {
+                "logical_channel": 1,
+                "enabled": true,
+                "silent": false,
+                "self_ack": true,
+                "mapping": {
+                    "driver_kind": "virtual_vn1630",
+                    "device_serial": "VN1630-VIRT-0001",
+                    "hardware_channel": 1,
+                    "is_virtual": true
+                }
+            }
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "tm_rich",
+            "kind": "automation_script",
+            "name": "Rich_Suite",
+            "connect_to_bus": "bus_pt",
+            "config": {
+                "report_config": {
+                    "theme": "canoe_classic",
+                    "language": "en",
+                    "auto_capture_trace_on_fail": true,
+                    "auto_capture_trace_count": 5,
+                    "auto_save_enabled": true,
+                    "auto_save_formats": ["html", "json", "junit_xml"],
+                    "default_sut_info": [["ECU", "BMS_ECU_V1"]]
+                }
+            },
+            "script_code": r#"from canx_sdk import TestContext, TestSuite
+
+suite = TestSuite("Rich_CANoe_Suite")
+suite.report.add_engineer_info("Tester", "Bot")
+
+TINY_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+@suite.testcase("TC_RICH_PASS", id="tc_rich_pass", req_ids=["REQ-100"], tags=["rich"])
+async def tc_rich_pass(ctx: TestContext):
+    with ctx.sub_step("Populate rich report evidence", ident="1.0"):
+        ctx.report.add_table("Matrix", ["K", "V"], [["SOC", "55.0"]], cell_styles={"0,1": "pass"}, ident="1.1")
+        ctx.report.add_check_table("Checks", [("PackSOC", "50", "55", "±10", "%", "pass")], ident="1.2")
+        ctx.report.add_image(TINY_PNG, caption="Tiny Evidence", ident="1.3")
+        ctx.report.add_hex_dump("FrameBytes", [0x11, 0x22, 0x33], annotation="sample", ident="1.4")
+        await ctx.report.capture_scope(["BMS_Status.PackSOC"], window_sec=5.0, title="SOC Plot", ident="1.5")
+        await ctx.report.capture_trace(last_n=5, title="Captured Trace", ident="1.6")
+    ctx.pass_step("Done rich pass", ident="2.0")
+
+@suite.testcase("TC_RICH_FAIL", id="tc_rich_fail")
+async def tc_rich_fail(ctx: TestContext):
+    ctx.fail_step("Deliberate failure for auto-trace check", abort=True)
+"#
+        }))
+        .unwrap();
+
+        // Seed live scope and trace frames for bus_pt
+        for i in 0..4u64 {
+            let mut f = CanFrame::new_data("bus_pt", 0x100, vec![0x2C, 0x01, 0, 0, 0, 0, 0, 0], false, false, "seed");
+            f.timestamp_us = (i + 1) * 100_000;
+            eng.record_decoded_frame(f);
+        }
+
+        eng.start_measurement().await.expect("start eng");
+        let res = eng
+            .run_automation_script_with_options("tm_rich", None, Some(false))
+            .await
+            .expect("run rich suite");
+        assert!(!res.passed);
+        assert_eq!(res.passed_count, 1);
+        assert_eq!(res.failed_count, 1);
+
+        let saved = eng.list_test_reports("tm_rich").expect("list saved reports");
+        assert_eq!(saved.len(), 3, "expected html + json + junit_xml auto-saved");
+        let html_entry = saved.iter().find(|e| e.format == "html").expect("html saved");
+        let xml_entry = saved.iter().find(|e| e.format == "junit_xml").expect("xml saved");
+        let html = std::fs::read_to_string(&html_entry.path).unwrap();
+        assert!(html.contains("BMS_ECU_V1"));
+        assert!(html.contains("Bot"));
+        assert!(html.contains("Matrix"));
+        assert!(html.contains("Checks"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains("SOC Plot"));
+        assert!(html.contains("waveform-svg"));
+        assert!(html.contains("Captured Trace"));
+        assert!(html.contains("Auto-captured CAN Trace on Failure"));
+        assert!(html.contains("REQ-100"));
+
+        let xml = std::fs::read_to_string(&xml_entry.path).unwrap();
+        assert!(xml.contains("tests=\"2\" failures=\"1\""));
+        assert!(xml.contains("TC_RICH_FAIL"));
+
+        eng.stop_measurement().await.expect("stop eng");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
     async fn test_error_frame_ingestion_virtual_error_and_bus_off() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
@@ -6548,6 +8022,769 @@ async def tc_loop(ctx: TestContext) -> None:
         );
 
         engine.stop_measurement().await.expect("stop");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn snapshot_dir_bytes(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(base: &Path, cur: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            let Ok(rd) = std::fs::read_dir(cur) else { return };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else if p.is_file() {
+                    out.insert(rel, std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[tokio::test]
+    async fn test_r1_import_external_custom_module_conflicts_and_immutability() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_root = std::env::temp_dir().join(format!("canx_r1_test_{}", uuid::Uuid::new_v4()));
+        let src_proj = tmp_root.join("src_proj");
+        let single_proj = tmp_root.join("single_proj");
+        let dst_proj = tmp_root.join("dst_proj");
+        std::fs::create_dir_all(src_proj.join("modules/cm_vcu/ui")).unwrap();
+        std::fs::create_dir_all(src_proj.join("modules/cm_vcu/assets")).unwrap();
+        std::fs::create_dir_all(src_proj.join("modules/cm_vcu/__pycache__")).unwrap();
+        std::fs::create_dir_all(src_proj.join("modules/cm_extra")).unwrap();
+        std::fs::create_dir_all(single_proj.join("modules/cm_ext/ui")).unwrap();
+        std::fs::create_dir_all(single_proj.join("shared")).unwrap();
+        std::fs::create_dir_all(dst_proj.join("modules/cm_vcu_import_1")).unwrap();
+
+        // Populate source project with cm_vcu (in project.canx.yaml) + orphan cm_extra (only module.yaml)
+        std::fs::write(
+            src_proj.join("modules/cm_vcu/logic.py"),
+            r#"from canx_sdk import Context, CustomNode, on_start, on_ui_action
+
+class SrcVcu(CustomNode):
+    @on_start
+    async def setup(self, ctx: Context) -> None:
+        await ctx.ui.push({"origin": "imported_vcu", "ready": True})
+
+    @on_ui_action("ping_import")
+    async def on_ping(self, ctx: Context, payload) -> None:
+        await ctx.ui.push({"pong": payload, "origin": "imported_vcu"})
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src_proj.join("modules/cm_vcu/ui/index.html"),
+            "<html><body>Imported VCU HTML</body></html>",
+        )
+        .unwrap();
+        std::fs::write(src_proj.join("modules/cm_vcu/assets/logo.txt"), "VCU_ASSET").unwrap();
+        std::fs::write(src_proj.join("modules/cm_vcu/__pycache__/cached.pyc"), b"\x00\x01").unwrap();
+        std::fs::write(src_proj.join("modules/cm_vcu/stale.pyc"), b"\x02\x03").unwrap();
+        std::fs::write(
+            src_proj.join("modules/cm_vcu/panel.json"),
+            serde_json::to_string_pretty(&vec![canx_core::PanelWidget {
+                id: "w_btn".into(),
+                kind: canx_core::PanelWidgetKind::Button,
+                label: "Ping".into(),
+                x: 10.0,
+                y: 10.0,
+                w: 120.0,
+                h: 36.0,
+                binding_kind: canx_core::PanelBindingKind::None,
+                binding_target: String::new(),
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                unit: String::new(),
+                on_value: "1".into(),
+                off_value: "0".into(),
+                color: "#005fb8".into(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let src_project_struct = CanxProject {
+            name: "SourceProj".into(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            ide: Default::default(),
+            nodes: vec![
+                TopologyNode {
+                    id: "bus_src".into(),
+                    name: "SrcBus".into(),
+                    position: canx_core::NodePosition { x: 0.0, y: 0.0 },
+                    kind: NodeKind::CanBus(canx_core::CanBusConfig::default()),
+                },
+                TopologyNode {
+                    id: "cm_vcu".into(),
+                    name: "VCU_Cockpit".into(),
+                    position: canx_core::NodePosition { x: 100.0, y: 100.0 },
+                    kind: NodeKind::CustomModule(canx_core::CustomModuleConfig {
+                        enabled: true,
+                        module_dir: "modules/cm_vcu".into(),
+                        description: "External VCU".into(),
+                        ui_mode: canx_core::CustomUiMode::Html,
+                        enable_python: true,
+                        script_path: "modules/cm_vcu/logic.py".into(),
+                        html_path: "modules/cm_vcu/ui/index.html".into(),
+                        ports: vec![
+                            canx_core::ModulePort {
+                                id: "dup_p".into(),
+                                name: "out_a".into(),
+                                direction: canx_core::PortDirection::Output,
+                                kind: canx_core::PortKind::Signal,
+                                side: canx_core::PortSide::Right,
+                                unit: "rpm".into(),
+                                read_only: false,
+                            },
+                            canx_core::ModulePort {
+                                id: "dup_p".into(),
+                                name: "out_b".into(),
+                                direction: canx_core::PortDirection::Output,
+                                kind: canx_core::PortKind::Signal,
+                                side: canx_core::PortSide::Right,
+                                unit: "V".into(),
+                                read_only: false,
+                            },
+                        ],
+                        panel_widgets: vec![], // Hydrated from panel.json
+                    }),
+                },
+            ],
+            edges: vec![TopologyEdge {
+                id: "e_src".into(),
+                source: "cm_vcu".into(),
+                source_handle: None,
+                target: "bus_src".into(),
+                target_handle: None,
+                bus_tap_ratio: None,
+            }],
+            module_ui_states: HashMap::new(),
+        };
+        std::fs::write(
+            src_proj.join("project.canx.yaml"),
+            serde_yaml::to_string(&src_project_struct).unwrap(),
+        )
+        .unwrap();
+
+        // Orphan module only on disk (not in project.canx.yaml)
+        std::fs::write(
+            src_proj.join("modules/cm_extra/module.yaml"),
+            "id: cm_extra\nname: Orphan_Panel\ndescription: Discovered on disk\nui_mode: panel\nenable_python: false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_proj.join("modules/cm_extra/panel.json"),
+            r#"[{"id":"lbl1","kind":"label","label":"Hi","x":0,"y":0,"w":80,"h":24}]"#,
+        )
+        .unwrap();
+
+        // Single-module project with external script outside source_module_dir
+        std::fs::write(
+            single_proj.join("shared/ext_logic.py"),
+            "# external script preserved\n",
+        )
+        .unwrap();
+        std::fs::write(
+            single_proj.join("modules/cm_ext/ui/index.html"),
+            "<html>ext</html>",
+        )
+        .unwrap();
+        std::fs::write(
+            single_proj.join("modules/cm_ext/module.yaml"),
+            "id: cm_ext\nname: External_Script_Mod\nui_mode: html\nenable_python: true\nscript_path: shared/ext_logic.py\nhtml_path: modules/cm_ext/ui/index.html\n",
+        )
+        .unwrap();
+
+        let src_before = snapshot_dir_bytes(&src_proj);
+        let single_before = snapshot_dir_bytes(&single_proj);
+
+        // Target project already has node id "cm_vcu", name "VCU_Cockpit", and orphaned folder modules/cm_vcu_import_1
+        let engine = CanxEngine::new(dst_proj.clone(), sdk_dir);
+        engine
+            .update_node(TopologyNode {
+                id: "cm_vcu".into(),
+                name: "VCU_Cockpit".into(),
+                position: canx_core::NodePosition { x: 40.0, y: 40.0 },
+                kind: NodeKind::CustomModule(canx_core::CustomModuleConfig {
+                    module_dir: "modules/cm_vcu".into(),
+                    script_path: "modules/cm_vcu/logic.py".into(),
+                    html_path: "modules/cm_vcu/ui/index.html".into(),
+                    description: "Existing target module".into(),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        engine.save_project().unwrap();
+        assert!(!engine.is_dirty());
+
+        // 1. Inspect via project dir, project.canx.yaml, module dir, and module.yaml
+        let cands = engine
+            .inspect_external_custom_modules(&src_proj.to_string_lossy())
+            .unwrap();
+        assert_eq!(cands.len(), 2);
+        let vcu_cand = cands.iter().find(|c| c.id == "cm_vcu").unwrap();
+        assert_eq!(vcu_cand.widget_count, 1, "panel_widgets must hydrate from panel.json");
+        let extra_cand = cands.iter().find(|c| c.id == "cm_extra").unwrap();
+        assert_eq!(extra_cand.widget_count, 1);
+
+        let cands_yaml = engine
+            .inspect_external_custom_modules(&src_proj.join("project.canx.yaml").to_string_lossy())
+            .unwrap();
+        assert_eq!(cands_yaml.len(), 2);
+
+        let cands_mod_dir = engine
+            .inspect_external_custom_modules(&src_proj.join("modules/cm_vcu").to_string_lossy())
+            .unwrap();
+        assert_eq!(cands_mod_dir.len(), 1);
+        assert_eq!(cands_mod_dir[0].id, "cm_vcu");
+
+        let cands_mod_yaml = engine
+            .inspect_external_custom_modules(
+                &single_proj.join("modules/cm_ext/module.yaml").to_string_lossy(),
+            )
+            .unwrap();
+        assert_eq!(cands_mod_yaml.len(), 1);
+        assert_eq!(cands_mod_yaml[0].id, "cm_ext");
+
+        // 2. Multi-module project with source_module_id = None MUST return descriptive error
+        let multi_err = engine
+            .import_custom_module(&src_proj.to_string_lossy(), None, None, None)
+            .unwrap_err();
+        assert!(multi_err.contains("cm_vcu") && multi_err.contains("cm_extra"));
+
+        // 3. Import cm_vcu with ID & Name & disk-folder collisions
+        let mut proj_rx = engine.project_events.subscribe();
+        let res = engine
+            .import_custom_module(&src_proj.to_string_lossy(), Some("cm_vcu"), Some(320.0), Some(180.0))
+            .unwrap();
+        assert!(engine.is_dirty());
+        assert!(proj_rx.try_recv().is_ok());
+
+        assert_eq!(res.original_id, "cm_vcu");
+        assert_eq!(res.original_name, "VCU_Cockpit");
+        assert!(res.id_renamed);
+        assert!(res.name_renamed);
+        assert_eq!(res.imported_node.id, "cm_vcu_import_2");
+        assert_eq!(res.imported_node.name, "VCU_Cockpit (Imported)");
+        assert!(res.project.edges.is_empty(), "Source edges must NOT be imported");
+
+        let NodeKind::CustomModule(imp_cfg) = &res.imported_node.kind else {
+            panic!("expected CustomModule");
+        };
+        assert_eq!(imp_cfg.module_dir, "modules/cm_vcu_import_2");
+        assert_eq!(imp_cfg.script_path, "modules/cm_vcu_import_2/logic.py");
+        assert_eq!(imp_cfg.html_path, "modules/cm_vcu_import_2/ui/index.html");
+        assert_eq!(imp_cfg.ports.len(), 2);
+        assert_ne!(imp_cfg.ports[0].id, imp_cfg.ports[1].id, "Duplicate port IDs must be deduplicated");
+
+        let imp_dir = dst_proj.join("modules/cm_vcu_import_2");
+        assert!(imp_dir.join("assets/logo.txt").is_file());
+        assert!(imp_dir.join("module.yaml").is_file());
+        assert!(imp_dir.join("panel.json").is_file());
+        assert!(!imp_dir.join("__pycache__").exists());
+        assert!(!imp_dir.join("stale.pyc").exists());
+        let mod_yaml = std::fs::read_to_string(imp_dir.join("module.yaml")).unwrap();
+        assert!(mod_yaml.contains("cm_vcu_import_2"));
+        assert!(mod_yaml.contains("VCU_Cockpit (Imported)"));
+
+        // Existing cm_vcu in dst_proj remains untouched
+        let existing_vcu = res.project.nodes.iter().find(|n| n.id == "cm_vcu").unwrap();
+        assert_eq!(existing_vcu.name, "VCU_Cockpit");
+
+        // 4. Single-module auto-select + external script_path copy
+        let ext_res = engine
+            .import_custom_module(
+                &single_proj.join("modules/cm_ext/module.yaml").to_string_lossy(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ext_res.imported_node.id, "cm_ext");
+        let copied_ext_py = std::fs::read_to_string(dst_proj.join("modules/cm_ext/logic.py")).unwrap();
+        assert!(copied_ext_py.contains("external script preserved"));
+
+        // 5. Imported module executes independently in Python Worker!
+        engine.start_measurement().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        engine
+            .dispatch_custom_ui_action("cm_vcu_import_2", "ping_import", json!({ "v": 99 }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let snap = engine.get_custom_runtime_snapshot("cm_vcu_import_2");
+        assert_eq!(snap["ui_state"]["origin"], json!("imported_vcu"));
+        assert_eq!(snap["ui_state"]["pong"]["v"], json!(99));
+        engine.stop_measurement().await.unwrap();
+
+        // 6. Verify source projects are 100% unmodified
+        assert_eq!(src_before, snapshot_dir_bytes(&src_proj));
+        assert_eq!(single_before, snapshot_dir_bytes(&single_proj));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    async fn post_mcp_jsonrpc(addr: &str, body: Value) -> Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let host_port = addr
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let payload = serde_json::to_string(&body).unwrap();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            host_port,
+            payload.len(),
+            payload
+        );
+        let mut stream = tokio::net::TcpStream::connect(host_port).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (_, json_body) = text.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(json_body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_r4_mcp_lock_jsonrpc_and_all_restricted_tools() {
+        use canx_core::{CanChannelNodeConfig, ChannelMappingTarget, HardwareKind};
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_r4_mcp_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_dir.join("databases")).unwrap();
+
+        std::fs::write(
+            tmp_dir.join("databases/pt.dbc"),
+            r#"VERSION ""
+NS_ :
+BS_:
+BU_: ECU
+BO_ 256 Msg1: 8 ECU
+ SG_ Sig1 : 0|16@1+ (1,0) [0|65535] "" Vector__XXX
+"#,
+        )
+        .unwrap();
+
+        let a2l_path = tmp_dir.join("ecu.a2l");
+        std::fs::write(
+            &a2l_path,
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT Demo ""
+  /begin MODULE ECU ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin RECORD_LAYOUT RL_F32 FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT /end RECORD_LAYOUT
+    /begin CHARACTERISTIC Gain_C "Gain" VALUE 0x80020000 RL_F32 0 NO_COMPU_METHOD 0 500 /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#,
+        )
+        .unwrap();
+        let mut hex = canx_xcp::HexImage::new();
+        hex.write_bytes(0x8002_0000, &10.0f32.to_le_bytes());
+        let hex_path = tmp_dir.join("ecu.hex");
+        hex.write_intel_hex(&hex_path).unwrap();
+
+        let eng = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        eng.add_topology_node(json!({
+            "id": "bus_real",
+            "kind": "can_bus",
+            "name": "Real_CAN",
+            "config": { "mode": "live", "dbc_files": ["databases/pt.dbc"] }
+        }))
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "ch_real".into(),
+            name: "VN1630_Real".into(),
+            position: canx_core::NodePosition { x: 0.0, y: 100.0 },
+            kind: NodeKind::CanChannel(CanChannelNodeConfig {
+                mapping: ChannelMappingTarget {
+                    driver_kind: HardwareKind::VectorVn1630,
+                    device_serial: "VN1630-REAL-9999".into(),
+                    hardware_channel: 1,
+                    is_virtual: false,
+                },
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "xcp_1",
+            "kind": "xcp_master",
+            "name": "ECU_XCP",
+            "connect_to_bus": "bus_real"
+        }))
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e_real_ch".into(),
+            source: "ch_real".into(),
+            source_handle: None,
+            target: "bus_real".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+
+        // Also create an isolated virtual bus + non-XCP SysVar
+        eng.add_topology_node(json!({
+            "id": "bus_virt",
+            "kind": "can_bus",
+            "name": "Virt_CAN",
+            "config": { "mode": "live", "dbc_files": ["databases/pt.dbc"] }
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "ch_virt",
+            "kind": "can_channel",
+            "name": "Virt_CH",
+            "connect_to_bus": "bus_virt"
+        }))
+        .unwrap();
+        eng.define_sysvar(json!({ "name": "Safe::Counter", "type": "int", "value": 1 }))
+            .unwrap();
+
+        eng.xcp_load_a2l("xcp_1", &a2l_path.to_string_lossy(), false)
+            .unwrap();
+        eng.xcp_load_hex("xcp_1", &hex_path.to_string_lossy())
+            .unwrap();
+        eng.xcp_bind_sysvar(
+            "xcp_1",
+            "Gain_C",
+            Some(canx_core::XcpSymbolKind::Characteristic),
+            Some("XCP::ECU_XCP::Gain_C".into()),
+            None,
+        )
+        .unwrap();
+
+        let mcp_url = canx_mcp::start_mcp_server(Arc::new(EngineMcpAdapter(eng.clone())), 0)
+            .await
+            .unwrap();
+
+        // 1. Locked (safe_mode_unlocked = false): ALL restricted tools return isError: true with unlock prompt
+        assert!(!eng.safe_mode_unlocked.load(Ordering::Relaxed));
+        for (idx, (tool, args)) in [
+            ("bus_send_frame", json!({ "bus_id": "bus_real", "id": 0x100, "data": [1, 2, 3, 4] })),
+            ("bus_send_signal", json!({ "bus_id": "bus_real", "message": "Msg1", "signals": { "Sig1": 12 } })),
+            ("sysvar_set", json!({ "name": "XCP::ECU_XCP::Gain_C", "value": 55.0 })),
+            ("xcp_write_characteristic", json!({ "node_id": "xcp_1", "symbol": "Gain_C", "value": 55.0 })),
+            ("xcp_sync_calibration", json!({ "node_id": "xcp_1", "direction": "hex_to_ecu" })),
+            ("xcp_raw_cto", json!({ "node_id": "xcp_1", "bytes": [0xFD] })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = post_mcp_jsonrpc(
+                &mcp_url,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            )
+            .await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "Expected isError=true when locked for {}: {:?}",
+                tool,
+                resp
+            );
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                txt.contains("MCP 锁") && txt.contains("解锁"),
+                "Expected unlock prompt for {}, got: {}",
+                tool,
+                txt
+            );
+        }
+        // Locked sysvar_set must NOT mutate the XCP-bound SysVar
+        assert_eq!(eng.sysvars.get("XCP::ECU_XCP::Gain_C"), Some(SysVarValue::Float(10.0)));
+
+        // 2. Virtual & read-only tools MUST continue working while locked
+        for (idx, (tool, args)) in [
+            ("topology_get", json!({})),
+            ("dbc_inspect", json!({ "bus_id": "bus_real" })),
+            ("bus_send_frame", json!({ "bus_id": "bus_virt", "id": 0x100, "data": [1, 2] })),
+            ("bus_send_signal", json!({ "bus_id": "bus_virt", "message": "Msg1", "signals": { "Sig1": 7 } })),
+            ("sysvar_set", json!({ "name": "Safe::Counter", "value": 42 })),
+            ("xcp_read_characteristic", json!({ "node_id": "xcp_1", "symbol": "Gain_C" })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = post_mcp_jsonrpc(
+                &mcp_url,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            )
+            .await;
+            assert!(
+                resp["result"].get("isError").is_none(),
+                "Expected virtual/read-only {} to succeed while locked: {:?}",
+                tool,
+                resp
+            );
+        }
+
+        // 3. Unlock MCP lock -> restricted endpoints succeed (not blocked by MCP lock)
+        eng.safe_mode_unlocked.store(true, Ordering::Relaxed);
+        for (idx, (tool, args)) in [
+            ("bus_send_frame", json!({ "bus_id": "bus_real", "id": 0x100, "data": [1, 2, 3, 4] })),
+            ("bus_send_signal", json!({ "bus_id": "bus_real", "message": "Msg1", "signals": { "Sig1": 12 } })),
+            ("sysvar_set", json!({ "name": "XCP::ECU_XCP::Gain_C", "value": 55.0 })),
+            ("xcp_write_characteristic", json!({ "node_id": "xcp_1", "symbol": "Gain_C", "value": 77.0 })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = post_mcp_jsonrpc(
+                &mcp_url,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 200 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            )
+            .await;
+            assert!(
+                resp["result"].get("isError").is_none(),
+                "Expected {} to succeed once MCP lock is unlocked: {:?}",
+                tool,
+                resp
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_r4_mcp_lock_sysvar_define_bypass_regression() {
+        use canx_core::{CanChannelNodeConfig, ChannelMappingTarget, HardwareKind};
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_r4_bypass_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let a2l_path = tmp_dir.join("ecu.a2l");
+        std::fs::write(
+            &a2l_path,
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT Demo ""
+  /begin MODULE ECU ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin RECORD_LAYOUT RL_F32 FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT /end RECORD_LAYOUT
+    /begin CHARACTERISTIC Gain_C "Gain" VALUE 0x80020000 RL_F32 0 NO_COMPU_METHOD 0 500 /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#,
+        )
+        .unwrap();
+        let mut hex = canx_xcp::HexImage::new();
+        hex.write_bytes(0x8002_0000, &10.0f32.to_le_bytes());
+        let hex_path = tmp_dir.join("ecu.hex");
+        hex.write_intel_hex(&hex_path).unwrap();
+
+        let eng = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        eng.add_topology_node(json!({
+            "id": "bus_real",
+            "kind": "can_bus",
+            "name": "Real_CAN",
+            "config": { "mode": "live" }
+        }))
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "ch_real".into(),
+            name: "VN1630_Real".into(),
+            position: canx_core::NodePosition { x: 0.0, y: 100.0 },
+            kind: NodeKind::CanChannel(CanChannelNodeConfig {
+                mapping: ChannelMappingTarget {
+                    driver_kind: HardwareKind::VectorVn1630,
+                    device_serial: "VN1630-REAL-9999".into(),
+                    hardware_channel: 1,
+                    is_virtual: false,
+                },
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "xcp_1",
+            "kind": "xcp_master",
+            "name": "ECU_XCP",
+            "connect_to_bus": "bus_real"
+        }))
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e_real_ch".into(),
+            source: "ch_real".into(),
+            source_handle: None,
+            target: "bus_real".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+
+        eng.xcp_load_a2l("xcp_1", &a2l_path.to_string_lossy(), false)
+            .unwrap();
+        eng.xcp_load_hex("xcp_1", &hex_path.to_string_lossy())
+            .unwrap();
+        eng.xcp_bind_sysvar(
+            "xcp_1",
+            "Gain_C",
+            Some(canx_core::XcpSymbolKind::Characteristic),
+            Some("XCP::ECU_XCP::Gain_C".into()),
+            None,
+        )
+        .unwrap();
+
+        let mcp_url = canx_mcp::start_mcp_server(Arc::new(EngineMcpAdapter(eng.clone())), 0)
+            .await
+            .unwrap();
+
+        assert!(!eng.safe_mode_unlocked.load(Ordering::Relaxed));
+
+        // Attempt to update an XCP-characteristic-bound SysVar via sysvar_define(old_name=...) while MCP lock is locked
+        let resp = post_mcp_jsonrpc(
+            &mcp_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "sysvar_define",
+                    "arguments": {
+                        "old_name": "XCP::ECU_XCP::Gain_C",
+                        "name": "XCP::ECU_XCP::Gain_C",
+                        "type": "float",
+                        "value": 55.0
+                    }
+                }
+            }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let val_after = eng.xcp_read_characteristic("xcp_1", "Gain_C").await.unwrap();
+        let phys_after = match val_after {
+            canx_xcp::CharacteristicValue::Scalar { physical, .. } => physical,
+            _ => panic!("expected scalar"),
+        };
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "sysvar_define on XCP-characteristic-bound SysVar must be rejected when MCP lock is locked; got {:?} (characteristic became {})",
+            resp,
+            phys_after
+        );
+        assert!(
+            (phys_after - 10.0).abs() < 1e-4,
+            "Characteristic must remain 10.0 while MCP lock is locked, got {}",
+            phys_after
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_r6_dbc_disk_modification_cache_refresh() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_r6_dbc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_dir.join("databases")).unwrap();
+
+        let dbc_signed = "VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\nBO_ 256 TestMsg: 8 ECU\n SG_ TestSig : 7|16@0- (1,0) [-32768|65535] \"\" Vector__XXX\n";
+        let dbc_unsigned = "VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\nBO_ 256 TestMsg: 8 ECU\n SG_ TestSig : 7|16@0+ (1,0) [-32768|65535] \"\" Vector__XXX\n";
+        assert_eq!(dbc_signed.len(), dbc_unsigned.len(), "Test requires identical byte length");
+
+        let dbc_path = tmp_dir.join("databases/test.dbc");
+        std::fs::write(&dbc_path, dbc_signed).unwrap();
+
+        let eng = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        eng.add_topology_node(json!({
+            "id": "bus_1",
+            "kind": "can_bus",
+            "name": "Bus1",
+            "config": { "mode": "live", "bitrate": 500000, "dbc_files": ["databases/test.dbc"] }
+        }))
+        .unwrap();
+
+        // 1. Initial signed (@0-) decode: 0x8000 -> -32768.0
+        let f1 = CanFrame::new_data("bus_1", 0x100, vec![0x80, 0x00, 0, 0, 0, 0, 0, 0], false, false, "test");
+        eng.record_decoded_frame(f1);
+        assert_eq!(
+            eng.latest_signals.read().get("bus_1::TestMsg.TestSig").copied(),
+            Some(-32768.0)
+        );
+
+        // 2. Edit DBC in place on disk to @0+ (same path, same byte length) & resend identical bus config via topology_update_node
+        std::fs::write(&dbc_path, dbc_unsigned).unwrap();
+        let mcp = EngineMcpAdapter(eng.clone());
+        mcp.update_topology_node(json!({
+            "node_id": "bus_1",
+            "config": { "dbc_files": ["databases/test.dbc"] }
+        }))
+        .unwrap();
+
+        let f2 = CanFrame::new_data("bus_1", 0x100, vec![0x80, 0x00, 0, 0, 0, 0, 0, 0], false, false, "test");
+        eng.record_decoded_frame(f2);
+        assert_eq!(
+            eng.latest_signals.read().get("bus_1::TestMsg.TestSig").copied(),
+            Some(32768.0),
+            "update_topology_node with identical dbc_files MUST invalidate cache and decode @0+"
+        );
+
+        // 3. Edit back to @0- on disk & explicitly call MCP dbc_reload
+        std::fs::write(&dbc_path, dbc_signed).unwrap();
+        let reload_res = mcp.reload_dbcs(Some("bus_1")).unwrap();
+        assert_eq!(reload_res["reloaded"], json!(true));
+
+        let f3 = CanFrame::new_data("bus_1", 0x100, vec![0x80, 0x00, 0, 0, 0, 0, 0, 0], false, false, "test");
+        eng.record_decoded_frame(f3);
+        assert_eq!(
+            eng.latest_signals.read().get("bus_1::TestMsg.TestSig").copied(),
+            Some(-32768.0),
+            "dbc_reload MUST refresh cache to @0-"
+        );
+
+        // 4. Edit to @0+ on disk -> start_measurement & inspect_dbc_detail detect modification automatically
+        std::fs::write(&dbc_path, dbc_unsigned).unwrap();
+        let detail = eng.inspect_dbc_detail(Some("bus_1"), None).unwrap();
+        assert_eq!(detail["messages"][0]["signals"][0]["is_signed"], json!(false));
+
+        eng.start_measurement().await.unwrap();
+        let mut f4 = CanFrame::new_data("bus_1", 0x100, vec![0x80, 0x00, 0, 0, 0, 0, 0, 0], false, false, "test");
+        f4.timestamp_us = eng.now_us();
+        eng.route_live_frame(f4, None).await.unwrap();
+        assert_eq!(
+            eng.latest_signals.read().get("bus_1::TestMsg.TestSig").copied(),
+            Some(32768.0)
+        );
+        eng.stop_measurement().await.unwrap();
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

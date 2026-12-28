@@ -9,6 +9,7 @@ import {
   Layers,
   Plus,
   Radio,
+  RefreshCw,
   Trash2,
 } from "lucide-react";
 import { api } from "../../api/client";
@@ -58,6 +59,20 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
   );
 
   const [dbcFilesInfo, setDbcFilesInfo] = useState<BusDbcFileInfo[]>([]);
+  const [reloadingDbc, setReloadingDbc] = useState(false);
+
+  const refreshDbcFiles = useCallback(async () => {
+    if (!activeBus) {
+      setDbcFilesInfo([]);
+      return;
+    }
+    try {
+      const list = await api.listBusDbcFiles(activeBus.id);
+      setDbcFilesInfo(list);
+    } catch {
+      setDbcFilesInfo([]);
+    }
+  }, [activeBus?.id]);
 
   useEffect(() => {
     if (!activeBus) return;
@@ -230,22 +245,44 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
             <b>已挂载 DBC 数据库（{cfg.dbc_files.length}）</b>
           </div>
 
-          {cfg.dbc_files.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
-              className="btn btn-primary btn-sm"
-              onClick={() =>
-                openDbcViewerWindow(
-                  activeBus.id,
-                  activeBus.name,
-                  cfg.dbc_files.length === 1 ? cfg.dbc_files[0] : undefined
-                )
-              }
-              title="在独立窗口中以 Vector CANdb++ 风格查看解析后的节点、报文与信号"
+              className="btn btn-sm"
+              disabled={cfg.dbc_files.length === 0 || reloadingDbc}
+              onClick={async () => {
+                setReloadingDbc(true);
+                try {
+                  await api.reloadBusDbcs(activeBus.id);
+                  await refreshDbcFiles();
+                  pushToast("success", `已重新加载总线 ${activeBus.name} 的 DBC 文件`);
+                } catch (e) {
+                  pushToast("error", `重新加载 DBC 失败: ${String(e)}`);
+                } finally {
+                  setReloadingDbc(false);
+                }
+              }}
+              title="从磁盘强制重新解析并刷新当前总线的 DBC 内存缓存"
             >
-              {cfg.dbc_files.length > 1 ? <Layers size={12} /> : <ExternalLink size={12} />}
-              {cfg.dbc_files.length > 1 ? "打开总线合并 DBC 视图" : "打开 DBC 解析窗口"}
+              <RefreshCw size={12} /> {reloadingDbc ? "重新加载中..." : "重新加载 DBC"}
             </button>
-          )}
+
+            {cfg.dbc_files.length > 0 && (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() =>
+                  openDbcViewerWindow(
+                    activeBus.id,
+                    activeBus.name,
+                    cfg.dbc_files.length === 1 ? cfg.dbc_files[0] : undefined
+                  )
+                }
+                title="在独立窗口中以 Vector CANdb++ 风格查看解析后的节点、报文与信号"
+              >
+                {cfg.dbc_files.length > 1 ? <Layers size={12} /> : <ExternalLink size={12} />}
+                {cfg.dbc_files.length > 1 ? "打开总线合并 DBC 视图" : "打开 DBC 解析窗口"}
+              </button>
+            )}
+          </div>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

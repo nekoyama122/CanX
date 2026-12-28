@@ -33,6 +33,176 @@ pub enum TestNodeKind {
     Case,
 }
 
+/// Key-value metadata pair for CANoe-style Test Report tables.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReportKeyValue {
+    pub key: String,
+    pub value: String,
+}
+
+/// External requirement/document hyperlink reference.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportExternalRef {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Requirement tag attached to a testcase.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportRequirement {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// Single row inside a batch verification CheckTable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportCheckRow {
+    pub name: String,
+    pub expected: String,
+    pub actual: String,
+    #[serde(default)]
+    pub tolerance: Option<String>,
+    #[serde(default)]
+    pub unit: String,
+    /// "pass" | "fail" | "warn" | "info"
+    pub verdict: String,
+}
+
+/// Signal waveform series rendered as inline SVG in reports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportChartSeries {
+    pub name: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    pub points: Vec<[f64; 2]>,
+}
+
+/// Horizontal threshold/limit reference line on a waveform chart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportChartThreshold {
+    pub value: f64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// Captured CAN/CAN-FD frame row with decoded signals summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportTraceFrameRow {
+    pub timestamp_sec: f64,
+    pub bus_id: String,
+    pub channel: u8,
+    pub id: u32,
+    pub is_extended: bool,
+    pub is_fd: bool,
+    pub direction: String,
+    pub dlc: u8,
+    pub data_hex: String,
+    #[serde(default)]
+    pub message_name: Option<String>,
+    #[serde(default)]
+    pub signals_summary: String,
+}
+
+/// Structured rich content block embedded inside a TestStepEvent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReportBlock {
+    Table {
+        title: String,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        #[serde(default)]
+        cell_styles: HashMap<String, String>,
+        #[serde(default)]
+        status: Option<String>,
+    },
+    KvTable {
+        title: String,
+        items: Vec<ReportKeyValue>,
+    },
+    CheckTable {
+        title: String,
+        rows: Vec<ReportCheckRow>,
+    },
+    Image {
+        caption: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        data_uri: Option<String>,
+        #[serde(default)]
+        width: Option<String>,
+        #[serde(default)]
+        height: Option<String>,
+    },
+    Chart {
+        title: String,
+        #[serde(default)]
+        x_label: String,
+        #[serde(default)]
+        y_label: String,
+        series: Vec<ReportChartSeries>,
+        #[serde(default)]
+        thresholds: Vec<ReportChartThreshold>,
+    },
+    TraceSnippet {
+        title: String,
+        frames: Vec<ReportTraceFrameRow>,
+    },
+    HexDump {
+        title: String,
+        data: Vec<u8>,
+        #[serde(default)]
+        annotation: String,
+    },
+    Code {
+        title: String,
+        content: String,
+        #[serde(default)]
+        lang: String,
+    },
+    Comment {
+        text: String,
+    },
+    ExternalRef {
+        title: String,
+        url: String,
+        #[serde(default)]
+        description: String,
+    },
+    Html {
+        #[serde(default)]
+        title: String,
+        html: String,
+    },
+}
+
+/// Aggregated report header metadata collected from config, engine environment, and Python SDK.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestReportMetadata {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub sut_info: Vec<ReportKeyValue>,
+    #[serde(default)]
+    pub engineer_info: Vec<ReportKeyValue>,
+    #[serde(default)]
+    pub setup_info: Vec<ReportKeyValue>,
+    #[serde(default)]
+    pub external_refs: Vec<ReportExternalRef>,
+    #[serde(default)]
+    pub environment_info: Vec<ReportKeyValue>,
+}
+
 /// Tree node returned by Python TestSuite discovery (groups and leaf testcases).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestTreeNode {
@@ -43,6 +213,10 @@ pub struct TestTreeNode {
     pub description: String,
     #[serde(default)]
     pub timeout_sec: Option<f64>,
+    #[serde(default)]
+    pub req_ids: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub children: Vec<TestTreeNode>,
 }
@@ -75,6 +249,15 @@ pub struct TestStepEvent {
     pub message: String,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default)]
+    pub ident: Option<String>,
+    /// "before_all" | "before_each" | "body" | "after_each" | "after_all"
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub indent: u8,
+    #[serde(default)]
+    pub block: Option<ReportBlock>,
 }
 
 /// Live or final execution status of a single testcase.
@@ -94,6 +277,16 @@ pub struct TestCaseRuntime {
     pub started_at_ms: Option<u64>,
     #[serde(default)]
     pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub req_ids: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub requirements: Vec<ReportRequirement>,
+    #[serde(default)]
+    pub comments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,10 +323,18 @@ pub struct TestRunSnapshot {
     pub skipped_count: usize,
     pub current_case_id: Option<String>,
     pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
     pub elapsed_ms: u64,
     pub summary: String,
     pub cases: HashMap<String, TestCaseRuntime>,
     pub steps: Vec<TestStepEvent>,
+    #[serde(default)]
+    pub tree: Vec<TestTreeNode>,
+    #[serde(default)]
+    pub report_meta: TestReportMetadata,
+    #[serde(default)]
+    pub last_saved_reports: Vec<String>,
 }
 
 /// Messages sent from Rust Core -> Python Worker
@@ -194,6 +395,13 @@ pub enum CoreToPyMessage {
         node_id: String,
         buses: Vec<String>,
     },
+    ReportCaptureResponse {
+        req_id: String,
+        ok: bool,
+        data: serde_json::Value,
+        #[serde(default)]
+        error: Option<String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -247,6 +455,8 @@ pub enum PyToCoreMessage {
         total_cases: usize,
         #[serde(default)]
         case_order: Vec<String>,
+        #[serde(default)]
+        tree: Vec<TestTreeNode>,
     },
     TestCaseStarted {
         run_id: String,
@@ -256,6 +466,32 @@ pub enum PyToCoreMessage {
         #[serde(default)]
         group_path: Vec<String>,
         timestamp_ms: u64,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        req_ids: Vec<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+    TestReportMeta {
+        run_id: String,
+        node_id: String,
+        #[serde(default)]
+        case_id: Option<String>,
+        action: String,
+        #[serde(default)]
+        key: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        extra: Option<String>,
+    },
+    RequestReportCapture {
+        run_id: String,
+        node_id: String,
+        req_id: String,
+        kind: String,
+        params: serde_json::Value,
     },
     TestStep {
         run_id: String,

@@ -163,6 +163,87 @@ impl Default for CanBusConfig {
     }
 }
 
+fn default_report_theme() -> String {
+    "canoe_classic".to_string()
+}
+
+fn default_report_language() -> String {
+    "en".to_string()
+}
+
+fn default_auto_capture_trace_count() -> usize {
+    20
+}
+
+fn default_auto_save_formats() -> Vec<String> {
+    vec!["html".to_string()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestReportConfig {
+    #[serde(default = "default_report_theme")]
+    pub theme: String,
+    #[serde(default = "default_report_language")]
+    pub language: String,
+    #[serde(default)]
+    pub report_title: Option<String>,
+    #[serde(default)]
+    pub logo_path: Option<String>,
+    #[serde(default)]
+    pub header_text: Option<String>,
+    #[serde(default)]
+    pub footer_text: Option<String>,
+    #[serde(default)]
+    pub custom_css_path: Option<String>,
+    #[serde(default)]
+    pub custom_template_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_environment_info: bool,
+    #[serde(default = "default_true")]
+    pub embed_images: bool,
+    #[serde(default = "default_true")]
+    pub auto_capture_trace_on_fail: bool,
+    #[serde(default = "default_auto_capture_trace_count")]
+    pub auto_capture_trace_count: usize,
+    #[serde(default)]
+    pub auto_save_enabled: bool,
+    #[serde(default)]
+    pub auto_save_dir: Option<String>,
+    #[serde(default = "default_auto_save_formats")]
+    pub auto_save_formats: Vec<String>,
+    #[serde(default)]
+    pub default_sut_info: Vec<(String, String)>,
+    #[serde(default)]
+    pub default_engineer_info: Vec<(String, String)>,
+    #[serde(default)]
+    pub default_setup_info: Vec<(String, String)>,
+}
+
+impl Default for TestReportConfig {
+    fn default() -> Self {
+        Self {
+            theme: default_report_theme(),
+            language: default_report_language(),
+            report_title: None,
+            logo_path: None,
+            header_text: None,
+            footer_text: None,
+            custom_css_path: None,
+            custom_template_path: None,
+            include_environment_info: true,
+            embed_images: true,
+            auto_capture_trace_on_fail: true,
+            auto_capture_trace_count: default_auto_capture_trace_count(),
+            auto_save_enabled: false,
+            auto_save_dir: None,
+            auto_save_formats: default_auto_save_formats(),
+            default_sut_info: Vec::new(),
+            default_engineer_info: Vec::new(),
+            default_setup_info: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptNodeConfig {
     pub script_path: String,
@@ -178,6 +259,9 @@ pub struct ScriptNodeConfig {
     /// Stop executing remaining testcases on first failure
     #[serde(default)]
     pub stop_on_fail: bool,
+    /// CANoe-style report generation & customization config
+    #[serde(default)]
+    pub report_config: TestReportConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1172,6 +1256,7 @@ mod tests {
                         args: HashMap::new(),
                         disabled_case_ids: vec![],
                         stop_on_fail: false,
+                        report_config: TestReportConfig::default(),
                     }),
                 },
                 TopologyNode {

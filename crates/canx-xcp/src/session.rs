@@ -414,7 +414,9 @@ pub struct XcpSession {
 
     odt_table: RwLock<HashMap<u8, OdtLayout>>,
     daq_symbols: RwLock<Vec<String>>,
-    polling_stop: Arc<AtomicBool>,
+    polling_cancel: RwLock<Option<Arc<AtomicBool>>>,
+    acq_lock: AsyncMutex<()>,
+    active_acq_sig: RwLock<Vec<(String, bool, u16, u8, u32)>>,
 
     recorder: RwLock<Option<Mdf4Writer>>,
 
@@ -459,7 +461,9 @@ impl XcpSession {
             load: RwLock::new(LoadWindow::default()),
             odt_table: RwLock::new(HashMap::new()),
             daq_symbols: RwLock::new(Vec::new()),
-            polling_stop: Arc::new(AtomicBool::new(true)),
+            polling_cancel: RwLock::new(None),
+            acq_lock: AsyncMutex::new(()),
+            active_acq_sig: RwLock::new(Vec::new()),
             recorder: RwLock::new(None),
             cto_lock: AsyncMutex::new(()),
             cto_rx: AsyncMutex::new(cto_rx),
@@ -1509,17 +1513,27 @@ impl XcpSession {
         self: &Arc<Self>,
         items: Vec<XcpAcqRequest>,
     ) -> Result<XcpSessionStatus, String> {
-        if !matches!(*self.state.read(), XcpConnectionState::Connected | XcpConnectionState::Measuring) {
-            return Err("请先连接 XCP ECU 再启动观测量采集".to_string());
+        let _acq_guard = self.acq_lock.lock().await;
+        self.start_daq_inner(items).await
+    }
+
+    /// Seamlessly reconfigure active acquisition when panel measurement items change.
+    /// No-op if session is not currently `Measuring` or if the effective acquisition signature is unchanged.
+    pub async fn reconfigure_panel_acquisition(
+        self: &Arc<Self>,
+        items: Vec<XcpAcqRequest>,
+    ) -> Result<XcpSessionStatus, String> {
+        let _acq_guard = self.acq_lock.lock().await;
+        if *self.state.read() != XcpConnectionState::Measuring {
+            return Ok(self.status());
         }
-        let db = self
-            .a2l
-            .read()
-            .clone()
-            .ok_or_else(|| "尚未加载 A2L 文件".to_string())?;
-
-        self.stop_daq().await.ok();
-
+        if items.is_empty() {
+            self.stop_daq_inner(true).await;
+            return Ok(self.status());
+        }
+        let Some(db) = self.a2l.read().clone() else {
+            return Ok(self.status());
+        };
         let proto = self.protocol.read().clone();
         let slave_supports_daq = self
             .slave_caps
@@ -1527,10 +1541,33 @@ impl XcpSession {
             .as_ref()
             .map(|c| c.resource_daq)
             .unwrap_or(true);
+        let (_, _, _, next_sig) =
+            Self::resolve_acq_plan(&db, &proto, slave_supports_daq, &items);
+        if next_sig.is_empty() {
+            self.stop_daq_inner(true).await;
+            return Ok(self.status());
+        }
+        if *self.active_acq_sig.read() == next_sig {
+            return Ok(self.status());
+        }
+        self.start_daq_inner(items).await
+    }
 
-        let mut daq_items: Vec<(String, u16, u8)> = Vec::new(); // (symbol, event_channel, prescaler)
-        let mut poll_items: Vec<(String, u32)> = Vec::new(); // (symbol, period_ms)
+    fn resolve_acq_plan(
+        db: &A2lDatabase,
+        proto: &XcpProtocolConfig,
+        slave_supports_daq: bool,
+        items: &[XcpAcqRequest],
+    ) -> (
+        Vec<(String, u16, u8)>,
+        Vec<(String, u32)>,
+        Vec<String>,
+        Vec<(String, bool, u16, u8, u32)>,
+    ) {
+        let mut daq_items: Vec<(String, u16, u8)> = Vec::new();
+        let mut poll_items: Vec<(String, u32)> = Vec::new();
         let mut all_syms: Vec<String> = Vec::new();
+        let mut sig: Vec<(String, bool, u16, u8, u32)> = Vec::new();
 
         for req in items {
             let Some(m) = db.measurements.get(&req.symbol) else {
@@ -1554,19 +1591,54 @@ impl XcpSession {
                     .or(m.default_event_channel)
                     .unwrap_or(proto.default_event_channel);
                 let prescaler = req.prescaler.unwrap_or(1).max(1);
-                daq_items.push((req.symbol, ev, prescaler));
+                daq_items.push((req.symbol.clone(), ev, prescaler));
+                sig.push((req.symbol.clone(), true, ev, prescaler, 0));
             } else {
                 let period = req
                     .polling_period_ms
                     .unwrap_or(proto.polling_period_ms)
                     .max(10);
-                poll_items.push((req.symbol, period));
+                poll_items.push((req.symbol.clone(), period));
+                sig.push((req.symbol.clone(), false, 0, 0, period));
             }
         }
+
+        (daq_items, poll_items, all_syms, sig)
+    }
+
+    async fn start_daq_inner(
+        self: &Arc<Self>,
+        items: Vec<XcpAcqRequest>,
+    ) -> Result<XcpSessionStatus, String> {
+        if !matches!(
+            *self.state.read(),
+            XcpConnectionState::Connected | XcpConnectionState::Measuring
+        ) {
+            return Err("请先连接 XCP ECU 再启动观测量采集".to_string());
+        }
+        let db = self
+            .a2l
+            .read()
+            .clone()
+            .ok_or_else(|| "尚未加载 A2L 文件".to_string())?;
+
+        let proto = self.protocol.read().clone();
+        let slave_supports_daq = self
+            .slave_caps
+            .read()
+            .as_ref()
+            .map(|c| c.resource_daq)
+            .unwrap_or(true);
+
+        let (daq_items, mut poll_items, all_syms, next_sig) =
+            Self::resolve_acq_plan(&db, &proto, slave_supports_daq, &items);
 
         if all_syms.is_empty() {
             return Err("当前面板没有可采集的 A2L 观测量，请先在观测窗口中添加变量".to_string());
         }
+
+        let was_measuring = *self.state.read() == XcpConnectionState::Measuring;
+        self.stop_daq_inner(false).await;
 
         *self.daq_symbols.write() = all_syms;
 
@@ -1575,6 +1647,10 @@ impl XcpSession {
                 Ok(()) => {}
                 Err(e) => {
                     if proto.acquisition_mode == XcpAcquisitionMode::Daq && poll_items.is_empty() {
+                        if was_measuring {
+                            *self.state.write() = XcpConnectionState::Connected;
+                            self.emit_changed();
+                        }
                         return Err(e);
                     }
                     self.host.push_log(
@@ -1593,6 +1669,7 @@ impl XcpSession {
             self.start_polling_loop(poll_items);
         }
 
+        *self.active_acq_sig.write() = next_sig;
         *self.state.write() = XcpConnectionState::Measuring;
         self.emit_changed();
         Ok(self.status())
@@ -1748,11 +1825,18 @@ impl XcpSession {
         Ok(())
     }
 
+    fn stop_polling_only(&self) {
+        if let Some(prev) = self.polling_cancel.write().take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Multi-rate Polling scheduler: each measurement is polled on its own configured interval (ms).
     fn start_polling_loop(self: &Arc<Self>, items: Vec<(String, u32)>) {
-        self.polling_stop.store(false, Ordering::SeqCst);
+        self.stop_polling_only();
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.polling_cancel.write() = Some(stop.clone());
         let sess = self.clone();
-        let stop = self.polling_stop.clone();
         tokio::spawn(async move {
             let min_period_ms = items
                 .iter()
@@ -1767,8 +1851,12 @@ impl XcpSession {
                 .collect();
 
             let mut ticker = tokio::time::interval(Duration::from_millis(min_period_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             while !stop.load(Ordering::Relaxed) {
                 ticker.tick().await;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let db = match sess.a2l.read().clone() {
                     Some(d) => d,
                     None => continue,
@@ -1820,20 +1908,33 @@ impl XcpSession {
         });
     }
 
-    pub async fn stop_daq(&self) -> Result<XcpSessionStatus, String> {
-        self.polling_stop.store(true, Ordering::SeqCst);
+    async fn stop_daq_inner(&self, emit_event: bool) {
+        self.stop_polling_only();
+        let had_daq = !self.odt_table.read().is_empty();
         if *self.state.read() == XcpConnectionState::Measuring {
-            let _ = self.send_cto(build_start_stop_synch(0x00)).await;
-            *self.state.write() = XcpConnectionState::Connected;
+            if had_daq {
+                let _ = self.send_cto(build_start_stop_synch(0x00)).await;
+            }
+            if emit_event {
+                *self.state.write() = XcpConnectionState::Connected;
+            }
         }
         self.odt_table.write().clear();
+        self.active_acq_sig.write().clear();
         {
             let mut lw = self.load.write();
             lw.daq_lists_active = 0;
             lw.odt_allocated = 0;
             lw.odt_entries_allocated = 0;
         }
-        self.emit_changed();
+        if emit_event {
+            self.emit_changed();
+        }
+    }
+
+    pub async fn stop_daq(&self) -> Result<XcpSessionStatus, String> {
+        let _acq_guard = self.acq_lock.lock().await;
+        self.stop_daq_inner(true).await;
         Ok(self.status())
     }
 
@@ -2104,11 +2205,13 @@ impl XcpManager {
                     .await
                     .is_err()
                 {
-                    s.polling_stop.store(true, Ordering::SeqCst);
+                    s.stop_polling_only();
+                    s.active_acq_sig.write().clear();
                     *s.state.write() = XcpConnectionState::Disconnected;
                 }
             } else {
-                s.polling_stop.store(true, Ordering::SeqCst);
+                s.stop_polling_only();
+                s.active_acq_sig.write().clear();
                 *s.state.write() = XcpConnectionState::Disconnected;
             }
             let mut map = self.sessions.write();
@@ -2133,11 +2236,13 @@ impl XcpManager {
                     .await
                     .is_err()
                 {
-                    s.polling_stop.store(true, Ordering::SeqCst);
+                    s.stop_polling_only();
+                    s.active_acq_sig.write().clear();
                     *s.state.write() = XcpConnectionState::Disconnected;
                 }
             } else {
-                s.polling_stop.store(true, Ordering::SeqCst);
+                s.stop_polling_only();
+                s.active_acq_sig.write().clear();
                 *s.state.write() = XcpConnectionState::Disconnected;
             }
         }
@@ -2777,5 +2882,282 @@ ASAP2_VERSION 1 71
         assert!(mgr.get("xcp_node_1").is_none());
         let sent = host.tx_cmds.lock().unwrap().clone();
         assert_eq!(sent, vec![CMD_DISCONNECT]);
+    }
+
+    #[tokio::test]
+    async fn test_reconfigure_panel_acquisition_daq_and_polling_live_add() {
+        struct LiveAddHost {
+            ecu_mem: Mutex<HexImage>,
+            mta: Mutex<u32>,
+            tx_cmds: Mutex<Vec<u8>>,
+            daq_entries: Mutex<Vec<(u32, usize)>>,
+            session_ref: RwLock<Option<Arc<XcpSession>>>,
+            ignore_start_stop_synch_zero: AtomicBool,
+        }
+
+        impl XcpHostBridge for LiveAddHost {
+            fn send_can_frame(&self, frame: CanFrame) -> BoxFut<'_, Result<(), String>> {
+                let cmd = frame.data.first().copied().unwrap_or(0);
+                self.tx_cmds.lock().unwrap().push(cmd);
+
+                // In pure Polling mode, stop_daq_inner must NOT send START_STOP_SYNCH(0x00)
+                if cmd == CMD_START_STOP_SYNCH
+                    && frame.data.get(1).copied() == Some(0x00)
+                    && self.ignore_start_stop_synch_zero.load(Ordering::Relaxed)
+                {
+                    return Box::pin(async { Ok(()) });
+                }
+
+                let resp_payload = match cmd {
+                    CMD_CONNECT => vec![PID_RES, RES_CAL_PAG | RES_DAQ, 0x00, 8, 8, 0, 1, 1],
+                    CMD_DISCONNECT => vec![PID_RES],
+                    CMD_GET_STATUS => vec![PID_RES, 0, 0, 0, 0, 0],
+                    CMD_SET_MTA => {
+                        let addr = decode_u32(&frame.data[4..8], XcpByteOrder::Intel);
+                        *self.mta.lock().unwrap() = addr;
+                        vec![PID_RES]
+                    }
+                    CMD_SHORT_UPLOAD => {
+                        let n = frame.data[1] as usize;
+                        let addr = decode_u32(&frame.data[4..8], XcpByteOrder::Intel);
+                        let data = self
+                            .ecu_mem
+                            .lock()
+                            .unwrap()
+                            .read_bytes(addr, n)
+                            .unwrap_or_else(|| vec![0u8; n]);
+                        let mut r = vec![PID_RES];
+                        r.extend_from_slice(&data);
+                        r
+                    }
+                    CMD_UPLOAD => {
+                        let n = frame.data[1] as usize;
+                        let mut mta = self.mta.lock().unwrap();
+                        let data = self
+                            .ecu_mem
+                            .lock()
+                            .unwrap()
+                            .read_bytes(*mta, n)
+                            .unwrap_or_else(|| vec![0u8; n]);
+                        *mta = mta.wrapping_add(n as u32);
+                        let mut r = vec![PID_RES];
+                        r.extend_from_slice(&data);
+                        r
+                    }
+                    CMD_FREE_DAQ => {
+                        self.daq_entries.lock().unwrap().clear();
+                        vec![PID_RES]
+                    }
+                    CMD_ALLOC_DAQ | CMD_ALLOC_ODT | CMD_ALLOC_ODT_ENTRY | CMD_SET_DAQ_PTR
+                    | CMD_SET_DAQ_LIST_MODE | CMD_START_STOP_SYNCH => vec![PID_RES],
+                    CMD_WRITE_DAQ => {
+                        let sz = frame.data[2] as usize;
+                        let addr = decode_u32(&frame.data[4..8], XcpByteOrder::Intel);
+                        self.daq_entries.lock().unwrap().push((addr, sz));
+                        vec![PID_RES]
+                    }
+                    CMD_START_STOP_DAQ_LIST => vec![PID_RES, 0x00],
+                    _ => vec![PID_ERR, 0x20],
+                };
+
+                if let Some(sess) = self.session_ref.read().clone() {
+                    let mut rx_frame = CanFrame::new_data(
+                        &frame.bus_id,
+                        0x601,
+                        resp_payload,
+                        false,
+                        false,
+                        "mock_ecu",
+                    );
+                    rx_frame.direction = FrameDirection::Rx;
+                    sess.on_can_frame(&rx_frame);
+                }
+                Box::pin(async { Ok(()) })
+            }
+
+            fn bus_bitrate(&self, _bus_id: &str) -> (u32, u32, bool) {
+                (500_000, 2_000_000, false)
+            }
+
+            fn now_us(&self) -> u64 {
+                10_000
+            }
+
+            fn on_xcp_value_update(
+                &self,
+                _node_id: &str,
+                _symbol: &str,
+                _physical: f64,
+                _text: Option<String>,
+                _timestamp_us: u64,
+            ) {
+            }
+
+            fn push_log(&self, _node_id: &str, _level: &str, _msg: String) {}
+        }
+
+        let a2l_text = r#"
+ASAP2_VERSION 1 71
+/begin PROJECT P ""
+  /begin MODULE M ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin MEASUREMENT sigA "" UWORD NO_COMPU_METHOD 0 0 0 65535 ECU_ADDRESS 0x70001000 /end MEASUREMENT
+    /begin MEASUREMENT sigB "" UWORD NO_COMPU_METHOD 0 0 0 65535 ECU_ADDRESS 0x70001002 /end MEASUREMENT
+  /end MODULE
+/end PROJECT
+"#;
+        let mut mem = HexImage::new();
+        mem.write_bytes(0x7000_1000, &111u16.to_le_bytes());
+        mem.write_bytes(0x7000_1002, &222u16.to_le_bytes());
+
+        let host = Arc::new(LiveAddHost {
+            ecu_mem: Mutex::new(mem),
+            mta: Mutex::new(0),
+            tx_cmds: Mutex::new(Vec::new()),
+            daq_entries: Mutex::new(Vec::new()),
+            session_ref: RwLock::new(None),
+            ignore_start_stop_synch_zero: AtomicBool::new(false),
+        });
+        let (tx, mut rx) = broadcast::channel(32);
+        let sess = XcpSession::new("xcp_r2".into(), host.clone(), tx);
+        *host.session_ref.write() = Some(sess.clone());
+        *sess.a2l.write() = Some(Arc::new(A2lDatabase::parse_str(a2l_text).unwrap()));
+
+        let mut cfg = XcpMasterConfig::default();
+        cfg.protocol.master_can_id = 0x600;
+        cfg.protocol.slave_can_id = 0x601;
+        cfg.protocol.timeout_ms = 500;
+        cfg.protocol.max_retries = 0;
+        cfg.protocol.auto_check_consistency_on_connect = false;
+        sess.update_binding(Some("bus_live".into()), cfg.protocol.clone());
+        sess.connect(&cfg).await.unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // --- Part A: DAQ mode live-add ---
+        let req_a = XcpAcqRequest {
+            symbol: "sigA".into(),
+            mode: Some(XcpAcquisitionMode::Daq),
+            event_channel: Some(0),
+            prescaler: Some(1),
+            polling_period_ms: None,
+        };
+        let req_b = XcpAcqRequest {
+            symbol: "sigB".into(),
+            mode: Some(XcpAcquisitionMode::Daq),
+            event_channel: Some(0),
+            prescaler: Some(1),
+            polling_period_ms: None,
+        };
+        sess.start_daq(vec![req_a.clone()]).await.unwrap();
+        while rx.try_recv().is_ok() {}
+        // Seed live value for sigA before live-add to ensure existing live_values are preserved
+        sess.on_can_frame(&CanFrame {
+            timestamp_us: 1000,
+            bus_id: "bus_live".into(),
+            channel: 1,
+            id: 0x601,
+            is_extended: false,
+            is_fd: false,
+            brs: false,
+            esi: false,
+            is_rtr: false,
+            is_error: false,
+            dlc: 3,
+            data: vec![0x00, 111, 0],
+            direction: FrameDirection::Rx,
+            source: "mock_ecu".into(),
+        });
+
+        // Calling reconfigure with identical signature must be a no-op (no FREE_DAQ)
+        host.tx_cmds.lock().unwrap().clear();
+        sess.reconfigure_panel_acquisition(vec![req_a.clone()])
+            .await
+            .unwrap();
+        assert!(host.tx_cmds.lock().unwrap().is_empty());
+
+        // Live-add sigB while Measuring -> must NOT emit Connected flicker, must keep sigA live value
+        let st_daq = sess
+            .reconfigure_panel_acquisition(vec![req_a.clone(), req_b.clone()])
+            .await
+            .unwrap();
+        assert_eq!(st_daq.state, XcpConnectionState::Measuring);
+        let entries = host.daq_entries.lock().unwrap().clone();
+        assert!(entries.contains(&(0x7000_1000, 2)));
+        assert!(entries.contains(&(0x7000_1002, 2)));
+        assert!(sess.live_values_snapshot(Some(&["sigA".into()])).len() == 1);
+
+        // Feed DTO containing both sigA and sigB
+        sess.on_can_frame(&CanFrame {
+            timestamp_us: 2000,
+            bus_id: "bus_live".into(),
+            channel: 1,
+            id: 0x601,
+            is_extended: false,
+            is_fd: false,
+            brs: false,
+            esi: false,
+            is_rtr: false,
+            is_error: false,
+            dlc: 5,
+            data: vec![0x00, 111, 0, 222, 0],
+            direction: FrameDirection::Rx,
+            source: "mock_ecu".into(),
+        });
+        let vals_daq = sess.live_values_snapshot(Some(&["sigA".into(), "sigB".into()]));
+        assert_eq!(vals_daq.len(), 2);
+        assert!((vals_daq[0].physical - 111.0).abs() < 1e-6);
+        assert!((vals_daq[1].physical - 222.0).abs() < 1e-6);
+
+        sess.stop_daq().await.unwrap();
+
+        // --- Part B: Pure Polling mode live-add (no START_STOP_SYNCH(0x00) stall, immediate tick 0, no zombie task) ---
+        host.ignore_start_stop_synch_zero.store(true, Ordering::Relaxed);
+        sess.live_values.write().clear();
+        let poll_a = XcpAcqRequest {
+            symbol: "sigA".into(),
+            mode: Some(XcpAcquisitionMode::Polling),
+            event_channel: None,
+            prescaler: None,
+            polling_period_ms: Some(200),
+        };
+        let poll_b = XcpAcqRequest {
+            symbol: "sigB".into(),
+            mode: Some(XcpAcquisitionMode::Polling),
+            event_channel: None,
+            prescaler: None,
+            polling_period_ms: Some(200),
+        };
+
+        sess.start_daq(vec![poll_a.clone()]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(sess.live_values_snapshot(Some(&["sigA".into()])).len(), 1);
+
+        host.tx_cmds.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let st_poll = sess
+            .reconfigure_panel_acquisition(vec![poll_a.clone(), poll_b.clone()])
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(st_poll.state, XcpConnectionState::Measuring);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "Pure polling reconfigure stalled for {:?}",
+            elapsed
+        );
+        assert!(
+            !host.tx_cmds.lock().unwrap().contains(&CMD_START_STOP_SYNCH),
+            "Pure polling mode must not send START_STOP_SYNCH"
+        );
+
+        // First poll of new task executes immediately (tick 0), populating sigB well before 200ms
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let vals_poll = sess.live_values_snapshot(Some(&["sigA".into(), "sigB".into()]));
+        assert_eq!(vals_poll.len(), 2);
+        assert!((vals_poll[1].physical - 222.0).abs() < 1e-6);
+
+        // Empty reconfigure cleanly stops acquisition
+        let st_empty = sess.reconfigure_panel_acquisition(Vec::new()).await.unwrap();
+        assert_eq!(st_empty.state, XcpConnectionState::Connected);
     }
 }

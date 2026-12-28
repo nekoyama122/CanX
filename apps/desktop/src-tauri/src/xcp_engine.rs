@@ -10,9 +10,17 @@ use canx_core::{
 use canx_storage::ScopeSeriesWindow;
 use canx_xcp::{
     collect_panel_cal_symbols, collect_panel_meas_items, A2lSummary, A2lSymbolSummary, BoxFut,
-    CharacteristicValue, SeedKeyDllInfo, XcpAcqRequest, XcpHostBridge, XcpLiveValue,
-    XcpRecordingStatus, XcpSession, XcpSessionStatus, RES_CAL_PAG,
+    CharacteristicValue, SeedKeyDllInfo, XcpAcqRequest, XcpConnectionState, XcpHostBridge,
+    XcpLiveValue, XcpRecordingStatus, XcpSession, XcpSessionStatus, RES_CAL_PAG,
 };
+
+/// Canonical error prompt returned whenever an MCP-lock-restricted endpoint is called while locked.
+pub fn mcp_lock_blocked_message(operation: &str) -> String {
+    format!(
+        "MCP 锁已锁定（Safe Mode）：{} 涉及真实硬件总线写入/控制，请先在 CanX 顶栏点击「MCP」按钮解锁 MCP 锁后再执行。（MCP lock is active; please unlock the MCP lock in the CanX toolbar first.）",
+        operation
+    )
+}
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -803,7 +811,24 @@ impl CanxEngine {
             }
         };
         let Some(num) = value.as_f64() else { return };
+        let mcp_locked = source == "mcp" && !self.safe_mode_unlocked.load(Ordering::Relaxed);
         for (nid, sym) in targets {
+            if mcp_locked {
+                let real_hw = {
+                    let proj = self.project.read();
+                    proj.connected_buses(&nid)
+                        .iter()
+                        .any(|b| proj.bus_has_real_hardware(b))
+                };
+                if real_hw {
+                    self.push_log(
+                        &nid,
+                        "warn",
+                        mcp_lock_blocked_message("sysvar_set (XCP calibration)"),
+                    );
+                    continue;
+                }
+            }
             let val = CharacteristicValue::Scalar {
                 physical: num,
                 raw: num,
@@ -935,14 +960,13 @@ impl CanxEngine {
         }))
     }
 
-    /// Programmatic Experiment Panel editing (used by MCP AI Agent and UI auto-layout).
-    pub fn xcp_edit_panel(&self, node_id: &str, args: Value) -> Result<XcpExperimentPanelConfig, String> {
+    fn apply_xcp_panel_edit(&self, node_id: &str, args: Value) -> Result<XcpMasterConfig, String> {
         let action = args
             .get("action")
             .and_then(|v| v.as_str())
             .unwrap_or("add_window");
 
-        let cfg = self.update_xcp_node_config(node_id, |cfg| match action {
+        self.update_xcp_node_config(node_id, |cfg| match action {
             "add_window" => {
                 let kind = match args.get("kind").and_then(|v| v.as_str()).unwrap_or("measure") {
                     "calibration" => XcpSubWindowKind::Calibration,
@@ -1114,8 +1138,34 @@ impl CanxEngine {
                 }
             }
             _ => {}
-        })?;
+        })
+    }
 
+    /// Programmatic Experiment Panel editing (sync variant retained until `lib.rs` switches to `xcp_edit_panel_async`).
+    pub fn xcp_edit_panel(&self, node_id: &str, args: Value) -> Result<XcpExperimentPanelConfig, String> {
+        Ok(self.apply_xcp_panel_edit(node_id, args)?.panel)
+    }
+
+    /// Async Experiment Panel editing: mutates `cfg.panel`, emits `project-updated`, and seamlessly
+    /// reconfigures active DAQ/Polling acquisition if the XCP session is currently `Measuring`.
+    pub async fn xcp_edit_panel_async(
+        &self,
+        node_id: &str,
+        args: Value,
+    ) -> Result<XcpExperimentPanelConfig, String> {
+        let cfg = self.apply_xcp_panel_edit(node_id, args)?;
+        let sess_opt = self
+            .xcp_manager
+            .read()
+            .as_ref()
+            .and_then(|m| m.get(node_id));
+        if let Some(sess) = sess_opt {
+            let is_measuring = *sess.state.read() == XcpConnectionState::Measuring;
+            if is_measuring {
+                sess.reconfigure_panel_acquisition(collect_panel_meas_items(&cfg))
+                    .await?;
+            }
+        }
         Ok(cfg.panel)
     }
 
@@ -1132,12 +1182,12 @@ impl CanxEngine {
             .unwrap_or("")
             .to_string();
         let node_id = node_id.as_str();
-        let check_real_hw_write = |nid: &str| -> Result<(), String> {
+        let check_real_hw_write = |nid: &str, op: &str| -> Result<(), String> {
             let proj = self.project.read();
             let buses = proj.connected_buses(nid);
             let real = buses.iter().any(|b| proj.bus_has_real_hardware(b));
             if real && !allow_real_hw {
-                Err("Safe Mode 保护：该 XCP 模块连接到真实硬件 CAN 总线，请在顶栏解锁 Safe Mode 后再通过 AI MCP 执行在线写入操作。".to_string())
+                Err(mcp_lock_blocked_message(op))
             } else {
                 Ok(())
             }
@@ -1247,7 +1297,7 @@ impl CanxEngine {
                 Ok(serde_json::to_value(val).unwrap_or(Value::Null))
             }
             "xcp_write_characteristic" => {
-                check_real_hw_write(node_id)?;
+                check_real_hw_write(node_id, &format!("xcp_write_characteristic({})", node_id))?;
                 let sym = args.get("symbol").and_then(|v| v.as_str()).ok_or("Missing 'symbol'")?;
                 let raw_val = args.get("value").cloned().ok_or("Missing 'value'")?;
                 let cval: CharacteristicValue = if let Some(n) = raw_val.as_f64() {
@@ -1282,7 +1332,10 @@ impl CanxEngine {
                 let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("");
                 match dir {
                     "hex_to_ecu" => {
-                        check_real_hw_write(node_id)?;
+                        check_real_hw_write(
+                            node_id,
+                            &format!("xcp_sync_calibration(hex_to_ecu, {})", node_id),
+                        )?;
                         let st = self.xcp_sync_hex_to_ecu(node_id).await?;
                         Ok(serde_json::to_value(st).unwrap_or(Value::Null))
                     }
@@ -1302,14 +1355,12 @@ impl CanxEngine {
                 }
             }
             "xcp_raw_cto" => {
+                check_real_hw_write(node_id, &format!("xcp_raw_cto({})", node_id))?;
                 let bytes: Vec<u8> = args
                     .get("bytes")
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect())
                     .unwrap_or_default();
-                if matches!(bytes.first().copied(), Some(0xED..=0xF0 | 0xEC | 0xEB | 0xE4)) {
-                    check_real_hw_write(node_id)?;
-                }
                 let (resp, rtt_ms) = self.xcp_raw_cto(node_id, bytes).await?;
                 Ok(json!({
                     "response_bytes": resp,
@@ -1337,7 +1388,7 @@ impl CanxEngine {
                 Ok(serde_json::to_value(cfg.panel).unwrap_or(Value::Null))
             }
             "xcp_panel_edit" => {
-                let panel = self.xcp_edit_panel(node_id, args)?;
+                let panel = self.xcp_edit_panel_async(node_id, args).await?;
                 Ok(serde_json::to_value(panel).unwrap_or(Value::Null))
             }
             "xcp_sysvar_bind" => {
@@ -1867,6 +1918,544 @@ ASAP2_VERSION 1 71
         eng.set_nodes_enabled(&["xcp_1".into()], false).await.unwrap();
         let dis_err = eng.xcp_connect("xcp_1").await.unwrap_err();
         assert!(dis_err.contains("停用"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_xcp_edit_panel_async_live_reconfigures_daq_and_polling() {
+        use canx_xcp::{
+            decode_u32, CMD_ALLOC_DAQ, CMD_ALLOC_ODT, CMD_ALLOC_ODT_ENTRY, CMD_CONNECT,
+            CMD_DISCONNECT, CMD_FREE_DAQ, CMD_GET_STATUS, CMD_SET_DAQ_LIST_MODE, CMD_SET_DAQ_PTR,
+            CMD_SET_MTA, CMD_SHORT_UPLOAD, CMD_START_STOP_DAQ_LIST, CMD_START_STOP_SYNCH,
+            CMD_UPLOAD, CMD_WRITE_DAQ, PID_ERR, PID_RES, RES_DAQ,
+        };
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("canx_xcp_r2_eng_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a2l_path = dir.join("r2.a2l");
+        std::fs::write(
+            &a2l_path,
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT Demo ""
+  /begin MODULE ECU ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin IF_DATA XCP
+      /begin XCP_ON_CAN CAN_ID_MASTER 0x620 CAN_ID_SLAVE 0x621 /end XCP_ON_CAN
+    /end IF_DATA
+    /begin MEASUREMENT sigA "" UWORD NO_COMPU_METHOD 0 0 0 65535 ECU_ADDRESS 0x70001000 /end MEASUREMENT
+    /begin MEASUREMENT sigB "" UWORD NO_COMPU_METHOD 0 0 0 65535 ECU_ADDRESS 0x70001002 /end MEASUREMENT
+  /end MODULE
+/end PROJECT
+"#,
+        )
+        .unwrap();
+
+        let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("python");
+        let eng = CanxEngine::new(dir.clone(), sdk);
+
+        eng.update_node(TopologyNode {
+            id: "bus_live".into(),
+            name: "Live_CAN".into(),
+            position: NodePosition { x: 0.0, y: 0.0 },
+            kind: NodeKind::CanBus(CanBusConfig {
+                mode: BusMode::Live,
+                is_fd: false,
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "xcp_1".into(),
+            name: "XCP_1".into(),
+            position: NodePosition { x: 100.0, y: 0.0 },
+            kind: NodeKind::XcpMaster(XcpMasterConfig::default()),
+        })
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e1".into(),
+            source: "xcp_1".into(),
+            source_handle: None,
+            target: "bus_live".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+
+        eng.xcp_load_a2l("xcp_1", &a2l_path.to_string_lossy(), true)
+            .unwrap();
+        eng.update_xcp_node_config("xcp_1", |c| {
+            c.protocol.timeout_ms = 400;
+            c.protocol.max_retries = 0;
+            c.protocol.auto_check_consistency_on_connect = false;
+            c.protocol.acquisition_mode = XcpAcquisitionMode::Daq;
+        })
+        .unwrap();
+
+        let sess = eng.ensure_xcp_session("xcp_1").unwrap();
+        let daq_addrs = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let daq_addrs_bg = daq_addrs.clone();
+        let eng_bg = eng.clone();
+        let sess_bg = sess.clone();
+        let stop_bg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg_task = stop_bg.clone();
+
+        let responder = tokio::spawn(async move {
+            let mut rx = eng_bg.trace_events.subscribe();
+            let mut seen = 0usize;
+            let mut mta = 0u32;
+            while !stop_bg_task.load(Ordering::Relaxed) {
+                let frames = eng_bg.trace.snapshot_frames(Some("bus_live"));
+                while seen < frames.len() {
+                    let f = &frames[seen];
+                    seen += 1;
+                    if !f.source.starts_with("xcp_master:") {
+                        continue;
+                    }
+                    let cmd = f.data.first().copied().unwrap_or(0);
+                    let resp = match cmd {
+                        CMD_CONNECT => vec![PID_RES, RES_CAL_PAG | RES_DAQ, 0x00, 8, 8, 0, 1, 1],
+                        CMD_DISCONNECT => vec![PID_RES],
+                        CMD_GET_STATUS => vec![PID_RES, 0, 0, 0, 0, 0],
+                        CMD_SET_MTA => {
+                            mta = decode_u32(&f.data[4..8], canx_core::XcpByteOrder::Intel);
+                            vec![PID_RES]
+                        }
+                        CMD_SHORT_UPLOAD => {
+                            let addr = decode_u32(&f.data[4..8], canx_core::XcpByteOrder::Intel);
+                            let val: u16 = if addr == 0x7000_1000 { 101 } else { 202 };
+                            let b = val.to_le_bytes();
+                            vec![PID_RES, b[0], b[1]]
+                        }
+                        CMD_UPLOAD => {
+                            let val: u16 = if mta == 0x7000_1000 { 101 } else { 202 };
+                            let b = val.to_le_bytes();
+                            vec![PID_RES, b[0], b[1]]
+                        }
+                        CMD_FREE_DAQ => {
+                            daq_addrs_bg.lock().unwrap().clear();
+                            vec![PID_RES]
+                        }
+                        CMD_ALLOC_DAQ | CMD_ALLOC_ODT | CMD_ALLOC_ODT_ENTRY | CMD_SET_DAQ_PTR
+                        | CMD_SET_DAQ_LIST_MODE | CMD_START_STOP_SYNCH => vec![PID_RES],
+                        CMD_WRITE_DAQ => {
+                            let addr = decode_u32(&f.data[4..8], canx_core::XcpByteOrder::Intel);
+                            daq_addrs_bg.lock().unwrap().push(addr);
+                            vec![PID_RES]
+                        }
+                        CMD_START_STOP_DAQ_LIST => vec![PID_RES, 0x00],
+                        _ => vec![PID_ERR, 0x20],
+                    };
+                    let mut rx_frame = CanFrame::new_data("bus_live", 0x621, resp, false, false, "mock_ecu");
+                    rx_frame.direction = canx_core::FrameDirection::Rx;
+                    sess_bg.on_can_frame(&rx_frame);
+                }
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(20), rx.recv()).await;
+            }
+        });
+
+        // Connect and create Measure window with [sigA]
+        eng.xcp_connect("xcp_1").await.unwrap();
+        let panel = eng
+            .xcp_edit_panel_async(
+                "xcp_1",
+                json!({
+                    "action": "add_window",
+                    "kind": "measure",
+                    "window_id": "win_meas",
+                    "symbols": ["sigA"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(panel.windows[0].items.len(), 1);
+
+        // Start DAQ while only sigA is present
+        let st = eng.xcp_start_daq("xcp_1", None).await.unwrap();
+        assert_eq!(st.state, XcpConnectionState::Measuring);
+        assert_eq!(*daq_addrs.lock().unwrap(), vec![0x7000_1000]);
+
+        // Live-add sigB via xcp_edit_panel_async while Measuring -> DAQ reconfigures automatically!
+        eng.xcp_edit_panel_async(
+            "xcp_1",
+            json!({
+                "action": "add_item",
+                "window_id": "win_meas",
+                "symbol": "sigB"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*sess.state.read(), XcpConnectionState::Measuring);
+        assert_eq!(*daq_addrs.lock().unwrap(), vec![0x7000_1000, 0x7000_1002]);
+
+        // Feed DTO containing both sigA and sigB
+        sess.on_can_frame(&CanFrame {
+            timestamp_us: 5000,
+            bus_id: "bus_live".into(),
+            channel: 1,
+            id: 0x621,
+            is_extended: false,
+            is_fd: false,
+            brs: false,
+            esi: false,
+            is_rtr: false,
+            is_error: false,
+            dlc: 5,
+            data: vec![0x00, 101, 0, 202, 0],
+            direction: canx_core::FrameDirection::Rx,
+            source: "mock_ecu".into(),
+        });
+        let vals = eng
+            .xcp_get_live_values("xcp_1", Some(vec!["sigA".into(), "sigB".into()]))
+            .unwrap();
+        assert_eq!(vals.len(), 2);
+
+        // Switch to Polling mode, remove sigB, restart, then live-add sigB via MCP xcp_panel_edit
+        eng.xcp_stop_daq("xcp_1").await.unwrap();
+        sess.live_values.write().clear();
+        eng.update_xcp_node_config("xcp_1", |c| {
+            c.protocol.acquisition_mode = XcpAcquisitionMode::Polling;
+            c.protocol.polling_period_ms = 120;
+        })
+        .unwrap();
+        eng.xcp_edit_panel_async(
+            "xcp_1",
+            json!({ "action": "remove_item", "window_id": "win_meas", "symbol": "sigB" }),
+        )
+        .await
+        .unwrap();
+        eng.xcp_start_daq("xcp_1", None).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            eng.xcp_get_live_values("xcp_1", Some(vec!["sigA".into()]))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Live-add sigB via xcp_mcp_dispatch("xcp_panel_edit") in Polling mode
+        eng.xcp_mcp_dispatch(
+            "xcp_panel_edit",
+            json!({
+                "node_id": "xcp_1",
+                "action": "add_item",
+                "window_id": "win_meas",
+                "symbol": "sigB"
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let poll_vals = eng
+            .xcp_get_live_values("xcp_1", Some(vec!["sigA".into(), "sigB".into()]))
+            .unwrap();
+        assert_eq!(poll_vals.len(), 2);
+        assert!((poll_vals[1].physical - 202.0).abs() < 1e-6);
+
+        eng.xcp_stop_daq("xcp_1").await.unwrap();
+        stop_bg.store(true, Ordering::Relaxed);
+        let _ = responder.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_xcp_mcp_lock_gating_on_real_hardware_bus() {
+        use canx_core::{CanChannelNodeConfig, ChannelMappingTarget, HardwareKind};
+
+        let dir = std::env::temp_dir().join(format!("canx_xcp_r4_lock_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a2l_path = dir.join("lock.a2l");
+        std::fs::write(
+            &a2l_path,
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT Demo ""
+  /begin MODULE ECU ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin RECORD_LAYOUT RL_F32 FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT /end RECORD_LAYOUT
+    /begin CHARACTERISTIC Gain_C "Gain" VALUE 0x80020000 RL_F32 0 NO_COMPU_METHOD 0 500 /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#,
+        )
+        .unwrap();
+
+        let mut hex = canx_xcp::HexImage::new();
+        hex.write_bytes(0x8002_0000, &10.0f32.to_le_bytes());
+        let hex_path = dir.join("lock.hex");
+        hex.write_intel_hex(&hex_path).unwrap();
+
+        let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("python");
+        let eng = CanxEngine::new(dir.clone(), sdk);
+
+        eng.update_node(TopologyNode {
+            id: "bus_live".into(),
+            name: "Real_CAN".into(),
+            position: NodePosition { x: 0.0, y: 0.0 },
+            kind: NodeKind::CanBus(CanBusConfig::default()),
+        })
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "ch_real".into(),
+            name: "VN1630_CH1".into(),
+            position: NodePosition { x: 0.0, y: 100.0 },
+            kind: NodeKind::CanChannel(CanChannelNodeConfig {
+                mapping: ChannelMappingTarget {
+                    driver_kind: HardwareKind::VectorVn1630,
+                    device_serial: "VN1630-REAL-0001".into(),
+                    hardware_channel: 1,
+                    is_virtual: false,
+                },
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "xcp_1".into(),
+            name: "ECU_XCP".into(),
+            position: NodePosition { x: 100.0, y: 0.0 },
+            kind: NodeKind::XcpMaster(XcpMasterConfig::default()),
+        })
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e_ch".into(),
+            source: "ch_real".into(),
+            source_handle: None,
+            target: "bus_live".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e_xcp".into(),
+            source: "xcp_1".into(),
+            source_handle: None,
+            target: "bus_live".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+
+        eng.xcp_load_a2l("xcp_1", &a2l_path.to_string_lossy(), false)
+            .unwrap();
+        eng.xcp_load_hex("xcp_1", &hex_path.to_string_lossy())
+            .unwrap();
+
+        // When locked (allow_real_hw = false), all XCP write/control endpoints MUST reject with unlock prompt
+        let err_write = eng
+            .xcp_mcp_dispatch(
+                "xcp_write_characteristic",
+                json!({ "node_id": "xcp_1", "symbol": "Gain_C", "value": 42.0 }),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_write.contains("MCP 锁"));
+        assert!(err_write.contains("解锁"));
+
+        let err_sync = eng
+            .xcp_mcp_dispatch(
+                "xcp_sync_calibration",
+                json!({ "node_id": "xcp_1", "direction": "hex_to_ecu" }),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_sync.contains("MCP 锁"));
+        assert!(err_sync.contains("解锁"));
+
+        let err_cto_write = eng
+            .xcp_mcp_dispatch(
+                "xcp_raw_cto",
+                json!({ "node_id": "xcp_1", "bytes": [0xF0, 0x01, 0x55] }),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_cto_write.contains("MCP 锁"));
+
+        let err_cto_any = eng
+            .xcp_mcp_dispatch(
+                "xcp_raw_cto",
+                json!({ "node_id": "xcp_1", "bytes": [0xFD] }),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_cto_any.contains("MCP 锁"));
+        assert!(err_cto_any.contains("解锁"));
+
+        // Read-only endpoints remain allowed while locked
+        assert!(eng
+            .xcp_mcp_dispatch(
+                "xcp_read_characteristic",
+                json!({ "node_id": "xcp_1", "symbol": "Gain_C" }),
+                false,
+            )
+            .await
+            .is_ok());
+
+        // When unlocked (allow_real_hw = true), xcp_write_characteristic is allowed (not blocked by MCP lock)
+        let res_unlocked = eng
+            .xcp_mcp_dispatch(
+                "xcp_write_characteristic",
+                json!({ "node_id": "xcp_1", "symbol": "Gain_C", "value": 42.0 }),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!((res_unlocked["physical"].as_f64().unwrap() - 42.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_handle_external_sysvar_for_xcp_respects_mcp_lock_on_real_hw() {
+        use canx_core::{CanChannelNodeConfig, ChannelMappingTarget, HardwareKind};
+
+        let dir = std::env::temp_dir().join(format!("canx_xcp_r4_sv_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a2l_path = dir.join("sv_lock.a2l");
+        std::fs::write(
+            &a2l_path,
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT Demo ""
+  /begin MODULE ECU ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin RECORD_LAYOUT RL_F32 FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT /end RECORD_LAYOUT
+    /begin CHARACTERISTIC Gain_C "Gain" VALUE 0x80020000 RL_F32 0 NO_COMPU_METHOD 0 500 /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#,
+        )
+        .unwrap();
+
+        let mut hex = canx_xcp::HexImage::new();
+        hex.write_bytes(0x8002_0000, &10.0f32.to_le_bytes());
+        let hex_path = dir.join("sv_lock.hex");
+        hex.write_intel_hex(&hex_path).unwrap();
+
+        let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("python");
+        let eng = CanxEngine::new(dir.clone(), sdk);
+
+        eng.update_node(TopologyNode {
+            id: "bus_live".into(),
+            name: "Real_CAN".into(),
+            position: NodePosition { x: 0.0, y: 0.0 },
+            kind: NodeKind::CanBus(CanBusConfig::default()),
+        })
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "ch_real".into(),
+            name: "VN1630_CH1".into(),
+            position: NodePosition { x: 0.0, y: 100.0 },
+            kind: NodeKind::CanChannel(CanChannelNodeConfig {
+                mapping: ChannelMappingTarget {
+                    driver_kind: HardwareKind::VectorVn1630,
+                    device_serial: "VN1630-REAL-0001".into(),
+                    hardware_channel: 1,
+                    is_virtual: false,
+                },
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "xcp_1".into(),
+            name: "ECU_XCP".into(),
+            position: NodePosition { x: 100.0, y: 0.0 },
+            kind: NodeKind::XcpMaster(XcpMasterConfig::default()),
+        })
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e_ch".into(),
+            source: "ch_real".into(),
+            source_handle: None,
+            target: "bus_live".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e_xcp".into(),
+            source: "xcp_1".into(),
+            source_handle: None,
+            target: "bus_live".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+
+        eng.xcp_load_a2l("xcp_1", &a2l_path.to_string_lossy(), false)
+            .unwrap();
+        eng.xcp_load_hex("xcp_1", &hex_path.to_string_lossy())
+            .unwrap();
+        eng.xcp_bind_sysvar(
+            "xcp_1",
+            "Gain_C",
+            Some(XcpSymbolKind::Characteristic),
+            Some("XCP::ECU::Gain_C".to_string()),
+            None,
+        )
+        .unwrap();
+
+        // 1. Locked (safe_mode_unlocked = false) + source = "mcp" -> MUST skip writing
+        eng.safe_mode_unlocked.store(false, Ordering::Relaxed);
+        eng.handle_external_sysvar_for_xcp("XCP::ECU::Gain_C", &SysVarValue::Float(55.0), "mcp")
+            .await;
+
+        let val_after_locked = eng.xcp_read_characteristic("xcp_1", "Gain_C").await.unwrap();
+        match val_after_locked {
+            CharacteristicValue::Scalar { physical, .. } => {
+                assert!(
+                    (physical - 10.0).abs() < 1e-4,
+                    "Expected Gain_C to remain 10.0 when MCP-locked, got {}",
+                    physical
+                );
+            }
+            _ => panic!("expected scalar"),
+        }
+        let logs = eng.recent_logs(20);
+        assert!(logs
+            .iter()
+            .any(|l| l.node_id == "xcp_1" && l.message.contains("sysvar_set (XCP calibration)")));
+
+        // 2. Unlocked (safe_mode_unlocked = true) + source = "mcp" -> writes 55.0
+        eng.safe_mode_unlocked.store(true, Ordering::Relaxed);
+        eng.handle_external_sysvar_for_xcp("XCP::ECU::Gain_C", &SysVarValue::Float(55.0), "mcp")
+            .await;
+
+        let val_after_unlocked = eng.xcp_read_characteristic("xcp_1", "Gain_C").await.unwrap();
+        match val_after_unlocked {
+            CharacteristicValue::Scalar { physical, .. } => {
+                assert!(
+                    (physical - 55.0).abs() < 1e-4,
+                    "Expected Gain_C to update to 55.0 when MCP-unlocked, got {}",
+                    physical
+                );
+            }
+            _ => panic!("expected scalar"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

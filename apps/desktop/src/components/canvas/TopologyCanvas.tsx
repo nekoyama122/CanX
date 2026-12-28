@@ -1511,6 +1511,11 @@ const TopologyCanvasInner: React.FC = () => {
         target: e.target,
         targetHandle: e.target_handle ?? undefined,
         type: "busPerp",
+        className: isReplay
+          ? "canx-edge-replay"
+          : isPeerCustom
+          ? "canx-edge-peer"
+          : "canx-edge-live",
         selected: isSelected,
         focusable: true,
         selectable: true,

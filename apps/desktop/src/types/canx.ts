@@ -42,6 +42,27 @@ export interface CanBusConfig {
   cdd_files: string[];
 }
 
+export interface TestReportConfig {
+  theme: "canoe_classic" | "canoe_compact" | "modern_light";
+  language: "en" | "zh";
+  report_title?: string | null;
+  logo_path?: string | null;
+  header_text?: string | null;
+  footer_text?: string | null;
+  custom_css_path?: string | null;
+  custom_template_path?: string | null;
+  include_environment_info: boolean;
+  embed_images: boolean;
+  auto_capture_trace_on_fail: boolean;
+  auto_capture_trace_count: number;
+  auto_save_enabled: boolean;
+  auto_save_dir?: string | null;
+  auto_save_formats: string[];
+  default_sut_info: [string, string][];
+  default_engineer_info: [string, string][];
+  default_setup_info: [string, string][];
+}
+
 export interface ScriptNodeConfig {
   script_path: string;
   enabled: boolean;
@@ -49,6 +70,7 @@ export interface ScriptNodeConfig {
   args?: Record<string, string>;
   disabled_case_ids?: string[];
   stop_on_fail?: boolean;
+  report_config?: TestReportConfig;
 }
 
 export interface TraceNodeConfig {
@@ -246,6 +268,27 @@ export interface CustomRuntimeSnapshot {
   ports: Record<string, unknown>;
   ui_state: unknown;
   can_signals: Record<string, number>;
+}
+
+export interface ExternalCustomModuleCandidate {
+  id: string;
+  name: string;
+  description: string;
+  ui_mode: CustomUiMode;
+  enable_python: boolean;
+  port_count: number;
+  widget_count: number;
+  source_module_dir: string;
+  config: CustomModuleConfig;
+}
+
+export interface ImportCustomModuleResult {
+  project: CanxProject;
+  imported_node: TopologyNode;
+  original_id: string;
+  original_name: string;
+  id_renamed: boolean;
+  name_renamed: boolean;
 }
 
 export type TopologyNode =
@@ -490,12 +533,118 @@ export type TestCaseVerdict =
 
 export type TestNodeKind = "group" | "case";
 
+export interface ReportKeyValue {
+  key: string;
+  value: string;
+}
+
+export interface ReportExternalRef {
+  title: string;
+  url: string;
+  description?: string;
+}
+
+export interface ReportRequirement {
+  id: string;
+  title?: string;
+  url?: string | null;
+}
+
+export interface ReportCheckRow {
+  name: string;
+  expected: string;
+  actual: string;
+  tolerance?: string | null;
+  unit?: string;
+  verdict: string;
+}
+
+export interface ReportChartSeries {
+  name: string;
+  unit?: string;
+  color?: string | null;
+  points: [number, number][];
+}
+
+export interface ReportChartThreshold {
+  value: number;
+  label?: string;
+  color?: string | null;
+}
+
+export interface ReportTraceFrameRow {
+  timestamp_sec: number;
+  bus_id: string;
+  channel: number;
+  id: number;
+  is_extended: boolean;
+  is_fd: boolean;
+  direction: string;
+  dlc: number;
+  data_hex: string;
+  message_name?: string | null;
+  signals_summary?: string;
+}
+
+export type ReportBlock =
+  | {
+      kind: "table";
+      title: string;
+      headers: string[];
+      rows: string[][];
+      cell_styles?: Record<string, string>;
+      status?: string | null;
+    }
+  | { kind: "kv_table"; title: string; items: ReportKeyValue[] }
+  | { kind: "check_table"; title: string; rows: ReportCheckRow[] }
+  | {
+      kind: "image";
+      caption: string;
+      path?: string | null;
+      data_uri?: string | null;
+      width?: string | null;
+      height?: string | null;
+    }
+  | {
+      kind: "chart";
+      title: string;
+      x_label?: string;
+      y_label?: string;
+      series: ReportChartSeries[];
+      thresholds?: ReportChartThreshold[];
+    }
+  | { kind: "trace_snippet"; title: string; frames: ReportTraceFrameRow[] }
+  | { kind: "hex_dump"; title: string; data: number[]; annotation?: string }
+  | { kind: "code"; title: string; content: string; lang?: string }
+  | { kind: "comment"; text: string }
+  | { kind: "external_ref"; title: string; url: string; description?: string }
+  | { kind: "html"; title?: string; html: string };
+
+export interface TestReportMetadata {
+  title?: string | null;
+  sut_info?: ReportKeyValue[];
+  engineer_info?: ReportKeyValue[];
+  setup_info?: ReportKeyValue[];
+  external_refs?: ReportExternalRef[];
+  environment_info?: ReportKeyValue[];
+}
+
+export interface SavedReportEntry {
+  file_name: string;
+  path: string;
+  format: string;
+  size_bytes: number;
+  modified_ms: number;
+}
+
 export interface TestTreeNode {
   id: string;
   name: string;
   kind: TestNodeKind;
   description?: string;
   timeout_sec?: number | null;
+  req_ids?: string[];
+  tags?: string[];
   children: TestTreeNode[];
 }
 
@@ -517,6 +666,10 @@ export interface TestStepEvent {
   level: string;
   message: string;
   detail?: string | null;
+  ident?: string | null;
+  phase?: string | null;
+  indent?: number;
+  block?: ReportBlock | null;
 }
 
 export interface TestCaseRuntime {
@@ -529,6 +682,11 @@ export interface TestCaseRuntime {
   error?: string | null;
   started_at_ms?: number | null;
   finished_at_ms?: number | null;
+  description?: string;
+  req_ids?: string[];
+  tags?: string[];
+  requirements?: ReportRequirement[];
+  comments?: string[];
 }
 
 export type TestRunStatus =
@@ -554,10 +712,14 @@ export interface TestRunSnapshot {
   skipped_count: number;
   current_case_id?: string | null;
   started_at_ms?: number | null;
+  finished_at_ms?: number | null;
   elapsed_ms: number;
   summary: string;
   cases: Record<string, TestCaseRuntime>;
   steps: TestStepEvent[];
+  tree?: TestTreeNode[];
+  report_meta?: TestReportMetadata;
+  last_saved_reports?: string[];
 }
 
 export interface AutomationResult {

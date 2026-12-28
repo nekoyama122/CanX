@@ -5,11 +5,14 @@ Multi-Case Automation Test Suites in pure Python.
 from __future__ import annotations
 
 import asyncio
+import base64
+from contextlib import contextmanager
 import inspect
+from pathlib import Path
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 
 # --- Decorators (CAPL-inspired, modern async Python) ---
@@ -363,6 +366,374 @@ class _TestLoggerClient(LoggerClient):
         self._tctx._record_step("error", str(msg))
 
 
+class SuiteReportRecorder:
+    """Collects suite-level report metadata (SUT, Engineer, Setup, External Refs, Title) before run starts."""
+
+    def __init__(self) -> None:
+        self._meta_calls: List[Dict[str, Any]] = []
+
+    def set_title(self, title: str) -> None:
+        self._meta_calls.append({"action": "title", "key": "", "value": str(title), "extra": None})
+
+    def add_sut_info(self, key: str, value: Any) -> None:
+        self._meta_calls.append({"action": "sut_info", "key": str(key), "value": str(value), "extra": None})
+
+    def add_engineer_info(self, key: str, value: Any) -> None:
+        self._meta_calls.append({"action": "engineer_info", "key": str(key), "value": str(value), "extra": None})
+
+    def add_setup_info(self, key: str, value: Any) -> None:
+        self._meta_calls.append({"action": "setup_info", "key": str(key), "value": str(value), "extra": None})
+
+    def add_external_ref(self, title: str, url: str, description: str = "") -> None:
+        self._meta_calls.append({
+            "action": "external_ref",
+            "key": str(title),
+            "value": str(url),
+            "extra": str(description) if description else None,
+        })
+
+
+class ReportClient:
+    """Rich CANoe-style reporting client attached to `ctx.report`."""
+
+    def __init__(self, ctx: "TestContext"):
+        self._ctx = ctx
+
+    def _emit_meta(
+        self,
+        action: str,
+        key: str = "",
+        value: str = "",
+        extra: Optional[str] = None,
+        *,
+        case_scoped: bool = False,
+    ) -> None:
+        payload: Dict[str, Any] = {
+            "type": "test_report_meta",
+            "run_id": self._ctx.run_id,
+            "node_id": self._ctx.node_id,
+            "case_id": self._ctx.case_id if case_scoped and self._ctx.case_id else None,
+            "action": action,
+            "key": str(key),
+            "value": str(value),
+            "extra": str(extra) if extra is not None else None,
+        }
+        self._ctx._schedule_rpc(payload)
+
+    def set_title(self, title: str) -> None:
+        """Override the report main title."""
+        self._emit_meta("title", value=str(title))
+
+    def add_sut_info(self, key: str, value: Any) -> None:
+        """Add System Under Test (ECU) metadata row (like CAPL TestReportAddSUTInfo)."""
+        self._emit_meta("sut_info", key=str(key), value=str(value))
+
+    def add_engineer_info(self, key: str, value: Any) -> None:
+        """Add Test Engineer metadata row (like CAPL TestReportAddEngineerInfo)."""
+        self._emit_meta("engineer_info", key=str(key), value=str(value))
+
+    def add_setup_info(self, key: str, value: Any) -> None:
+        """Add Test Setup / Bench metadata row (like CAPL TestReportAddSetupInfo)."""
+        self._emit_meta("setup_info", key=str(key), value=str(value))
+
+    def add_external_ref(self, title: str, url: str, description: str = "", *, ident: Optional[str] = None) -> None:
+        """Add external requirement/document hyperlink to overview and current step timeline."""
+        self._emit_meta("external_ref", key=str(title), value=str(url), extra=str(description) if description else None)
+        if self._ctx.case_id:
+            self._ctx._record_step(
+                "info",
+                f"External Ref: {title}",
+                detail=url,
+                ident=ident,
+                block={"kind": "external_ref", "title": str(title), "url": str(url), "description": str(description)},
+            )
+
+    def set_case_description(self, text: str) -> None:
+        """Dynamically set or update the current testcase description."""
+        self._emit_meta("case_description", value=str(text), case_scoped=True)
+
+    def add_requirement(self, req_id: str, title: str = "", url: Optional[str] = None) -> None:
+        """Associate a requirement reference with the current testcase."""
+        self._emit_meta("case_requirement", key=str(req_id), value=str(title), extra=url, case_scoped=True)
+
+    def add_comment(self, text: str, *, ident: Optional[str] = None) -> None:
+        """Add a highlighted comment callout inside the current testcase (like CAPL TestCaseComment)."""
+        self._emit_meta("case_comment", value=str(text), case_scoped=True)
+        self._ctx._record_step(
+            "info",
+            str(text),
+            ident=ident,
+            block={"kind": "comment", "text": str(text)},
+        )
+
+    def add_table(
+        self,
+        title: str,
+        headers: Sequence[str],
+        rows: Sequence[Sequence[Any]],
+        *,
+        cell_styles: Optional[Dict[str, str]] = None,
+        status: Optional[str] = None,
+        ident: Optional[str] = None,
+    ) -> None:
+        """Embed a CANoe-style gridded data table (like CAPL TestInfoTable)."""
+        block = {
+            "kind": "table",
+            "title": str(title),
+            "headers": [str(h) for h in headers],
+            "rows": [[str(c) for c in r] for r in rows],
+            "cell_styles": {str(k): str(v) for k, v in (cell_styles or {}).items()},
+            "status": str(status) if status else None,
+        }
+        lvl = status if status in ("pass", "fail", "warn", "info") else "info"
+        self._ctx._record_step(lvl, str(title), ident=ident, block=block)
+
+    def add_kv_table(
+        self,
+        title: str,
+        data: Union[Dict[str, Any], Sequence[Tuple[str, Any]]],
+        *,
+        ident: Optional[str] = None,
+    ) -> None:
+        """Embed a compact two-column key-value parameter table."""
+        items_iter = data.items() if isinstance(data, dict) else data
+        items = [{"key": str(k), "value": str(v)} for k, v in items_iter]
+        self._ctx._record_step(
+            "info",
+            str(title),
+            ident=ident,
+            block={"kind": "kv_table", "title": str(title), "items": items},
+        )
+
+    def add_check_table(
+        self,
+        title: str,
+        rows: Sequence[Union[Dict[str, Any], Sequence[Any]]],
+        *,
+        ident: Optional[str] = None,
+        fail_case: bool = False,
+    ) -> bool:
+        """Embed a Parameter / Expected / Actual / Tolerance / Result verification matrix."""
+        norm_rows: List[Dict[str, Any]] = []
+        any_fail = False
+        all_pass = bool(rows)
+        for r in rows:
+            if isinstance(r, dict):
+                name = str(r.get("name", ""))
+                expected = str(r.get("expected", ""))
+                actual = str(r.get("actual", ""))
+                tol = r.get("tolerance")
+                unit = str(r.get("unit", ""))
+                verdict = str(r.get("verdict", "info")).lower()
+            else:
+                seq = list(r)
+                name = str(seq[0]) if len(seq) > 0 else ""
+                expected = str(seq[1]) if len(seq) > 1 else ""
+                actual = str(seq[2]) if len(seq) > 2 else ""
+                if len(seq) >= 6:
+                    tol = seq[3]
+                    unit = str(seq[4])
+                    verdict = str(seq[5]).lower()
+                elif len(seq) == 5:
+                    tol = seq[3]
+                    unit = ""
+                    verdict = str(seq[4]).lower()
+                elif len(seq) == 4:
+                    tol = None
+                    unit = ""
+                    verdict = str(seq[3]).lower()
+                else:
+                    tol = None
+                    unit = ""
+                    verdict = "info"
+            if verdict == "fail":
+                any_fail = True
+                all_pass = False
+            elif verdict != "pass":
+                all_pass = False
+            norm_rows.append({
+                "name": name,
+                "expected": expected,
+                "actual": actual,
+                "tolerance": str(tol) if tol is not None else None,
+                "unit": unit,
+                "verdict": verdict,
+            })
+
+        lvl = "fail" if any_fail else ("pass" if all_pass else "info")
+        block = {"kind": "check_table", "title": str(title), "rows": norm_rows}
+        if any_fail and fail_case:
+            self._ctx._has_soft_fail = True
+            self._ctx._fail_messages.append(str(title))
+        self._ctx._record_step(lvl, str(title), ident=ident, block=block)
+        return not any_fail
+
+    def add_image(
+        self,
+        path_or_bytes: Union[str, Path, bytes, bytearray, memoryview],
+        caption: str = "",
+        *,
+        width: Optional[str] = None,
+        height: Optional[str] = None,
+        mime_type: str = "image/png",
+        ident: Optional[str] = None,
+    ) -> None:
+        """Embed an image file path or raw PNG/JPEG bytes (like CAPL TestReportAddImage)."""
+        path_val: Optional[str] = None
+        data_uri: Optional[str] = None
+        if isinstance(path_or_bytes, (bytes, bytearray, memoryview)):
+            b64 = base64.b64encode(bytes(path_or_bytes)).decode("ascii")
+            data_uri = f"data:{mime_type};base64,{b64}"
+        else:
+            path_val = str(path_or_bytes)
+        block = {
+            "kind": "image",
+            "caption": str(caption),
+            "path": path_val,
+            "data_uri": data_uri,
+            "width": str(width) if width else None,
+            "height": str(height) if height else None,
+        }
+        self._ctx._record_step("info", caption or (path_val or "Image"), ident=ident, block=block)
+
+    def add_chart(
+        self,
+        title: str,
+        series: Sequence[Dict[str, Any]],
+        *,
+        x_label: str = "Time (s)",
+        y_label: str = "",
+        thresholds: Optional[Sequence[Dict[str, Any]]] = None,
+        ident: Optional[str] = None,
+    ) -> None:
+        """Render custom (x, y) series as an inline vector SVG waveform plot."""
+        norm_series = []
+        for s in series:
+            pts = [[float(p[0]), float(p[1])] for p in s.get("points", [])]
+            norm_series.append({
+                "name": str(s.get("name", "Series")),
+                "unit": str(s.get("unit", "")),
+                "color": s.get("color"),
+                "points": pts,
+            })
+        norm_thresholds = [
+            {
+                "value": float(th["value"]),
+                "label": str(th.get("label", "")),
+                "color": th.get("color"),
+            }
+            for th in (thresholds or [])
+        ]
+        block = {
+            "kind": "chart",
+            "title": str(title),
+            "x_label": str(x_label),
+            "y_label": str(y_label),
+            "series": norm_series,
+            "thresholds": norm_thresholds,
+        }
+        self._ctx._record_step("info", str(title), ident=ident, block=block)
+
+    def add_hex_dump(
+        self,
+        title: str,
+        data: Union[bytes, bytearray, Sequence[int]],
+        *,
+        annotation: str = "",
+        ident: Optional[str] = None,
+    ) -> None:
+        """Embed a classic 16-byte-per-row Hex + ASCII dump block."""
+        raw = [int(b) & 0xFF for b in data]
+        block = {
+            "kind": "hex_dump",
+            "title": str(title),
+            "data": raw,
+            "annotation": str(annotation),
+        }
+        self._ctx._record_step("info", str(title), ident=ident, block=block)
+
+    def add_code(
+        self,
+        title: str,
+        content: str,
+        *,
+        lang: str = "text",
+        ident: Optional[str] = None,
+    ) -> None:
+        """Embed a monospace code/JSON/log snapshot block."""
+        block = {
+            "kind": "code",
+            "title": str(title),
+            "content": str(content),
+            "lang": str(lang),
+        }
+        self._ctx._record_step("info", str(title), ident=ident, block=block)
+
+    def add_html(self, html: str, *, title: str = "", ident: Optional[str] = None) -> None:
+        """Embed a sanitized HTML fragment (like CAPL TestReportAddExtendedInfo)."""
+        block = {
+            "kind": "html",
+            "title": str(title),
+            "html": str(html),
+        }
+        self._ctx._record_step("info", title or "HTML Content", ident=ident, block=block)
+
+    async def capture_scope(
+        self,
+        signals: Sequence[str],
+        *,
+        window_sec: float = 5.0,
+        title: str = "",
+        max_points: int = 400,
+        thresholds: Optional[Sequence[Dict[str, Any]]] = None,
+        ident: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Pull live waveform data from CanX ScopeBuffer and embed an SVG chart in the report."""
+        params = {
+            "signals": [str(s) for s in signals],
+            "window_sec": float(window_sec),
+            "max_points": int(max_points),
+        }
+        data = await self._ctx._request_capture("scope", params)
+        series = data.get("series", []) if isinstance(data, dict) else []
+        chart_title = title or f"Scope Capture ({', '.join(str(s) for s in signals)})"
+        self.add_chart(
+            chart_title,
+            series,
+            x_label="Time (s)",
+            y_label="",
+            thresholds=thresholds,
+            ident=ident,
+        )
+        return data if isinstance(data, dict) else {"series": series}
+
+    async def capture_trace(
+        self,
+        *,
+        bus_id: Optional[str] = None,
+        can_ids: Optional[Sequence[int]] = None,
+        messages: Optional[Sequence[str]] = None,
+        last_n: int = 30,
+        window_sec: Optional[float] = None,
+        title: str = "",
+        ident: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Pull recent DBC-decoded CAN/CAN-FD frames from CanX TraceBuffer into the report."""
+        params: Dict[str, Any] = {
+            "bus_id": str(bus_id) if bus_id else None,
+            "can_ids": [int(c) for c in can_ids] if can_ids is not None else None,
+            "messages": [str(m) for m in messages] if messages is not None else None,
+            "last_n": int(last_n),
+            "window_sec": float(window_sec) if window_sec is not None else None,
+        }
+        data = await self._ctx._request_capture("trace", params)
+        frames = data.get("frames", []) if isinstance(data, dict) else []
+        snippet_title = title or f"CAN Trace Capture ({len(frames)} frames)"
+        block = {"kind": "trace_snippet", "title": snippet_title, "frames": frames}
+        self._ctx._record_step("info", snippet_title, ident=ident, block=block)
+        return frames
+
+
 class TestContext(Context):
     """Extended execution context for Automation Test Modules with structured steps and assertions."""
 
@@ -379,6 +750,7 @@ class TestContext(Context):
         case_name: str = "",
         suite_start_mono: Optional[float] = None,
         sysvar_groups: Optional[Dict[str, str]] = None,
+        capture_cb: Optional[Callable[[str, str, str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
     ):
         super().__init__(node_id, buses, sysvars, send_rpc, sysvar_groups=sysvar_groups)
         self.run_id = run_id
@@ -389,15 +761,45 @@ class TestContext(Context):
         self._has_soft_fail = False
         self._fail_messages: List[str] = []
         self._pending_step_tasks: List[asyncio.Task[Any]] = []
+        self._phase: str = "body"
+        self._indent: int = 0
+        self._capture_cb = capture_cb
         self.log = _TestLoggerClient(self)
+        self.report = ReportClient(self)
 
     def _set_active_case(self, case_id: str, case_name: str) -> None:
         self.case_id = case_id
         self.case_name = case_name
         self._has_soft_fail = False
         self._fail_messages = []
+        self._indent = 0
+        self._phase = "body"
 
-    def _record_step(self, level: str, message: str, detail: Optional[str] = None) -> None:
+    def _schedule_rpc(self, payload: Dict[str, Any]) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._send_rpc(payload))
+            self._pending_step_tasks.append(task)
+            self._pending_step_tasks = [t for t in self._pending_step_tasks if not t.done()]
+        except RuntimeError:
+            pass
+
+    async def _request_capture(self, kind: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        if self._capture_cb is None:
+            raise RuntimeError("Report capture is not available in this execution context")
+        return await self._capture_cb(self.run_id, self.node_id, kind, params)
+
+    def _record_step(
+        self,
+        level: str,
+        message: str,
+        detail: Optional[str] = None,
+        *,
+        ident: Optional[str] = None,
+        phase: Optional[str] = None,
+        indent: Optional[int] = None,
+        block: Optional[Dict[str, Any]] = None,
+    ) -> None:
         now_ms = int(time.time() * 1000)
         elapsed_ms = max(0, int((time.monotonic() - self._suite_start_mono) * 1000))
         payload = {
@@ -412,15 +814,13 @@ class TestContext(Context):
                 "level": level,
                 "message": str(message),
                 "detail": str(detail) if detail is not None else None,
+                "ident": str(ident) if ident is not None else None,
+                "phase": phase if phase is not None else self._phase,
+                "indent": int(indent if indent is not None else self._indent),
+                "block": block,
             },
         }
-        try:
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(self._send_rpc(payload))
-            self._pending_step_tasks.append(task)
-            self._pending_step_tasks = [t for t in self._pending_step_tasks if not t.done()]
-        except RuntimeError:
-            pass
+        self._schedule_rpc(payload)
 
     async def _flush_steps(self) -> None:
         if self._pending_step_tasks:
@@ -428,29 +828,46 @@ class TestContext(Context):
             self._pending_step_tasks.clear()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    def step(self, message: str, detail: Optional[str] = None) -> None:
+    @contextmanager
+    def sub_step(self, message: str, *, ident: Optional[str] = None) -> Iterator[None]:
+        """Group nested steps visually with increased indentation in Test Observer and HTML report."""
+        self._record_step("step", message, ident=ident)
+        self._indent = min(6, self._indent + 1)
+        try:
+            yield
+        finally:
+            self._indent = max(0, self._indent - 1)
+
+    def step(self, message: str, detail: Optional[str] = None, *, ident: Optional[str] = None) -> None:
         """Log an informational test step in Test Observer."""
-        self._record_step("step", message, detail)
+        self._record_step("step", message, detail, ident=ident)
 
-    def pass_step(self, message: str, detail: Optional[str] = None) -> None:
+    def pass_step(self, message: str, detail: Optional[str] = None, *, ident: Optional[str] = None) -> None:
         """Record a passed verification step in Test Observer."""
-        self._record_step("pass", message, detail)
+        self._record_step("pass", message, detail, ident=ident)
 
-    def warn_step(self, message: str, detail: Optional[str] = None) -> None:
+    def warn_step(self, message: str, detail: Optional[str] = None, *, ident: Optional[str] = None) -> None:
         """Record a warning step in Test Observer (does not fail the testcase)."""
-        self._record_step("warn", message, detail)
+        self._record_step("warn", message, detail, ident=ident)
 
-    def fail_step(self, message: str, detail: Optional[str] = None, *, abort: bool = False) -> None:
+    def fail_step(
+        self,
+        message: str,
+        detail: Optional[str] = None,
+        *,
+        abort: bool = False,
+        ident: Optional[str] = None,
+    ) -> None:
         """Record a failed verification step. Marks the testcase Failed; aborts immediately if abort=True."""
         self._has_soft_fail = True
         self._fail_messages.append(str(message))
-        self._record_step("fail", message, detail)
+        self._record_step("fail", message, detail, ident=ident)
         if abort:
             raise TestAssertionError(message)
 
-    def fail(self, message: str, detail: Optional[str] = None) -> None:
+    def fail(self, message: str, detail: Optional[str] = None, *, ident: Optional[str] = None) -> None:
         """Fail and immediately abort the current testcase."""
-        self.fail_step(message, detail=detail, abort=True)
+        self.fail_step(message, detail=detail, abort=True, ident=ident)
 
     def expect(
         self,
@@ -459,13 +876,14 @@ class TestContext(Context):
         *,
         detail: Optional[str] = None,
         fatal: bool = True,
+        ident: Optional[str] = None,
     ) -> bool:
         """Verify a boolean condition and record PASS/FAIL in Test Observer."""
         ok = bool(condition)
         if ok:
-            self.pass_step(message, detail=detail)
+            self.pass_step(message, detail=detail, ident=ident)
         else:
-            self.fail_step(message, detail=detail, abort=fatal)
+            self.fail_step(message, detail=detail, abort=fatal, ident=ident)
         return ok
 
     def expect_eq(
@@ -476,6 +894,7 @@ class TestContext(Context):
         *,
         tol: Optional[float] = None,
         fatal: bool = True,
+        ident: Optional[str] = None,
     ) -> bool:
         """Verify actual == expected (or within optional numeric tolerance `tol`)."""
         if tol is not None:
@@ -488,7 +907,7 @@ class TestContext(Context):
             ok = actual == expected
             detail = f"actual={actual}, expected={expected}"
         label = message or f"Expected {expected}, got {actual}"
-        return self.expect(ok, label, detail=detail, fatal=fatal)
+        return self.expect(ok, label, detail=detail, fatal=fatal, ident=ident)
 
     def expect_range(
         self,
@@ -498,6 +917,7 @@ class TestContext(Context):
         message: str = "",
         *,
         fatal: bool = True,
+        ident: Optional[str] = None,
     ) -> bool:
         """Verify low <= actual <= high and record actual/range in Test Observer."""
         try:
@@ -507,7 +927,7 @@ class TestContext(Context):
             ok = False
         detail = f"actual={actual}, range=[{low}, {high}]"
         label = message or f"Expected value in [{low}, {high}], got {actual}"
-        return self.expect(ok, label, detail=detail, fatal=fatal)
+        return self.expect(ok, label, detail=detail, fatal=fatal, ident=ident)
 
 
 def _slugify(text: str) -> str:
@@ -525,6 +945,8 @@ class TestCaseDef:
     group: "TestGroup"
     description: str = ""
     timeout_sec: Optional[float] = None
+    req_ids: List[str] = field(default_factory=list)
+    tags: List[str] = field(default_factory=list)
 
     def to_tree_dict(self) -> Dict[str, Any]:
         return {
@@ -533,6 +955,8 @@ class TestCaseDef:
             "kind": "case",
             "description": self.description,
             "timeout_sec": self.timeout_sec,
+            "req_ids": list(self.req_ids),
+            "tags": list(self.tags),
             "children": [],
         }
 
@@ -600,6 +1024,8 @@ class TestGroup:
         id: Optional[str] = None,
         description: str = "",
         timeout_sec: Optional[float] = None,
+        req_ids: Optional[List[str]] = None,
+        tags: Optional[List[str]] = None,
     ) -> TestCaseDef:
         cid = self._suite._alloc_id(
             id,
@@ -614,6 +1040,8 @@ class TestGroup:
             group=self,
             description=description or (inspect.getdoc(fn) or ""),
             timeout_sec=float(timeout_sec) if timeout_sec is not None else None,
+            req_ids=[str(r) for r in (req_ids or [])],
+            tags=[str(t) for t in (tags or [])],
         )
         self.children.append(tc)
         return tc
@@ -625,6 +1053,8 @@ class TestGroup:
         id: Optional[str] = None,
         description: str = "",
         timeout_sec: Optional[float] = None,
+        req_ids: Optional[List[str]] = None,
+        tags: Optional[List[str]] = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             self.add_case(
@@ -633,6 +1063,8 @@ class TestGroup:
                 id=id,
                 description=description,
                 timeout_sec=timeout_sec,
+                req_ids=req_ids,
+                tags=tags,
             )
             return fn
         return decorator
@@ -660,6 +1092,8 @@ class TestGroup:
             "kind": "group",
             "description": self.description,
             "timeout_sec": None,
+            "req_ids": [],
+            "tags": [],
             "children": [c.to_tree_dict() for c in self.children],
         }
 
@@ -695,6 +1129,7 @@ class TestSuite:
         self._used_ids: set[str] = set()
         self.root = TestGroup(self, id="suite_root", name=name, description=description, parent=None)
         self._group_stack: List[TestGroup] = [self.root]
+        self.report = SuiteReportRecorder()
 
     @property
     def current_group(self) -> TestGroup:
@@ -725,6 +1160,8 @@ class TestSuite:
         id: Optional[str] = None,
         description: str = "",
         timeout_sec: Optional[float] = None,
+        req_ids: Optional[List[str]] = None,
+        tags: Optional[List[str]] = None,
     ) -> TestCaseDef:
         return self.current_group.add_case(
             name=name,
@@ -732,6 +1169,8 @@ class TestSuite:
             id=id,
             description=description,
             timeout_sec=timeout_sec,
+            req_ids=req_ids,
+            tags=tags,
         )
 
     def testcase(
@@ -741,12 +1180,16 @@ class TestSuite:
         id: Optional[str] = None,
         description: str = "",
         timeout_sec: Optional[float] = None,
+        req_ids: Optional[List[str]] = None,
+        tags: Optional[List[str]] = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         return self.current_group.testcase(
             name=name,
             id=id,
             description=description,
             timeout_sec=timeout_sec,
+            req_ids=req_ids,
+            tags=tags,
         )
 
     def before_all(self, fn: Callable[..., Any]) -> Callable[..., Any]:

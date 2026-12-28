@@ -27,6 +27,7 @@ import {
   Variable,
   X,
 } from "lucide-react";
+import { ImportCustomModuleDialog } from "./components/panels/ImportCustomModuleDialog";
 import { NewProjectDialog, SaveAsDialog } from "./components/panels/ProjectDialogs";
 import { useCanxStore } from "./store/useCanxStore";
 import type { TopologyNode } from "./types/canx";
@@ -119,6 +120,7 @@ export const App: React.FC = () => {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [showNewDialog, setShowNewDialog] = useState(false);
   const [showSaveAsDialog, setShowSaveAsDialog] = useState(false);
+  const [showImportCustomDialog, setShowImportCustomDialog] = useState(false);
   const [termWidth, setTermWidth] = useState(400);
   const [termHeight, setTermHeight] = useState(260);
 
@@ -726,6 +728,15 @@ export const App: React.FC = () => {
                 <button className="dropdown-item" onClick={() => addModule("custom_module")}>
                   <Blocks size={14} color="#005fb8" /> 自定义空模组（端口 / 面板 / HTML）
                 </button>
+                <button
+                  className="dropdown-item"
+                  onClick={() => {
+                    setAddMenuOpen(false);
+                    setShowImportCustomDialog(true);
+                  }}
+                >
+                  <FolderOpen size={14} color="#005fb8" /> 导入其他工程的自定义模组...
+                </button>
               </div>
             )}
           </div>
@@ -851,6 +862,11 @@ export const App: React.FC = () => {
           currentName={project?.name ?? "CanXProject"}
           currentRoot={projectRoot}
           onClose={() => setShowSaveAsDialog(false)}
+        />
+      )}
+      {showImportCustomDialog && (
+        <ImportCustomModuleDialog
+          onClose={() => setShowImportCustomDialog(false)}
         />
       )}
 

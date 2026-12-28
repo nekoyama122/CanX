@@ -1,6 +1,7 @@
 mod engine;
 mod ide;
 mod pty;
+mod test_report;
 mod xcp_engine;
 
 use canx_core::{
@@ -16,8 +17,8 @@ use canx_hal::{ChannelRuntimeStats, DetectedDevice, HardwareScanResult};
 use canx_mcp::start_mcp_server;
 use canx_storage::{FixedTraceRow, ScopeSeriesWindow, TracePage, TraceQuery, TraceStatRow};
 use engine::{
-    load_recent_projects_file, AutomationResult, CanxEngine, EngineMcpAdapter, NodeMoveInput,
-    RecentProjectEntry,
+    load_recent_projects_file, AutomationResult, CanxEngine, EngineMcpAdapter,
+    ExternalCustomModuleCandidate, ImportCustomModuleResult, NodeMoveInput, RecentProjectEntry,
 };
 use pty::{PtyManager, PtySessionInfo, SharedPtyManager};
 use serde_json::{json, Value};
@@ -269,6 +270,33 @@ fn import_project_asset(
     state
         .engine
         .import_project_asset(&source_path, &category, copy_into_project)
+}
+
+#[tauri::command]
+async fn inspect_external_custom_modules(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<Vec<ExternalCustomModuleCandidate>, String> {
+    let eng = state.engine.clone();
+    tokio::task::spawn_blocking(move || eng.inspect_external_custom_modules(&source_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_custom_module(
+    state: State<'_, AppState>,
+    source_path: String,
+    source_module_id: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Result<ImportCustomModuleResult, String> {
+    let eng = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        eng.import_custom_module(&source_path, source_module_id.as_deref(), x, y)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -542,6 +570,17 @@ fn inspect_dbc_detail(
 }
 
 #[tauri::command]
+async fn reload_bus_dbcs(
+    state: State<'_, AppState>,
+    bus_id: Option<String>,
+) -> Result<Value, String> {
+    let eng = state.engine.clone();
+    tokio::task::spawn_blocking(move || eng.reload_bus_dbcs(bus_id.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn list_sysvars(state: State<AppState>) -> Vec<SysVarDef> {
     state.engine.sysvars.list()
 }
@@ -688,6 +727,19 @@ fn export_test_report(
     state
         .engine
         .export_test_report(&node_id, &format, &output_path)
+}
+
+#[tauri::command]
+fn list_test_reports(
+    state: State<AppState>,
+    node_id: String,
+) -> Result<Vec<test_report::SavedReportEntry>, String> {
+    state.engine.list_test_reports(&node_id)
+}
+
+#[tauri::command]
+fn open_report_in_browser(state: State<AppState>, path: String) -> Result<(), String> {
+    state.engine.open_file_in_os(&path)
 }
 
 #[tauri::command]
@@ -1111,7 +1163,7 @@ async fn xcp_edit_panel(
     node_id: String,
     args: Value,
 ) -> Result<XcpExperimentPanelConfig, String> {
-    state.engine.xcp_edit_panel(&node_id, args)
+    state.engine.xcp_edit_panel_async(&node_id, args).await
 }
 
 #[tauri::command]
@@ -1451,6 +1503,8 @@ pub fn run() {
             save_project_as,
             list_recent_projects,
             import_project_asset,
+            inspect_external_custom_modules,
+            import_custom_module,
             upsert_node,
             delete_node,
             delete_nodes,
@@ -1483,6 +1537,7 @@ pub fn run() {
             get_dbc_summary,
             list_bus_dbc_files,
             inspect_dbc_detail,
+            reload_bus_dbcs,
             list_sysvars,
             define_sysvar,
             update_sysvar_def,
@@ -1500,6 +1555,8 @@ pub fn run() {
             resume_automation,
             stop_automation,
             export_test_report,
+            list_test_reports,
+            open_report_in_browser,
             get_node_logs,
             open_in_ide,
             set_safe_mode_unlocked,

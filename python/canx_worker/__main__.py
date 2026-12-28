@@ -18,6 +18,7 @@ import os
 import sys
 import time
 import traceback
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -178,6 +179,31 @@ class CanxWorker:
         self.nodes: Dict[str, RunningNode] = {}
         self.auto_contexts: Dict[str, Context] = {}
         self.active_runs: Dict[str, ActiveAutomationRun] = {}
+        self._capture_waiters: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+
+    async def request_report_capture(
+        self,
+        run_id: str,
+        node_id: str,
+        kind: str,
+        params: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        req_id = str(uuid.uuid4())
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+        self._capture_waiters[req_id] = fut
+        try:
+            await self.send_rpc({
+                "type": "request_report_capture",
+                "run_id": run_id,
+                "node_id": node_id,
+                "req_id": req_id,
+                "kind": kind,
+                "params": params,
+            })
+            return await asyncio.wait_for(fut, timeout=5.0)
+        finally:
+            self._capture_waiters.pop(req_id, None)
 
     async def send_rpc(self, payload: Dict[str, Any]) -> None:
         if self.writer is None:
@@ -275,6 +301,14 @@ class CanxWorker:
             await self.set_node_enabled(msg["node_id"], bool(msg.get("enabled", True)))
         elif mtype == "update_node_buses":
             self.update_node_buses(msg["node_id"], list(msg.get("buses", [])))
+        elif mtype == "report_capture_response":
+            req_id = msg.get("req_id", "")
+            fut = self._capture_waiters.get(req_id)
+            if fut and not fut.done():
+                if msg.get("ok"):
+                    fut.set_result(msg.get("data") or {})
+                else:
+                    fut.set_exception(RuntimeError(msg.get("error") or "Report capture failed"))
 
     async def _activate_node(self, rn: RunningNode) -> None:
         rn.enabled = True
@@ -550,6 +584,7 @@ class CanxWorker:
             run_id=run_id,
             suite_name=Path(script_path).stem,
             suite_start_mono=suite_start_mono,
+            capture_cb=self.request_report_capture,
         )
         self.auto_contexts[run_id] = ctx
 
@@ -562,6 +597,8 @@ class CanxWorker:
         async def _exit_groups_down_to(target_len: int) -> None:
             while len(active_groups) > target_len:
                 grp = active_groups.pop()
+                prev_phase = ctx._phase
+                ctx._phase = "after_all"
                 for hook in reversed(grp.after_all_hooks):
                     try:
                         await _invoke_maybe_async(hook, ctx)
@@ -570,7 +607,9 @@ class CanxWorker:
                             "error",
                             f"after_all hook failed in group '{grp.name}'",
                             traceback.format_exc(),
+                            phase="after_all",
                         )
+                ctx._phase = prev_phase
 
         try:
             # Hot-reload the test suite and its project helper modules on every run
@@ -597,7 +636,21 @@ class CanxWorker:
                 "suite_name": suite.name,
                 "total_cases": len(selected_cases),
                 "case_order": [c.id for c in selected_cases],
+                "tree": suite.to_tree_list(),
             })
+
+            # Flush any suite-level report metadata (suite.report.add_sut_info / etc.)
+            for meta in getattr(getattr(suite, "report", None), "_meta_calls", []):
+                await self.send_rpc({
+                    "type": "test_report_meta",
+                    "run_id": run_id,
+                    "node_id": node_id,
+                    "case_id": None,
+                    "action": meta["action"],
+                    "key": meta.get("key", ""),
+                    "value": meta.get("value", ""),
+                    "extra": meta.get("extra"),
+                })
 
             if not selected_cases:
                 await self.send_rpc({
@@ -651,6 +704,9 @@ class CanxWorker:
                     "name": tc.name,
                     "group_path": tc.group_path,
                     "timestamp_ms": case_start_ts,
+                    "description": tc.description,
+                    "req_ids": list(tc.req_ids),
+                    "tags": list(tc.tags),
                 })
 
                 verdict = "passed"
@@ -672,6 +728,7 @@ class CanxWorker:
                 setup_failed = False
                 for grp in target_chain[common:]:
                     active_groups.append(grp)
+                    ctx._phase = "before_all"
                     for hook in grp.before_all_hooks:
                         try:
                             await _invoke_maybe_async(hook, ctx)
@@ -680,16 +737,18 @@ class CanxWorker:
                             verdict = "failed"
                             case_error = traceback.format_exc()
                             case_summary = f"FAIL (before_all in {grp.name}): {exc}"
-                            ctx._record_step("fail", case_summary, case_error)
+                            ctx._record_step("fail", case_summary, case_error, phase="before_all")
                             break
                     if setup_failed:
                         break
 
                 async def _execute_single_case(case_def: TestCaseDef) -> Any:
+                    ctx._phase = "before_each"
                     for grp in target_chain:
                         for hook in grp.before_each_hooks:
                             await _invoke_maybe_async(hook, ctx)
                     try:
+                        ctx._phase = "body"
                         if case_def.timeout_sec is not None and case_def.timeout_sec > 0:
                             return await asyncio.wait_for(
                                 _invoke_maybe_async(case_def.fn, ctx),
@@ -697,6 +756,7 @@ class CanxWorker:
                             )
                         return await _invoke_maybe_async(case_def.fn, ctx)
                     finally:
+                        ctx._phase = "after_each"
                         for grp in reversed(target_chain):
                             for hook in reversed(grp.after_each_hooks):
                                 try:
@@ -706,7 +766,9 @@ class CanxWorker:
                                         "error",
                                         f"after_each hook failed in group '{grp.name}'",
                                         traceback.format_exc(),
+                                        phase="after_each",
                                     )
+                        ctx._phase = "body"
 
                 if not setup_failed:
                     case_task = asyncio.create_task(_execute_single_case(tc))

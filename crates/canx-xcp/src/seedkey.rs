@@ -226,10 +226,8 @@ fn ensure_x86_bridge_exe() -> Result<PathBuf, SeedKeyError> {
         std::fs::create_dir_all(&base)
             .map_err(|e| SeedKeyError::BridgeUnavailable(e.to_string()))?;
         let target = base.join("canx-seedkey-x86.exe");
-        let needs_write = match std::fs::metadata(&target) {
-            Ok(m) => m.len() as usize != EMBEDDED_X86_BRIDGE.len(),
-            Err(_) => true,
-        };
+        let needs_write =
+            std::fs::read(&target).ok().as_deref() != Some(EMBEDDED_X86_BRIDGE);
         if needs_write {
             std::fs::write(&target, EMBEDDED_X86_BRIDGE)
                 .map_err(|e| SeedKeyError::BridgeUnavailable(e.to_string()))?;
@@ -308,7 +306,8 @@ fn inspect_x86(path: &Path) -> SeedKeyDllInfo {
 
 fn compute_x86(path: &Path, resource: u8, seed: &[u8]) -> Result<Vec<u8>, SeedKeyError> {
     let bridge = ensure_x86_bridge_exe()?;
-    let seed_hex: String = seed.iter().map(|b| format!("{:02X}", b)).collect();
+    let clamped_seed = &seed[..seed.len().min(255)];
+    let seed_hex: String = clamped_seed.iter().map(|b| format!("{:02X}", b)).collect();
     let res_str = resource.to_string();
     let path_str = path.to_string_lossy().to_string();
     let stdout = run_hidden_command(&bridge, &["--compute", &path_str, &res_str, &seed_hex])?;
@@ -387,5 +386,336 @@ mod tests {
         let exe = ensure_x86_bridge_exe().unwrap();
         assert!(exe.exists());
         assert_eq!(detect_pe_arch(&exe).unwrap(), DllArch::X86);
+    }
+
+    #[cfg(all(target_os = "windows", has_embedded_seedkey_x86))]
+    mod x86_etas_regression_tests {
+        use super::*;
+
+        struct TempDirGuard(PathBuf);
+
+        impl TempDirGuard {
+            fn new(prefix: &str) -> Self {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let dir = std::env::temp_dir()
+                    .join(format!("{}_{}_{}", prefix, std::process::id(), nanos));
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn newest_subdir(dir: &Path) -> Option<PathBuf> {
+            let mut subs: Vec<PathBuf> = std::fs::read_dir(dir)
+                .ok()?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subs.sort();
+            subs.pop()
+        }
+
+        fn find_msvc_x86() -> Option<(PathBuf, PathBuf, PathBuf)> {
+            let roots = [
+                r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC",
+                r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
+                r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
+                r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC",
+                r"C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC",
+            ];
+            for r in roots {
+                let p = Path::new(r);
+                if let Some(ver) = newest_subdir(p) {
+                    let cl = ver.join("bin").join("Hostx64").join("x86").join("cl.exe");
+                    let inc = ver.join("include");
+                    let lib = ver.join("lib").join("x86");
+                    if cl.exists() && inc.exists() && lib.exists() {
+                        return Some((cl, inc, lib));
+                    }
+                }
+            }
+            None
+        }
+
+        fn find_windows_sdk_x86() -> Option<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf)> {
+            let sdk_root = Path::new(r"C:\Program Files (x86)\Windows Kits\10");
+            let inc_ver = newest_subdir(&sdk_root.join("Include"))?;
+            let lib_ver = newest_subdir(&sdk_root.join("Lib"))?;
+            let ucrt_inc = inc_ver.join("ucrt");
+            let um_inc = inc_ver.join("um");
+            let shared_inc = inc_ver.join("shared");
+            let ucrt_lib = lib_ver.join("ucrt").join("x86");
+            let um_lib = lib_ver.join("um").join("x86");
+            if ucrt_inc.exists() && um_inc.exists() && ucrt_lib.exists() && um_lib.exists() {
+                Some((ucrt_inc, um_inc, shared_inc, ucrt_lib, um_lib))
+            } else {
+                None
+            }
+        }
+
+        fn compile_x86_artifact(src_path: &Path, out_path: &Path, is_dll: bool) {
+            let (cl_exe, msvc_inc, msvc_lib_x86) =
+                find_msvc_x86().expect("MSVC x86 toolset must be available");
+            let (sdk_ucrt_inc, sdk_um_inc, sdk_shared_inc, sdk_ucrt_lib, sdk_um_lib) =
+                find_windows_sdk_x86().expect("Windows SDK x86 must be available");
+
+            let include_env = format!(
+                "{};{};{};{}",
+                msvc_inc.display(),
+                sdk_ucrt_inc.display(),
+                sdk_um_inc.display(),
+                sdk_shared_inc.display()
+            );
+            let lib_env = format!(
+                "{};{};{}",
+                msvc_lib_x86.display(),
+                sdk_ucrt_lib.display(),
+                sdk_um_lib.display()
+            );
+
+            let obj_path = out_path.with_extension("obj");
+            let mut cmd = std::process::Command::new(&cl_exe);
+            cmd.env("INCLUDE", include_env)
+                .env("LIB", lib_env)
+                .arg("/nologo")
+                .arg("/O2")
+                .arg("/MT")
+                .arg("/W3");
+            if is_dll {
+                cmd.arg("/LD");
+            }
+            cmd.arg(format!("/Fo{}", obj_path.display()))
+                .arg(format!("/Fe{}", out_path.display()))
+                .arg(src_path)
+                .arg("/link");
+            if is_dll {
+                cmd.arg("/DLL");
+            } else {
+                cmd.arg("/SUBSYSTEM:CONSOLE");
+            }
+            cmd.arg("kernel32.lib");
+
+            let out = cmd.output().expect("failed to invoke x86 cl.exe");
+            assert!(
+                out.status.success() && out_path.exists(),
+                "x86 compile failed for {}:\nstdout: {}\nstderr: {}",
+                src_path.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn test_x86_etas_seednkey_stdcall_seedlen_1_to_96_and_keylength_zero_negative() {
+            let tmp = TempDirGuard::new("canx_etas_x86_seedkey");
+            let dll_src = tmp.path().join("etas_seedkey_test.c");
+            let dll_path = tmp.path().join("etas_seedkey_test.dll");
+
+            // ETAS SeedNKeyXcp-style 32-bit __stdcall DLL:
+            // Exports _XCP_ComputeKeyFromSeed@20 and _XCP_GetAvailablePrivileges@4.
+            // Validates *keyLength >= 0x60 and *keyLength >= seedLength on entry, returning 3 if not.
+            let etas_c = r#"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+__declspec(dllexport) DWORD __stdcall XCP_GetAvailablePrivileges(BYTE* available) {
+    if (!available) return 3;
+    *available = 0x1D;
+    return 0;
+}
+
+__declspec(dllexport) DWORD __stdcall XCP_ComputeKeyFromSeed(
+    BYTE resource,
+    BYTE seedLength,
+    const BYTE* seed,
+    BYTE* keyLength,
+    BYTE* key
+) {
+    if (!seed || !keyLength || !key || seedLength == 0) {
+        return 3;
+    }
+    if (*keyLength < 0x60 || *keyLength < seedLength) {
+        return 3;
+    }
+    if (resource != 1 && resource != 4) {
+        return 2;
+    }
+    BYTE out_len = (resource == 1)
+        ? seedLength
+        : (BYTE)((seedLength + 4 <= 0x60) ? (seedLength + 4) : 0x60);
+    for (BYTE i = 0; i < out_len; ++i) {
+        BYTE s = seed[i % seedLength];
+        key[i] = (BYTE)(s ^ (BYTE)(resource * 0x11 + i));
+    }
+    *keyLength = out_len;
+    return 0;
+}
+"#;
+            std::fs::write(&dll_src, etas_c).unwrap();
+            compile_x86_artifact(&dll_src, &dll_path, true);
+            assert_eq!(detect_pe_arch(&dll_path).unwrap(), DllArch::X86);
+
+            // 1. Inspect DLL
+            let info = inspect_seed_key_dll(&dll_path);
+            assert!(info.valid, "inspect failed: {:?}", info.error);
+            assert_eq!(info.arch, DllArch::X86);
+            assert_eq!(info.available_privileges, Some(0x1D));
+
+            // 2. Full loop seedlen in 1..=96 for resource = 1 and resource = 4
+            for resource in [1u8, 4u8] {
+                for seedlen in 1u8..=96u8 {
+                    let seed: Vec<u8> = (0..seedlen)
+                        .map(|i| i.wrapping_mul(37).wrapping_add(0xA5 ^ resource))
+                        .collect();
+                    let key = compute_key_from_seed(&dll_path, resource, &seed)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "compute_key_from_seed failed for resource={}, seedlen={}: {}",
+                                resource, seedlen, e
+                            )
+                        });
+                    let expected_len = if resource == 1 {
+                        seedlen as usize
+                    } else {
+                        (seedlen as usize + 4).min(0x60)
+                    };
+                    assert_eq!(
+                        key.len(),
+                        expected_len,
+                        "key len mismatch for resource={}, seedlen={}",
+                        resource,
+                        seedlen
+                    );
+                    for (i, &b) in key.iter().enumerate() {
+                        let expected_byte = seed[i % seedlen as usize]
+                            ^ resource.wrapping_mul(0x11).wrapping_add(i as u8);
+                        assert_eq!(
+                            b, expected_byte,
+                            "key byte[{}] mismatch for resource={}, seedlen={}",
+                            i, resource, seedlen
+                        );
+                    }
+                }
+            }
+
+            // 3. Direct CLI invocation of ensure_x86_bridge_exe()
+            let bridge_exe = ensure_x86_bridge_exe().unwrap();
+            let cli_out = std::process::Command::new(&bridge_exe)
+                .args([
+                    "--compute",
+                    dll_path.to_str().unwrap(),
+                    "1",
+                    "11223344",
+                ])
+                .output()
+                .expect("failed to run canx-seedkey-x86.exe");
+            assert!(
+                cli_out.status.success(),
+                "CLI bridge failed: status={:?}, stdout={}",
+                cli_out.status,
+                String::from_utf8_lossy(&cli_out.stdout)
+            );
+            let cli_json: serde_json::Value =
+                serde_json::from_slice(&cli_out.stdout).expect("valid JSON from CLI bridge");
+            assert_eq!(cli_json.get("ok").and_then(|v| v.as_bool()), Some(true));
+            let expected_cli_key = format!(
+                "{:02X}{:02X}{:02X}{:02X}",
+                0x11 ^ 0x11,
+                0x22 ^ 0x12,
+                0x33 ^ 0x13,
+                0x44 ^ 0x14
+            );
+            assert_eq!(
+                cli_json.get("key_hex").and_then(|v| v.as_str()),
+                Some(expected_cli_key.as_str())
+            );
+
+            // 4. Negative case: keyLength = 0 passed to _XCP_ComputeKeyFromSeed@20 returns 3
+            let neg_caller_src = tmp.path().join("neg_caller.c");
+            let neg_caller_exe = tmp.path().join("neg_caller.exe");
+            let neg_caller_c = r#"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+typedef DWORD (__stdcall *compute_fn_t)(BYTE, BYTE, const BYTE*, BYTE*, BYTE*);
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 100;
+    HMODULE mod = LoadLibraryA(argv[1]);
+    if (!mod) return 101;
+    compute_fn_t fn = (compute_fn_t)GetProcAddress(mod, "_XCP_ComputeKeyFromSeed@20");
+    if (!fn) fn = (compute_fn_t)GetProcAddress(mod, "XCP_ComputeKeyFromSeed");
+    if (!fn) return 102;
+    BYTE seed[4] = { 0x11, 0x22, 0x33, 0x44 };
+    BYTE key[256] = { 0 };
+    BYTE key_len = 0; // reproduces old (BYTE)256 == 0 bug
+    DWORD rc = fn(1, 4, seed, &key_len, key);
+    FreeLibrary(mod);
+    return (int)rc;
+}
+"#;
+            std::fs::write(&neg_caller_src, neg_caller_c).unwrap();
+            compile_x86_artifact(&neg_caller_src, &neg_caller_exe, false);
+            let neg_status = std::process::Command::new(&neg_caller_exe)
+                .arg(&dll_path)
+                .status()
+                .expect("failed to run neg_caller.exe");
+            assert_eq!(
+                neg_status.code(),
+                Some(3),
+                "expected status 3 when keyLength=0, got {:?}",
+                neg_status.code()
+            );
+
+            // Also verify compute_key_from_seed surfaces status 3 cleanly when a DLL rejects buffer length
+            let reject_src = tmp.path().join("reject_len_dll.c");
+            let reject_dll = tmp.path().join("reject_len_dll.dll");
+            let reject_c = r#"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+__declspec(dllexport) DWORD __stdcall XCP_ComputeKeyFromSeed(
+    BYTE resource,
+    BYTE seedLength,
+    const BYTE* seed,
+    BYTE* keyLength,
+    BYTE* key
+) {
+    (void)resource;
+    (void)seedLength;
+    (void)seed;
+    (void)keyLength;
+    (void)key;
+    return 3;
+}
+"#;
+            std::fs::write(&reject_src, reject_c).unwrap();
+            compile_x86_artifact(&reject_src, &reject_dll, true);
+            let err = compute_key_from_seed(&reject_dll, 1, &[1, 2, 3, 4])
+                .expect_err("DLL returning status 3 must fail");
+            match err {
+                SeedKeyError::ComputeFailed(msg) => {
+                    assert!(
+                        msg.contains('3'),
+                        "expected status 3 in error message, got: {}",
+                        msg
+                    );
+                }
+                other => panic!("expected ComputeFailed, got {:?}", other),
+            }
+        }
     }
 }

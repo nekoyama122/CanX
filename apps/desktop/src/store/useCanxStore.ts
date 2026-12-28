@@ -6,6 +6,7 @@ import type {
   ChannelRuntimeStats,
   DetectedDevice,
   HardwareScanResult,
+  ImportCustomModuleResult,
   MeasurementState,
   NodeLogEvent,
   RecentProjectEntry,
@@ -77,6 +78,12 @@ interface CanxStore {
 
   toggleMeasurement: () => Promise<void>;
   upsertNode: (node: TopologyNode) => Promise<void>;
+  importCustomModule: (
+    sourcePath: string,
+    sourceModuleId?: string,
+    x?: number,
+    y?: number
+  ) => Promise<ImportCustomModuleResult>;
   moveNode: (nodeId: string, x: number, y: number) => Promise<void>;
   moveNodes: (moves: Array<{ id: string; x: number; y: number }>) => Promise<void>;
   setNodesEnabled: (ids: string[], enabled: boolean) => Promise<void>;
@@ -602,6 +609,22 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
       set({ project, replays });
     } catch (e) {
       get().pushToast("error", String(e));
+    }
+  },
+
+  importCustomModule: async (sourcePath, sourceModuleId, x, y) => {
+    try {
+      const res = await api.importCustomModule(sourcePath, sourceModuleId, x, y);
+      set({
+        project: res.project,
+        dirty: true,
+        selectedNodeIds: [res.imported_node.id],
+        selectedNodeId: res.imported_node.id,
+      });
+      return res;
+    } catch (e) {
+      get().pushToast("error", `导入自定义模组失败: ${String(e)}`);
+      throw e;
     }
   },
 

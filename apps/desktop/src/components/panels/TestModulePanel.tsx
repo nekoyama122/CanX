@@ -17,14 +17,18 @@ import {
   FolderOpen,
   FolderSearch,
   HelpCircle,
+  History,
   Loader2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   Square,
   SquareCheckBig,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -33,14 +37,220 @@ import { useCanxStore } from "../../store/useCanxStore";
 import { useModuleUiState } from "../../utils/useModuleUiState";
 import { matchesWildcardTargets } from "../../utils/wildcardSearch";
 import type {
+  ReportBlock,
+  SavedReportEntry,
   ScriptNodeConfig,
   TestCaseRuntime,
   TestCaseVerdict,
+  TestReportConfig,
   TestRunSnapshot,
   TestSuiteDiscovery,
   TestTreeNode,
   TopologyNode,
 } from "../../types/canx";
+
+const DEFAULT_REPORT_CONFIG: TestReportConfig = {
+  theme: "canoe_classic",
+  language: "en",
+  report_title: null,
+  logo_path: null,
+  header_text: null,
+  footer_text: null,
+  custom_css_path: null,
+  custom_template_path: null,
+  include_environment_info: true,
+  embed_images: true,
+  auto_capture_trace_on_fail: true,
+  auto_capture_trace_count: 20,
+  auto_save_enabled: false,
+  auto_save_dir: null,
+  auto_save_formats: ["html"],
+  default_sut_info: [],
+  default_engineer_info: [],
+  default_setup_info: [],
+};
+
+function renderReportBlockPreview(block: ReportBlock): React.ReactNode {
+  switch (block.kind) {
+    case "table":
+      return (
+        <div className="tm-blk-card">
+          <div className="tm-blk-title">{block.title}</div>
+          <div className="tm-blk-scroll">
+            <table className="tm-blk-table">
+              <thead>
+                <tr>
+                  {block.headers.map((h, i) => (
+                    <th key={i}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {block.rows.slice(0, 12).map((row, ri) => (
+                  <tr key={ri}>
+                    {row.map((cell, ci) => {
+                      const st = block.cell_styles?.[`${ri},${ci}`];
+                      return (
+                        <td key={ci} className={st ? `tm-cell-${st}` : undefined}>
+                          {cell}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {block.rows.length > 12 && (
+              <div className="tm-blk-more">… 还有 {block.rows.length - 12} 行（导出报告查看全部）</div>
+            )}
+          </div>
+        </div>
+      );
+    case "kv_table":
+      return (
+        <div className="tm-blk-card">
+          <div className="tm-blk-title">{block.title}</div>
+          <table className="tm-blk-table">
+            <tbody>
+              {block.items.map((kv, i) => (
+                <tr key={i}>
+                  <th style={{ width: "36%" }}>{kv.key}</th>
+                  <td className="tm-mono">{kv.value}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    case "check_table":
+      return (
+        <div className="tm-blk-card">
+          <div className="tm-blk-title">{block.title}</div>
+          <table className="tm-blk-table">
+            <thead>
+              <tr>
+                <th>Parameter</th>
+                <th>Expected</th>
+                <th>Actual</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              {block.rows.map((r, i) => (
+                <tr key={i}>
+                  <td>{r.name}</td>
+                  <td className="tm-mono">
+                    {r.expected} {r.unit ?? ""}
+                  </td>
+                  <td className="tm-mono">
+                    {r.actual} {r.unit ?? ""}
+                  </td>
+                  <td>
+                    <span className={`tm-lvl-badge tm-lvl-${r.verdict.toLowerCase()}`}>
+                      {r.verdict.toUpperCase()}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    case "image":
+      return (
+        <div className="tm-blk-card">
+          {block.data_uri ? (
+            <img
+              src={block.data_uri}
+              alt={block.caption}
+              className="tm-blk-img"
+            />
+          ) : (
+            <span className="tm-blk-chip">🖼 {block.caption || block.path || "Image"}</span>
+          )}
+          {block.caption && block.data_uri && (
+            <div className="tm-blk-more">{block.caption}</div>
+          )}
+        </div>
+      );
+    case "chart": {
+      const ptCount = block.series.reduce((sum, s) => sum + s.points.length, 0);
+      return (
+        <div className="tm-blk-chip">
+          📈 <strong>{block.title}</strong> — {block.series.length} 条曲线 / {ptCount} 采样点（导出 HTML 查看矢量波形）
+        </div>
+      );
+    }
+    case "trace_snippet":
+      return (
+        <details className="tm-blk-card">
+          <summary className="tm-blk-title" style={{ cursor: "pointer" }}>
+            {block.title} ({block.frames.length} frames)
+          </summary>
+          <div className="tm-blk-scroll">
+            <table className="tm-blk-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Bus</th>
+                  <th>ID</th>
+                  <th>Data</th>
+                  <th>Message / Signals</th>
+                </tr>
+              </thead>
+              <tbody>
+                {block.frames.slice(0, 20).map((f, i) => (
+                  <tr key={i}>
+                    <td className="tm-mono">{f.timestamp_sec.toFixed(3)}s</td>
+                    <td>{f.bus_id}</td>
+                    <td className="tm-mono">0x{f.id.toString(16).toUpperCase()}</td>
+                    <td className="tm-mono">{f.data_hex}</td>
+                    <td>
+                      {f.message_name ? <strong>{f.message_name} </strong> : null}
+                      {f.signals_summary}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      );
+    case "hex_dump":
+      return (
+        <div className="tm-blk-chip tm-mono">
+          HEX: {block.title} ({block.data.length} bytes) {block.annotation ? `— ${block.annotation}` : ""}
+        </div>
+      );
+    case "code":
+      return (
+        <div className="tm-blk-card">
+          <div className="tm-blk-title">
+            {block.title} ({block.lang || "text"})
+          </div>
+          <pre className="tm-obs-detail" style={{ margin: 0, border: 0 }}>
+            {block.content}
+          </pre>
+        </div>
+      );
+    case "comment":
+      return <div className="tm-blk-comment">{block.text}</div>;
+    case "external_ref":
+      return (
+        <div className="tm-blk-chip">
+          🔗 <strong>{block.title}</strong> ({block.url})
+        </div>
+      );
+    case "html":
+      return (
+        <div className="tm-blk-chip">
+          🧩 HTML Block: {block.title || "Custom Fragment"}（导出报告查看渲染效果）
+        </div>
+      );
+    default:
+      return null;
+  }
+}
 
 interface Props {
   nodeId?: string;
@@ -340,6 +550,10 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [ctxMenuPos, setCtxMenuPos] = useState<{ left: number; top: number } | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [reportCfgOpen, setReportCfgOpen] = useState(false);
+  const [reportDraft, setReportDraft] = useState<TestReportConfig>(DEFAULT_REPORT_CONFIG);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [savedReports, setSavedReports] = useState<SavedReportEntry[]>([]);
 
   // Observer lightweight virtualization state (>200 steps)
   const obsEndRef = useRef<HTMLDivElement | null>(null);
@@ -624,24 +838,72 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
     }
   }, [node, persistScriptConfig, pushToast]);
 
+  const openReportSettings = useCallback(() => {
+    const cur = node?.config.report_config;
+    setReportDraft({
+      ...DEFAULT_REPORT_CONFIG,
+      ...(cur ?? {}),
+      auto_save_formats: cur?.auto_save_formats?.length ? [...cur.auto_save_formats] : ["html"],
+      default_sut_info: cur?.default_sut_info ? cur.default_sut_info.map((p) => [p[0], p[1]]) : [],
+      default_engineer_info: cur?.default_engineer_info
+        ? cur.default_engineer_info.map((p) => [p[0], p[1]])
+        : [],
+      default_setup_info: cur?.default_setup_info
+        ? cur.default_setup_info.map((p) => [p[0], p[1]])
+        : [],
+    });
+    setReportCfgOpen(true);
+  }, [node?.config.report_config]);
+
+  const saveReportSettings = useCallback(async () => {
+    try {
+      await persistScriptConfig({ report_config: reportDraft });
+      setReportCfgOpen(false);
+      pushToast("success", "报告配置已保存");
+    } catch (e) {
+      pushToast("error", `保存报告配置失败: ${e}`);
+    }
+  }, [persistScriptConfig, reportDraft, pushToast]);
+
+  const refreshSavedReports = useCallback(async () => {
+    if (!nodeId) return;
+    try {
+      const list = await api.listTestReports(nodeId);
+      setSavedReports(list);
+    } catch (e) {
+      pushToast("error", `读取历史报告失败: ${e}`);
+    }
+  }, [nodeId, pushToast]);
+
   const handleExportReport = useCallback(
-    async (format: "html" | "json") => {
+    async (format: "html" | "json" | "junit_xml") => {
       if (!nodeId || !snapshot) {
         pushToast("info", "暂无执行结果可导出，请先运行测试");
         return;
       }
       try {
-        const defaultExt = format === "html" ? "html" : "json";
+        const defaultExt = format === "html" ? "html" : format === "junit_xml" ? "xml" : "json";
         const safeName = (discovery?.suite_name || node?.name || "test_report").replace(
           /[^0-9A-Za-z_-]+/g,
           "_"
         );
+        const title =
+          format === "html"
+            ? "导出 CANoe 风格 HTML 测试报告"
+            : format === "junit_xml"
+            ? "导出 JUnit XML 测试报告"
+            : "导出 JSON 测试结果";
         const target = await saveDialog({
-          title: format === "html" ? "导出 CANoe 风格 HTML 测试报告" : "导出 JSON 测试结果",
+          title,
           defaultPath: `${safeName}_report.${defaultExt}`,
           filters: [
             {
-              name: format === "html" ? "HTML Test Report" : "JSON Report",
+              name:
+                format === "html"
+                  ? "HTML Test Report"
+                  : format === "junit_xml"
+                  ? "JUnit XML Report"
+                  : "JSON Report",
               extensions: [defaultExt],
             },
           ],
@@ -649,11 +911,31 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         if (!target) return;
         const written = await api.exportTestReport(nodeId, format, target);
         pushToast("success", `报告已导出: ${written}`);
+        if (format === "html") {
+          try {
+            await api.openReportInBrowser(written);
+          } catch {
+            // Non-fatal if browser open fails
+          }
+        }
       } catch (e) {
         pushToast("error", `导出失败: ${e}`);
       }
     },
     [nodeId, snapshot, discovery, node, pushToast]
+  );
+
+  const pickReportAsset = useCallback(
+    async (field: "logo_path" | "custom_css_path" | "custom_template_path", title: string, exts: string[]) => {
+      const picked = await openDialog({
+        title,
+        multiple: false,
+        filters: [{ name: title, extensions: exts }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      setReportDraft((prev) => ({ ...prev, [field]: picked }));
+    },
+    []
   );
 
   const toggleExpandAll = useCallback(
@@ -740,7 +1022,19 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
     for (let i = 0; i < filteredSteps.length; i++) {
       arr[i] = acc;
       const st = filteredSteps[i];
-      acc += st.detail ? Math.min(220, 42 + st.detail.split("\n").length * 16) : 26;
+      let est = st.detail ? Math.min(220, 42 + st.detail.split("\n").length * 16) : 26;
+      if (st.block) {
+        if (st.block.kind === "table" || st.block.kind === "check_table") {
+          est += Math.min(260, 36 + st.block.rows.length * 22);
+        } else if (st.block.kind === "kv_table") {
+          est += Math.min(220, 32 + st.block.items.length * 22);
+        } else if (st.block.kind === "image") {
+          est += st.block.data_uri ? 120 : 28;
+        } else {
+          est += 42;
+        }
+      }
+      acc += est;
     }
     arr[filteredSteps.length] = acc;
     return arr;
@@ -1023,6 +1317,13 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
           >
             <FolderSearch size={12} /> 更换脚本
           </button>
+          <button
+            className="btn"
+            onClick={openReportSettings}
+            title="配置 CANoe 报告主题、语言、Logo、默认元信息、自动归档与模板"
+          >
+            <Settings size={12} /> 报告设置
+          </button>
           <button className="btn" onClick={handleOpenInIde} title="在外部 IDE 中编辑主脚本">
             <FileCode2 size={12} /> IDE 编辑
           </button>
@@ -1289,8 +1590,17 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
                               </span>
                             </td>
                             <td>
-                              <div>{st.message}</div>
-                              {st.detail && <pre className="tm-obs-detail">{st.detail}</pre>}
+                              <div style={{ paddingLeft: Math.min(6, st.indent ?? 0) * 14 }}>
+                                {st.phase && st.phase !== "body" && (
+                                  <span className="tm-phase-chip">{st.phase}</span>
+                                )}
+                                {st.ident && (
+                                  <span className="tm-ident-chip">{st.ident}</span>
+                                )}
+                                <span>{st.block?.kind === "comment" ? "" : st.message}</span>
+                                {st.detail && <pre className="tm-obs-detail">{st.detail}</pre>}
+                                {st.block && renderReportBlockPreview(st.block)}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1365,9 +1675,17 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
             className="tm-icon-btn"
             disabled={!snapshot}
             onClick={() => handleExportReport("html")}
-            title="导出 CANoe 风格独立 HTML 测试报告"
+            title="导出 CANoe 风格独立 HTML 测试报告（导出后自动在浏览器打开）"
           >
             <FileText size={14} color="#005fb8" />
+          </button>
+          <button
+            className="tm-icon-btn"
+            disabled={!snapshot}
+            onClick={() => handleExportReport("junit_xml")}
+            title="导出 JUnit XML 测试报告（CI/CD）"
+          >
+            <FileCode2 size={14} color="#7c3aed" />
           </button>
           <button
             className="tm-icon-btn"
@@ -1376,6 +1694,17 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
             title="导出 JSON 测试结果"
           >
             <FileJson size={14} color="#4a5565" />
+          </button>
+          <button
+            className="tm-icon-btn"
+            onClick={() => {
+              const next = !historyOpen;
+              setHistoryOpen(next);
+              if (next) refreshSavedReports();
+            }}
+            title="查看历史自动归档报告"
+          >
+            <History size={14} color="#1f4e79" />
           </button>
         </div>
 
@@ -1500,6 +1829,387 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
               <Search size={12} /> 在 Test Observer 中查看日志
             </button>
           )}
+        </div>
+      )}
+
+      {/* History Saved Reports Drawer */}
+      {historyOpen && (
+        <div className="tm-modal-backdrop" onClick={() => setHistoryOpen(false)}>
+          <div className="tm-modal" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
+            <div className="tm-modal-hdr">
+              <strong>历史归档报告</strong>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button className="btn btn-sm" onClick={refreshSavedReports}>
+                  <RefreshCw size={11} /> 刷新
+                </button>
+                <button className="tm-icon-btn" onClick={() => setHistoryOpen(false)}>
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+            <div className="tm-modal-body">
+              {savedReports.length === 0 ? (
+                <div className="empty-state" style={{ padding: 20 }}>
+                  暂无自动归档报告。可在「报告设置」中开启「测试结束后自动归档」。
+                </div>
+              ) : (
+                <table className="tm-blk-table">
+                  <thead>
+                    <tr>
+                      <th>文件名</th>
+                      <th style={{ width: 70 }}>格式</th>
+                      <th style={{ width: 75 }}>大小</th>
+                      <th style={{ width: 68 }}>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {savedReports.map((r) => (
+                      <tr key={r.path}>
+                        <td className="tm-mono" title={r.path}>
+                          {r.file_name}
+                        </td>
+                        <td>{r.format.toUpperCase()}</td>
+                        <td className="tm-mono">{(r.size_bytes / 1024).toFixed(1)} KB</td>
+                        <td>
+                          <button
+                            className="btn btn-sm"
+                            onClick={() => api.openReportInBrowser(r.path).catch((e) => pushToast("error", String(e)))}
+                          >
+                            打开
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CANoe Report Settings Modal */}
+      {reportCfgOpen && (
+        <div className="tm-modal-backdrop" onClick={() => setReportCfgOpen(false)}>
+          <div className="tm-modal" style={{ width: 640 }} onClick={(e) => e.stopPropagation()}>
+            <div className="tm-modal-hdr">
+              <strong>CANoe 风格测试报告设置</strong>
+              <button className="tm-icon-btn" onClick={() => setReportCfgOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="tm-modal-body tm-cfg-grid">
+              <label className="tm-cfg-field">
+                <span>报告主题 (Theme)</span>
+                <select
+                  className="input"
+                  value={reportDraft.theme}
+                  onChange={(e) =>
+                    setReportDraft((p) => ({
+                      ...p,
+                      theme: e.target.value as TestReportConfig["theme"],
+                    }))
+                  }
+                >
+                  <option value="canoe_classic">CANoe Classic（经典蓝灰双栏）</option>
+                  <option value="canoe_compact">CANoe Compact（紧凑工程视图）</option>
+                  <option value="modern_light">Modern Light（现代亮色）</option>
+                </select>
+              </label>
+
+              <label className="tm-cfg-field">
+                <span>报告语言 (Language)</span>
+                <select
+                  className="input"
+                  value={reportDraft.language}
+                  onChange={(e) =>
+                    setReportDraft((p) => ({
+                      ...p,
+                      language: e.target.value as TestReportConfig["language"],
+                    }))
+                  }
+                >
+                  <option value="en">English (CANoe Native)</option>
+                  <option value="zh">中文（工程报告）</option>
+                </select>
+              </label>
+
+              <label className="tm-cfg-field tm-cfg-full">
+                <span>自定义标题 (留空则使用 TestSuite 名称)</span>
+                <input
+                  className="input"
+                  value={reportDraft.report_title ?? ""}
+                  onChange={(e) =>
+                    setReportDraft((p) => ({ ...p, report_title: e.target.value || null }))
+                  }
+                  placeholder="例如：Powertrain ECU HIL Validation Report"
+                />
+              </label>
+
+              <label className="tm-cfg-field">
+                <span>页眉附注 (Header Text)</span>
+                <input
+                  className="input"
+                  value={reportDraft.header_text ?? ""}
+                  onChange={(e) =>
+                    setReportDraft((p) => ({ ...p, header_text: e.target.value || null }))
+                  }
+                  placeholder="CONFIDENTIAL / Bench #1"
+                />
+              </label>
+
+              <label className="tm-cfg-field">
+                <span>页脚文字 (Footer Text)</span>
+                <input
+                  className="input"
+                  value={reportDraft.footer_text ?? ""}
+                  onChange={(e) =>
+                    setReportDraft((p) => ({ ...p, footer_text: e.target.value || null }))
+                  }
+                  placeholder="Internal Validation Team"
+                />
+              </label>
+
+              <div className="tm-cfg-field tm-cfg-full">
+                <span>品牌 Logo 图片路径</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    value={reportDraft.logo_path ?? ""}
+                    onChange={(e) =>
+                      setReportDraft((p) => ({ ...p, logo_path: e.target.value || null }))
+                    }
+                    placeholder="可选：PNG/SVG/JPEG 文件路径"
+                  />
+                  <button
+                    className="btn btn-sm"
+                    onClick={() =>
+                      pickReportAsset("logo_path", "选择 Logo 图片", ["png", "svg", "jpg", "jpeg", "webp"])
+                    }
+                  >
+                    浏览
+                  </button>
+                </div>
+              </div>
+
+              <div className="tm-cfg-field">
+                <span>自定义 CSS 文件路径</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    value={reportDraft.custom_css_path ?? ""}
+                    onChange={(e) =>
+                      setReportDraft((p) => ({ ...p, custom_css_path: e.target.value || null }))
+                    }
+                    placeholder="可选：.css"
+                  />
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => pickReportAsset("custom_css_path", "选择自定义 CSS", ["css"])}
+                  >
+                    浏览
+                  </button>
+                </div>
+              </div>
+
+              <div className="tm-cfg-field">
+                <span>自定义 HTML 模板路径</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    value={reportDraft.custom_template_path ?? ""}
+                    onChange={(e) =>
+                      setReportDraft((p) => ({
+                        ...p,
+                        custom_template_path: e.target.value || null,
+                      }))
+                    }
+                    placeholder="可选：.html"
+                  />
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => pickReportAsset("custom_template_path", "选择自定义模板", ["html", "htm"])}
+                  >
+                    浏览
+                  </button>
+                </div>
+              </div>
+
+              <div className="tm-cfg-checks tm-cfg-full">
+                <label className="tm-stopfail-toggle">
+                  <input
+                    type="checkbox"
+                    checked={reportDraft.include_environment_info}
+                    onChange={(e) =>
+                      setReportDraft((p) => ({ ...p, include_environment_info: e.target.checked }))
+                    }
+                  />
+                  <span>自动采集 CAN 总线 / DBC / 硬件通道环境信息</span>
+                </label>
+                <label className="tm-stopfail-toggle">
+                  <input
+                    type="checkbox"
+                    checked={reportDraft.embed_images}
+                    onChange={(e) =>
+                      setReportDraft((p) => ({ ...p, embed_images: e.target.checked }))
+                    }
+                  />
+                  <span>Base64 内嵌图片为单文件 HTML</span>
+                </label>
+                <label className="tm-stopfail-toggle">
+                  <input
+                    type="checkbox"
+                    checked={reportDraft.auto_capture_trace_on_fail}
+                    onChange={(e) =>
+                      setReportDraft((p) => ({
+                        ...p,
+                        auto_capture_trace_on_fail: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>用例失败时自动抓取最近</span>
+                </label>
+                <input
+                  type="number"
+                  className="input"
+                  style={{ width: 64 }}
+                  min={1}
+                  max={200}
+                  value={reportDraft.auto_capture_trace_count}
+                  onChange={(e) =>
+                    setReportDraft((p) => ({
+                      ...p,
+                      auto_capture_trace_count: Math.max(1, Math.min(200, Number(e.target.value) || 20)),
+                    }))
+                  }
+                />
+                <span style={{ fontSize: 11.5 }}>帧报文</span>
+              </div>
+
+              <div className="tm-cfg-field tm-cfg-full tm-cfg-autosave">
+                <label className="tm-stopfail-toggle">
+                  <input
+                    type="checkbox"
+                    checked={reportDraft.auto_save_enabled}
+                    onChange={(e) =>
+                      setReportDraft((p) => ({ ...p, auto_save_enabled: e.target.checked }))
+                    }
+                  />
+                  <strong>测试结束后自动归档保存报告</strong>
+                </label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 6 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    value={reportDraft.auto_save_dir ?? ""}
+                    onChange={(e) =>
+                      setReportDraft((p) => ({ ...p, auto_save_dir: e.target.value || null }))
+                    }
+                    placeholder="默认：reports/<模块名>"
+                  />
+                  {(["html", "json", "junit_xml"] as const).map((fmt) => {
+                    const checked = reportDraft.auto_save_formats.includes(fmt);
+                    return (
+                      <label key={fmt} className="tm-stopfail-toggle">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setReportDraft((p) => {
+                              const set = new Set(p.auto_save_formats);
+                              if (e.target.checked) set.add(fmt);
+                              else set.delete(fmt);
+                              return { ...p, auto_save_formats: Array.from(set) };
+                            })
+                          }
+                        />
+                        <span>{fmt.toUpperCase()}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {(
+                [
+                  ["default_sut_info", "默认 SUT 信息（被测 ECU）"],
+                  ["default_engineer_info", "默认测试工程师信息"],
+                  ["default_setup_info", "默认测试台架/环境信息"],
+                ] as const
+              ).map(([field, title]) => (
+                <div key={field} className="tm-cfg-field tm-cfg-full">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span>{title}</span>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() =>
+                        setReportDraft((p) => ({
+                          ...p,
+                          [field]: [...p[field], ["", ""]],
+                        }))
+                      }
+                    >
+                      <Plus size={11} /> 添加
+                    </button>
+                  </div>
+                  {reportDraft[field].map(([k, v], idx) => (
+                    <div key={idx} style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                      <input
+                        className="input"
+                        style={{ width: "36%" }}
+                        placeholder="Key"
+                        value={k}
+                        onChange={(e) =>
+                          setReportDraft((p) => {
+                            const next = p[field].map((row, i) =>
+                              i === idx ? ([e.target.value, row[1]] as [string, string]) : row
+                            );
+                            return { ...p, [field]: next };
+                          })
+                        }
+                      />
+                      <input
+                        className="input"
+                        style={{ flex: 1 }}
+                        placeholder="Value"
+                        value={v}
+                        onChange={(e) =>
+                          setReportDraft((p) => {
+                            const next = p[field].map((row, i) =>
+                              i === idx ? ([row[0], e.target.value] as [string, string]) : row
+                            );
+                            return { ...p, [field]: next };
+                          })
+                        }
+                      />
+                      <button
+                        className="tm-icon-btn"
+                        onClick={() =>
+                          setReportDraft((p) => ({
+                            ...p,
+                            [field]: p[field].filter((_, i) => i !== idx),
+                          }))
+                        }
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+            <div className="tm-modal-ftr">
+              <button className="btn" onClick={() => setReportCfgOpen(false)}>
+                取消
+              </button>
+              <button className="btn btn-primary" onClick={saveReportSettings}>
+                保存配置
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

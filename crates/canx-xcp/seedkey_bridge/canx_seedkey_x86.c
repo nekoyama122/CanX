@@ -22,8 +22,11 @@ static int hex_nibble(char c) {
 
 static int parse_hex(const char* hex, unsigned char* out, int max_len) {
     int len = (int)strlen(hex);
+    if (len % 2 != 0 || (len / 2) > max_len) {
+        return -1;
+    }
     int n = 0;
-    for (int i = 0; i + 1 < len && n < max_len; i += 2) {
+    for (int i = 0; i < len; i += 2) {
         int hi = hex_nibble(hex[i]);
         int lo = hex_nibble(hex[i + 1]);
         if (hi < 0 || lo < 0) return -1;
@@ -194,7 +197,7 @@ int main(int argc, char** argv) {
         }
         unsigned long resource = strtoul(argv[3], NULL, 0);
         unsigned char seed[256];
-        int seed_len = parse_hex(argv[4], seed, (int)sizeof(seed));
+        int seed_len = parse_hex(argv[4], seed, 255);
         if (seed_len < 0) {
             FreeLibrary(hMod);
             printf("{\"ok\":false,\"error\":\"Invalid seed hex\"}\n");
@@ -202,7 +205,7 @@ int main(int argc, char** argv) {
         }
         unsigned char key[256];
         memset(key, 0, sizeof(key));
-        BYTE key_len = (BYTE)sizeof(key);
+        BYTE key_len = 0xFF;
         DWORD rc = call_compute_safe(compute_fn, (DWORD)(resource & 0xFF), (DWORD)seed_len, seed, &key_len, key);
         FreeLibrary(hMod);
         if (rc != 0) {

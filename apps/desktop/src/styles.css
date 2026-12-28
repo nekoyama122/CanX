@@ -1317,6 +1317,26 @@ body,
 .react-flow__handle:hover {
   background: var(--accent-blue);
 }
+.react-flow__edge:hover,
+.react-flow__edge:hover .react-flow__edge-path,
+.react-flow__edge:hover .react-flow__edge-interaction {
+  cursor: pointer;
+}
+.react-flow__edge:not(.selected):hover .react-flow__edge-path {
+  stroke-width: 3.4px !important;
+}
+.react-flow__edge:not(.selected):not(.canx-edge-replay):not(.canx-edge-peer):hover .react-flow__edge-path,
+.react-flow__edge.canx-edge-live:not(.selected):hover .react-flow__edge-path {
+  stroke: #0b72d3 !important;
+  stroke-width: 3.4px !important;
+}
+.react-flow__edge.canx-edge-replay:not(.selected):hover .react-flow__edge-path {
+  stroke: #ea580c !important;
+  stroke-width: 3.4px !important;
+}
+.react-flow__edge.canx-edge-peer:not(.selected):hover .react-flow__edge-path {
+  stroke-width: 3.6px !important;
+}
 .react-flow__edge.selected .react-flow__edge-path {
   stroke: #005fb8 !important;
   stroke-width: 3px !important;
@@ -2456,6 +2476,191 @@ body,
   font-size: 11px;
   white-space: pre-wrap;
   color: #334155;
+}
+
+.tm-phase-chip {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: 2px;
+  font-size: 9.5px;
+  font-family: var(--font-mono);
+  background: #edf2f8;
+  color: #1f4e79;
+  border: 1px solid #c5d4e5;
+}
+
+.tm-ident-chip {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: 2px;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: #1f4e79;
+  background: #e6f0fa;
+}
+
+.tm-blk-card {
+  margin-top: 4px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  border-radius: 2px;
+}
+
+.tm-blk-title {
+  padding: 3px 7px;
+  background: #edf2f8;
+  border-bottom: 1px solid #cbd5e1;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1f4e79;
+}
+
+.tm-blk-scroll {
+  max-height: 220px;
+  overflow: auto;
+}
+
+.tm-blk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.tm-blk-table th,
+.tm-blk-table td {
+  border: 1px solid #e2e8f0;
+  padding: 3px 6px;
+  text-align: left;
+}
+
+.tm-blk-table th {
+  background: #f1f5f9;
+  font-weight: 600;
+}
+
+.tm-cell-pass { background: #eaf9eb; }
+.tm-cell-fail { background: #fdecec; }
+.tm-cell-warn { background: #fff7e0; }
+
+.tm-blk-more {
+  padding: 3px 7px;
+  font-size: 10.5px;
+  color: #64748b;
+  background: #f8fafc;
+}
+
+.tm-blk-chip {
+  margin-top: 4px;
+  display: inline-block;
+  padding: 3px 7px;
+  font-size: 11px;
+  background: #f0f5fb;
+  border: 1px solid #c5d4e5;
+  border-radius: 2px;
+  color: #1e3a5f;
+}
+
+.tm-blk-img {
+  display: block;
+  max-width: 260px;
+  max-height: 120px;
+  margin: 4px;
+  border: 1px solid #d7e0ea;
+}
+
+.tm-blk-comment {
+  border-left: 3px solid #1f4e79;
+  background: #f0f5fb;
+  padding: 4px 8px;
+  font-style: italic;
+  color: #243b53;
+}
+
+.tm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1200;
+}
+
+.tm-modal {
+  max-width: 92vw;
+  max-height: 86vh;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.25);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tm-modal-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: linear-gradient(180deg, #f4f7fb 0%, #e4ecf5 100%);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.tm-modal-body {
+  padding: 12px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.tm-modal-ftr {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #f8fafc;
+  border-top: 1px solid var(--border);
+}
+
+.tm-cfg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.tm-cfg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.tm-cfg-full {
+  grid-column: 1 / -1;
+}
+
+.tm-cfg-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  padding: 6px 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 2px;
+}
+
+.tm-cfg-autosave {
+  padding: 8px;
+  background: #f4f7fa;
+  border: 1px solid #cbd5e1;
+  border-radius: 2px;
 }
 
 /* CANoe Bottom Strip */

@@ -62,6 +62,7 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
   const [offset, setOffset] = useState(0);
   const [selectedSet, setSelectedSet] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [closeAfterAdd, setCloseAfterAdd] = useState(false);
   const [a2lLoaded, setA2lLoaded] = useState(true);
 
@@ -122,7 +123,8 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
   };
 
   const commitSymbols = async (symbols: string[]) => {
-    if (!nodeId || !winId || symbols.length === 0) return;
+    if (!nodeId || !winId || symbols.length === 0 || submitting) return;
+    setSubmitting(true);
     try {
       await api.xcpEditPanel(nodeId, {
         action: "add_item",
@@ -145,6 +147,8 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
       }
     } catch (e) {
       pushToast("error", `添加失败: ${String(e)}`);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -193,7 +197,7 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
           </label>
           <button
             className="btn btn-sm btn-primary"
-            disabled={selectedSet.size === 0}
+            disabled={selectedSet.size === 0 || submitting}
             onClick={() => commitSymbols(Array.from(selectedSet))}
           >
             <Plus size={12} /> {actionLabel} ({selectedSet.size})
@@ -384,6 +388,7 @@ export const XcpSymbolPickerWindow: React.FC<XcpSymbolPickerWindowProps> = ({
                       ) : (
                         <button
                           className="btn btn-xs"
+                          disabled={submitting}
                           onClick={(e) => {
                             e.stopPropagation();
                             commitSymbols([item.name]);

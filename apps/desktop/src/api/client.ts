@@ -11,8 +11,10 @@ import type {
   DbcDetailResponse,
   DbcMessageSummary,
   DetectedDevice,
+  ExternalCustomModuleCandidate,
   FixedTraceRow,
   HardwareScanResult,
+  ImportCustomModuleResult,
   MeasurementState,
   NodeLogEvent,
   RecentProjectEntry,
@@ -71,6 +73,22 @@ export const api = {
       sourcePath,
       category,
       copyIntoProject,
+    }),
+  inspectExternalCustomModules: (sourcePath: string) =>
+    invoke<ExternalCustomModuleCandidate[]>("inspect_external_custom_modules", {
+      sourcePath,
+    }),
+  importCustomModule: (
+    sourcePath: string,
+    sourceModuleId?: string,
+    x?: number,
+    y?: number
+  ) =>
+    invoke<ImportCustomModuleResult>("import_custom_module", {
+      sourcePath,
+      sourceModuleId: sourceModuleId ?? null,
+      x: x ?? null,
+      y: y ?? null,
     }),
   upsertNode: (node: TopologyNode) => invoke<CanxProject>("upsert_node", { node }),
   deleteNode: (nodeId: string) => invoke<CanxProject>("delete_node", { nodeId }),
@@ -135,6 +153,10 @@ export const api = {
     invoke<Record<string, DbcMessageSummary[]>>("get_dbc_summary", { busId: busId ?? null }),
   listBusDbcFiles: (busId: string) =>
     invoke<BusDbcFileInfo[]>("list_bus_dbc_files", { busId }),
+  reloadBusDbcs: (busId?: string) =>
+    invoke<{ reloaded: boolean; buses?: unknown }>("reload_bus_dbcs", {
+      busId: busId ?? null,
+    }),
   inspectDbcDetail: (busId?: string, dbcPath?: string) =>
     invoke<DbcDetailResponse>("inspect_dbc_detail", {
       busId: busId ?? null,
@@ -185,8 +207,21 @@ export const api = {
     invoke<void>("resume_automation", { nodeId }),
   stopAutomation: (nodeId: string) =>
     invoke<void>("stop_automation", { nodeId }),
-  exportTestReport: (nodeId: string, format: "html" | "json", outputPath: string) =>
-    invoke<string>("export_test_report", { nodeId, format, outputPath }),
+  exportTestReport: (
+    nodeId: string,
+    format: "html" | "json" | "junit_xml",
+    outputPath: string
+  ) => invoke<string>("export_test_report", { nodeId, format, outputPath }),
+  listTestReports: (nodeId: string) =>
+    invoke<Array<{
+      file_name: string;
+      path: string;
+      format: string;
+      size_bytes: number;
+      modified_ms: number;
+    }>>("list_test_reports", { nodeId }),
+  openReportInBrowser: (path: string) =>
+    invoke<void>("open_report_in_browser", { path }),
   getNodeLogs: (limit = 200) => invoke<NodeLogEvent[]>("get_node_logs", { limit }),
   openInIde: (scriptPath: string) => invoke<string>("open_in_ide", { scriptPath }),
   setSafeModeUnlocked: (unlocked: boolean) =>

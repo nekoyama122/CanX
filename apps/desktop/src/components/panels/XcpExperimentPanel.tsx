@@ -361,12 +361,14 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
   const updateWindow = useCallback(
     async (winId: string, updater: (w: XcpSubWindowConfig) => XcpSubWindowConfig) => {
       const curNode = nodeRef.current;
-      if (!curNode) return;
+      if (!curNode) return null;
       const curPanel = curNode.config.panel;
-      await commitPanel({
+      const nextPanel: XcpExperimentPanelConfig = {
         ...curPanel,
         windows: curPanel.windows.map((w) => (w.id === winId ? updater(w) : w)),
-      });
+      };
+      await commitPanel(nextPanel);
+      return nextPanel;
     },
     [commitPanel]
   );
@@ -483,7 +485,35 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
           : null,
     };
     setUiState((prev) => ({ ...prev, selectedWinId: id }));
-    await commitPanel({ ...panel, windows: [...windows, newWin] });
+    const nextPanel: XcpExperimentPanelConfig = { ...panel, windows: [...windows, newWin] };
+    await commitPanel(nextPanel);
+    return nextPanel;
+  };
+
+  const reconcileActiveAcquisition = async (
+    nextPanel: XcpExperimentPanelConfig,
+    successToast?: string
+  ) => {
+    if (!isMeasuring) return;
+    const curNode = nodeRef.current ?? node;
+    const hasMeasItems =
+      nextPanel.windows.some(
+        (w) => (w.kind === "measure" || w.kind === "oscilloscope") && w.items.length > 0
+      ) ||
+      curNode.config.sysvar_bindings.some((b) => b.symbol_kind === "measurement");
+    try {
+      if (hasMeasItems) {
+        const st = await api.xcpStartDaq(curNode.id);
+        setStatus(st);
+        if (successToast) pushToast("info", successToast);
+      } else {
+        const st = await api.xcpStopDaq(curNode.id);
+        setStatus(st);
+        pushToast("info", "面板已无观测量，已自动停止 XCP 采集");
+      }
+    } catch (e) {
+      pushToast("error", `热更新采样配置失败: ${String(e)}`);
+    }
   };
 
   const removeWindow = async (winId: string) => {
@@ -496,10 +526,12 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
         scopePrefs: nextScopePrefs,
       };
     });
-    await commitPanel({
+    const nextPanel: XcpExperimentPanelConfig = {
       ...panel,
       windows: windows.filter((w) => w.id !== winId),
-    });
+    };
+    await commitPanel(nextPanel);
+    await reconcileActiveAcquisition(nextPanel);
   };
 
   const autoFitWindow = async (win: XcpSubWindowConfig) => {
@@ -520,25 +552,20 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
     winId: string,
     updater: (items: XcpWindowItem[]) => XcpWindowItem[]
   ) => {
-    await updateWindow(winId, (w) => ({ ...w, items: updater(w.items) }));
-    if (isMeasuring) {
-      try {
-        const st = await api.xcpStartDaq(node.id);
-        setStatus(st);
-        pushToast("info", "已实时热更新 XCP 采样方式与采样率");
-      } catch (e) {
-        pushToast("error", `热更新采样配置失败: ${String(e)}`);
-      }
+    const nextPanel = await updateWindow(winId, (w) => ({ ...w, items: updater(w.items) }));
+    if (nextPanel) {
+      await reconcileActiveAcquisition(nextPanel, "已实时热更新 XCP 采样方式与采样率");
     }
   };
 
   const sendMeasureToScope = async (symbol: string, targetScopeId?: string) => {
     if (!targetScopeId) {
-      await addWindow("oscilloscope", [symbol]);
+      const nextPanel = await addWindow("oscilloscope", [symbol]);
       pushToast("info", `已创建示波器窗口并添加信号 ${symbol}`);
+      await reconcileActiveAcquisition(nextPanel);
       return;
     }
-    await updateWindow(targetScopeId, (w) => {
+    const nextPanel = await updateWindow(targetScopeId, (w) => {
       if (w.items.some((i) => i.symbol === symbol)) return { ...w, minimized: false };
       return {
         ...w,
@@ -555,6 +582,9 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
       };
     });
     pushToast("success", `已将 ${symbol} 放入示波器`);
+    if (nextPanel) {
+      await reconcileActiveAcquisition(nextPanel);
+    }
   };
 
   const startMove = (e: React.MouseEvent, win: XcpSubWindowConfig) => {
@@ -1017,12 +1047,15 @@ export const XcpExperimentPanel: React.FC<XcpExperimentPanelProps> = ({ nodeId }
                   onUpdateViewPrefs={(patch) => updateScopePrefs(win.id, patch)}
                   onDropSymbol={(sym) => sendMeasureToScope(sym, win.id)}
                   onAddSymbolsClick={() => openPickerForWindow(win)}
-                  onRemoveItem={(sym) =>
-                    updateWindow(win.id, (w) => ({
+                  onRemoveItem={async (sym) => {
+                    const nextPanel = await updateWindow(win.id, (w) => ({
                       ...w,
                       items: w.items.filter((i) => i.symbol !== sym),
-                    }))
-                  }
+                    }));
+                    if (nextPanel) {
+                      await reconcileActiveAcquisition(nextPanel);
+                    }
+                  }}
                   onToggleVisible={(sym) =>
                     updateWindow(win.id, (w) => ({
                       ...w,
