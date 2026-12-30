@@ -806,6 +806,7 @@ mod tests {
         // Valid 0x000 data frame
         let data_frame = CanFrame {
             timestamp_us: 10_000,
+            hw_timestamp_ns: None,
             bus_id: "bus_pt".into(),
             channel: 1,
             id: 0x000,
@@ -829,6 +830,7 @@ mod tests {
         // Error frame with id: 0 on the exact same bus
         let err_frame = CanFrame {
             timestamp_us: 20_000,
+            hw_timestamp_ns: None,
             bus_id: "bus_pt".into(),
             channel: 1,
             id: 0x000,

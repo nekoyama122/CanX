@@ -2349,6 +2349,7 @@ mod tests {
             if let Some(sess) = self.session_ref.read().clone() {
                 let rx_frame = CanFrame {
                     timestamp_us: 1000,
+                    hw_timestamp_ns: None,
                     bus_id: frame.bus_id.clone(),
                     channel: 1,
                     id: 0x601,
@@ -2505,6 +2506,7 @@ ASAP2_VERSION 1 71
         let raw_tq = 3125i16.to_le_bytes();
         sess.on_can_frame(&CanFrame {
             timestamp_us: 20_000,
+            hw_timestamp_ns: None,
             bus_id: "bus_live".into(),
             channel: 1,
             id: 0x601,
@@ -3053,6 +3055,7 @@ ASAP2_VERSION 1 71
         // Seed live value for sigA before live-add to ensure existing live_values are preserved
         sess.on_can_frame(&CanFrame {
             timestamp_us: 1000,
+            hw_timestamp_ns: None,
             bus_id: "bus_live".into(),
             channel: 1,
             id: 0x601,
@@ -3089,6 +3092,7 @@ ASAP2_VERSION 1 71
         // Feed DTO containing both sigA and sigB
         sess.on_can_frame(&CanFrame {
             timestamp_us: 2000,
+            hw_timestamp_ns: None,
             bus_id: "bus_live".into(),
             channel: 1,
             id: 0x601,

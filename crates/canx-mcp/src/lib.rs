@@ -87,6 +87,19 @@ pub trait McpBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async { Err("XCP MCP backend not implemented".to_string()) })
     }
+
+    // --- Real-Time Engine (`canx-rt`) MCP Interface ---
+    fn rt_get_status(&self) -> Value {
+        json!({})
+    }
+    fn rt_dispatch(
+        &self,
+        _tool_name: &str,
+        _args: Value,
+        _allow_real_hw: bool,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("RT MCP backend not implemented".to_string()) })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,6 +201,12 @@ async fn handle_mcp_rpc(
                     "name": "XCP Master Sessions",
                     "mimeType": "application/json",
                     "description": "Active XCP Master nodes, connection status, A2L/HEX info, load telemetry, HEX/ECU consistency state, and MDF4 recording status"
+                },
+                {
+                    "uri": "canx://rt/status",
+                    "name": "Real-Time Engine Status",
+                    "mimeType": "application/json",
+                    "description": "Active canx-rt OS timer thread status, CyclicTx + E2E tasks, TriggerEngine rules, TimingMonitors, Rhai nodes, and ISO-TP sessions"
                 }
             ]
         })),
@@ -198,6 +217,7 @@ async fn handle_mcp_rpc(
                 "canx://project/dbc" => backend.get_dbc_summary(None),
                 "canx://runtime/sysvars" => backend.get_sysvars_json(),
                 "canx://xcp/sessions" => backend.xcp_list_sessions(),
+                "canx://rt/status" => backend.rt_get_status(),
                 _ => return (
                     StatusCode::OK,
                     Json(JsonRpcResponse {
@@ -363,6 +383,10 @@ async fn dispatch_tool_call(
         }
         xcp_tool if xcp_tool.starts_with("xcp_") => {
             backend.xcp_dispatch(xcp_tool, args, allow_real).await
+        }
+        "rt_status" => Ok(backend.rt_get_status()),
+        rt_tool if rt_tool.starts_with("rt_") => {
+            backend.rt_dispatch(rt_tool, args, allow_real).await
         }
         _ => Err(format!("Unknown tool: {}", name)),
     };
@@ -927,6 +951,120 @@ fn mcp_tool_definitions() -> Value {
                 },
                 "required": ["node_id", "input_path"]
             }
+        },
+        {
+            "name": "rt_status",
+            "description": "Get the Phase 1-3 Real-Time Engine (canx-rt) status snapshot: OS timer thread status, CyclicTx + E2E tasks, TriggerEngine rules, Cycle/Latency TimingMonitors, Rhai nodes, and ISO-TP sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "rt_cyclic_control",
+            "description": "Control real-time CyclicTx + E2E frame transmission tasks and fault injection (protected by Safe Mode on real hardware buses).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "update", "inject_fault", "pause", "resume", "stop", "cleanup_owner"]
+                    },
+                    "task_id": { "type": "string" },
+                    "owner_id": { "type": "string", "description": "Lifecycle owner tag (defaults to 'mcp')" },
+                    "bus_id": { "type": "string" },
+                    "can_id": { "type": "integer" },
+                    "is_extended": { "type": "boolean" },
+                    "is_fd": { "type": "boolean" },
+                    "brs": { "type": "boolean" },
+                    "period_us": { "type": "integer" },
+                    "period_ms": { "type": "number" },
+                    "data": { "type": "array", "items": { "type": "integer" } },
+                    "message": { "type": "string" },
+                    "signals": { "type": "object" },
+                    "payload": { "type": "object" },
+                    "e2e": { "type": "object" },
+                    "max_count": { "type": "integer" },
+                    "fault": { "type": "object" },
+                    "id": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "rt_trigger_control",
+            "description": "Add, remove, or inspect zero-IPC real-time TriggerEngine rules (protected by Safe Mode when action transmits on a real hardware bus).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["add", "remove", "stats"] },
+                    "trigger_id": { "type": "string" },
+                    "owner_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "id": { "type": "string" },
+                    "condition": { "type": "object" },
+                    "trigger_action": { "type": "object" },
+                    "rule": { "type": "object", "description": "Optional full TriggerRuleConfig object" },
+                    "delay_us": { "type": "integer" },
+                    "delay_ms": { "type": "number" },
+                    "one_shot": { "type": "boolean" },
+                    "cooldown_us": { "type": "integer" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "rt_monitor_control",
+            "description": "Create, remove, or query hardware-timestamp CycleMonitor and LatencyMonitor instances.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["add_cycle", "add_latency", "remove", "stats"] },
+                    "monitor_id": { "type": "string" },
+                    "owner_id": { "type": "string" },
+                    "bus_id": { "type": "string" },
+                    "can_id": { "type": "integer" },
+                    "expected_period_us": { "type": "integer" },
+                    "expected_period_ms": { "type": "number" },
+                    "tolerance_pct": { "type": "number" },
+                    "req_bus_id": { "type": "string" },
+                    "req_id": { "type": "integer" },
+                    "resp_bus_id": { "type": "string" },
+                    "resp_id": { "type": "integer" },
+                    "timeout_us": { "type": "integer" },
+                    "timeout_ms": { "type": "number" },
+                    "req_byte_filter": { "type": "object" },
+                    "resp_byte_filter": { "type": "object" },
+                    "id": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "rt_isotp_transfer",
+            "description": "Send or request/response a multi-frame ISO-TP (ISO 15765-2) PDU on a Live CAN/CAN-FD bus (protected by Safe Mode on real hardware buses).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["send", "request"] },
+                    "owner_id": { "type": "string" },
+                    "bus_id": { "type": "string" },
+                    "tx_id": { "type": "integer" },
+                    "rx_id": { "type": "integer" },
+                    "data": { "type": "array", "items": { "type": "integer" } },
+                    "timeout_ms": { "type": "integer" },
+                    "is_extended": { "type": "boolean" },
+                    "is_fd": { "type": "boolean" },
+                    "brs": { "type": "boolean" },
+                    "stmin_ms": { "type": "number" },
+                    "bs": { "type": "integer" },
+                    "padding_byte": { "type": "integer" },
+                    "n_bs_timeout_ms": { "type": "integer" },
+                    "n_cr_timeout_ms": { "type": "integer" }
+                },
+                "required": ["action", "bus_id", "tx_id", "rx_id", "data"]
+            }
         }
     ])
 }
@@ -1002,6 +1140,19 @@ mod tests {
                 }
             })
         }
+        fn rt_get_status(&self) -> Value {
+            json!({ "running": true, "cyclic_tasks": [] })
+        }
+        fn rt_dispatch(&self, tool_name: &str, _args: Value, allow_real_hw: bool) -> BoxFuture<'_, Result<Value, String>> {
+            let t = tool_name.to_string();
+            Box::pin(async move {
+                if !allow_real_hw && (t == "rt_cyclic_control" || t == "rt_isotp_transfer") {
+                    Err("MCP 锁已锁定（Safe Mode）：请先解锁 MCP 锁".into())
+                } else {
+                    Ok(json!({ "ok": true, "tool": t }))
+                }
+            })
+        }
     }
 
     #[tokio::test]
@@ -1009,8 +1160,25 @@ mod tests {
         let defs = mcp_tool_definitions();
         let arr = defs.as_array().unwrap();
         assert!(arr.iter().any(|t| t["name"] == "dbc_reload"));
+        for rt_name in [
+            "rt_status",
+            "rt_cyclic_control",
+            "rt_trigger_control",
+            "rt_monitor_control",
+            "rt_isotp_transfer",
+        ] {
+            assert!(
+                arr.iter().any(|t| t["name"] == rt_name),
+                "missing MCP tool {}",
+                rt_name
+            );
+        }
 
         let backend = MockBackend { unlocked: AtomicBool::new(false) };
+
+        let rt_status_res = dispatch_tool_call(&backend, "rt_status", json!({})).await.unwrap();
+        assert!(rt_status_res.get("isError").is_none());
+        assert!(rt_status_res["content"][0]["text"].as_str().unwrap().contains("running"));
 
         let reload_res = dispatch_tool_call(&backend, "dbc_reload", json!({ "bus_id": "bus_1" })).await.unwrap();
         assert!(reload_res.get("isError").is_none());
@@ -1022,6 +1190,8 @@ mod tests {
             ("sysvar_set", json!({ "name": "Real::Cal", "value": 1 })),
             ("xcp_write_characteristic", json!({ "node_id": "x", "symbol": "s", "value": 1 })),
             ("xcp_raw_cto", json!({ "node_id": "x", "bytes": [253] })),
+            ("rt_cyclic_control", json!({ "action": "start", "bus_id": "b", "can_id": 1, "data": [1] })),
+            ("rt_isotp_transfer", json!({ "action": "send", "bus_id": "b", "tx_id": 0x7E0, "rx_id": 0x7E8, "data": [1] })),
         ] {
             let res = dispatch_tool_call(&backend, tool, args).await.unwrap();
             assert_eq!(res["isError"], json!(true), "expected isError=true for locked {}", tool);
@@ -1031,5 +1201,7 @@ mod tests {
         backend.unlocked.store(true, Ordering::Relaxed);
         let ok_res = dispatch_tool_call(&backend, "bus_send_frame", json!({ "bus_id": "b", "id": 1, "data": [1] })).await.unwrap();
         assert!(ok_res.get("isError").is_none());
+        let ok_rt = dispatch_tool_call(&backend, "rt_cyclic_control", json!({ "action": "start" })).await.unwrap();
+        assert!(ok_rt.get("isError").is_none());
     }
 }

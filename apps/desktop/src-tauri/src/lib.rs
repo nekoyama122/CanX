@@ -1,6 +1,7 @@
 mod engine;
 mod ide;
 mod pty;
+mod rt_engine;
 mod test_report;
 mod xcp_engine;
 
@@ -8,6 +9,10 @@ use canx_core::{
     CanFrame, CanxProject, MeasurementState, NodeLogEvent, ReplayStatusEvent, SysVarDef,
     SysVarValue, TopologyEdge, TopologyNode, XcpCompareMode, XcpExperimentPanelConfig,
     XcpSymbolKind, XcpSysVarBinding,
+};
+use canx_rt::{
+    CycleMonitorConfig, CyclicFault, CyclicTaskConfig, CyclicTaskUpdate, IsoTpConfig,
+    LatencyMonitorConfig, RtCleanupReport, TriggerRuleConfig,
 };
 use canx_xcp::{
     A2lSummary, CharacteristicValue, SeedKeyDllInfo, XcpLiveValue, XcpRecordingStatus,
@@ -1187,6 +1192,124 @@ async fn xcp_import_config(
         .xcp_import_config(&node_id, &input_path, mode.as_deref().unwrap_or("replace"))
 }
 
+// =========================================================================
+// Phase 1-3 Real-Time Engine (`canx-rt`) Commands (all async)
+// =========================================================================
+
+#[tauri::command]
+async fn rt_get_status(state: State<'_, AppState>) -> Result<Value, String> {
+    Ok(state.engine.rt_get_status_json())
+}
+
+#[tauri::command]
+async fn rt_start_cyclic(
+    state: State<'_, AppState>,
+    config: CyclicTaskConfig,
+) -> Result<String, String> {
+    state.engine.rt_start_cyclic(config)
+}
+
+#[tauri::command]
+async fn rt_update_cyclic(
+    state: State<'_, AppState>,
+    task_id: String,
+    update: CyclicTaskUpdate,
+) -> Result<(), String> {
+    state.engine.rt_update_cyclic(&task_id, update)
+}
+
+#[tauri::command]
+async fn rt_inject_cyclic_fault(
+    state: State<'_, AppState>,
+    task_id: String,
+    fault: CyclicFault,
+) -> Result<(), String> {
+    state.engine.rt_inject_cyclic_fault(&task_id, fault)
+}
+
+#[tauri::command]
+async fn rt_pause_cyclic(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    state.engine.rt_pause_cyclic(&task_id)
+}
+
+#[tauri::command]
+async fn rt_resume_cyclic(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    state.engine.rt_resume_cyclic(&task_id)
+}
+
+#[tauri::command]
+async fn rt_stop_cyclic(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    state.engine.rt_stop_cyclic(&task_id)
+}
+
+#[tauri::command]
+async fn rt_add_trigger(
+    state: State<'_, AppState>,
+    rule: TriggerRuleConfig,
+) -> Result<String, String> {
+    state.engine.rt_add_trigger(rule)
+}
+
+#[tauri::command]
+async fn rt_remove_trigger(state: State<'_, AppState>, trigger_id: String) -> Result<(), String> {
+    state.engine.rt_remove_trigger(&trigger_id)
+}
+
+#[tauri::command]
+async fn rt_add_cycle_monitor(
+    state: State<'_, AppState>,
+    config: CycleMonitorConfig,
+) -> Result<String, String> {
+    state.engine.rt_add_cycle_monitor(config)
+}
+
+#[tauri::command]
+async fn rt_add_latency_monitor(
+    state: State<'_, AppState>,
+    config: LatencyMonitorConfig,
+) -> Result<String, String> {
+    state.engine.rt_add_latency_monitor(config)
+}
+
+#[tauri::command]
+async fn rt_remove_monitor(state: State<'_, AppState>, monitor_id: String) -> Result<(), String> {
+    state.engine.rt_remove_monitor(&monitor_id)
+}
+
+#[tauri::command]
+async fn rt_isotp_send(
+    state: State<'_, AppState>,
+    config: IsoTpConfig,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    let eng = state.engine.clone();
+    tokio::task::spawn_blocking(move || eng.rt_isotp_send(config, data))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rt_isotp_request(
+    state: State<'_, AppState>,
+    config: IsoTpConfig,
+    data: Vec<u8>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let eng = state.engine.clone();
+    let timeout = timeout_ms.unwrap_or(2000);
+    tokio::task::spawn_blocking(move || eng.rt_isotp_request(config, data, timeout))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rt_cleanup_owner(
+    state: State<'_, AppState>,
+    owner_id: String,
+) -> Result<RtCleanupReport, String> {
+    Ok(state.engine.rt_cleanup_owner(&owner_id))
+}
+
 fn locate_repo_paths() -> (PathBuf, PathBuf) {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -1491,6 +1614,38 @@ pub fn run() {
                     }
                 }
             });
+
+            // Coalesce bursty RT engine updates (80ms trailing window) across main & RT monitor windows
+            let app_handle_rt = app.handle().clone();
+            let mut rx_rt = engine.rt_events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx_rt.recv().await {
+                        Ok(()) => {
+                            let _ = app_handle_rt.emit("rt-updated", ());
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let mut drained = false;
+                            loop {
+                                match rx_rt.try_recv() {
+                                    Ok(()) => drained = true,
+                                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                        drained = true;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if drained {
+                                let _ = app_handle_rt.emit("rt-updated", ());
+                            }
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("rt-updated broadcast lagged by {} msg(s); emitting catch-up", n);
+                            let _ = app_handle_rt.emit("rt-updated", ());
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1600,6 +1755,21 @@ pub fn run() {
             xcp_edit_panel,
             xcp_export_config,
             xcp_import_config,
+            rt_get_status,
+            rt_start_cyclic,
+            rt_update_cyclic,
+            rt_inject_cyclic_fault,
+            rt_pause_cyclic,
+            rt_resume_cyclic,
+            rt_stop_cyclic,
+            rt_add_trigger,
+            rt_remove_trigger,
+            rt_add_cycle_monitor,
+            rt_add_latency_monitor,
+            rt_remove_monitor,
+            rt_isotp_send,
+            rt_isotp_request,
+            rt_cleanup_owner,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CanX application");

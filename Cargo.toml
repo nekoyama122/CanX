@@ -8,6 +8,7 @@ members = [
     "crates/canx-pybridge",
     "crates/canx-mcp",
     "crates/canx-xcp",
+    "crates/canx-rt",
     "apps/desktop/src-tauri",
 ]
 

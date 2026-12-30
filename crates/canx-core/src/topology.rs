@@ -244,6 +244,16 @@ impl Default for TestReportConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptRuntime {
+    /// Infer from `script_path` extension (`.rhai` => Rhai, otherwise Python)
+    #[default]
+    Auto,
+    Python,
+    Rhai,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptNodeConfig {
     pub script_path: String,
@@ -251,6 +261,8 @@ pub struct ScriptNodeConfig {
     pub enabled: bool,
     #[serde(default)]
     pub auto_start: bool,
+    #[serde(default)]
+    pub runtime: ScriptRuntime,
     #[serde(default)]
     pub args: HashMap<String, String>,
     /// Unselected testcase IDs persisted per Test Module (new cases default to checked)
@@ -262,6 +274,25 @@ pub struct ScriptNodeConfig {
     /// CANoe-style report generation & customization config
     #[serde(default)]
     pub report_config: TestReportConfig,
+}
+
+impl ScriptNodeConfig {
+    pub fn effective_runtime(&self) -> ScriptRuntime {
+        match self.runtime {
+            ScriptRuntime::Auto => {
+                if self.script_path.trim().to_ascii_lowercase().ends_with(".rhai") {
+                    ScriptRuntime::Rhai
+                } else {
+                    ScriptRuntime::Python
+                }
+            }
+            explicit => explicit,
+        }
+    }
+
+    pub fn is_rhai(&self) -> bool {
+        self.effective_runtime() == ScriptRuntime::Rhai
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1253,6 +1284,7 @@ mod tests {
                         script_path: "bms.py".into(),
                         enabled: true,
                         auto_start: true,
+                        runtime: ScriptRuntime::Auto,
                         args: HashMap::new(),
                         disabled_case_ids: vec![],
                         stop_on_fail: false,
@@ -1690,6 +1722,54 @@ mod tests {
         assert!(cm_node.is_enabled());
         cm_node.set_enabled(false);
         assert!(!cm_node.is_enabled());
+    }
+
+    #[test]
+    fn test_script_runtime_serde_backward_compat_and_inference() {
+        // Legacy JSON without `runtime` defaults to ScriptRuntime::Auto
+        let legacy_py: ScriptNodeConfig = serde_json::from_value(serde_json::json!({
+            "script_path": "nodes/bms.py",
+            "enabled": true,
+            "auto_start": true
+        }))
+        .expect("legacy script config without runtime must deserialize");
+        assert_eq!(legacy_py.runtime, ScriptRuntime::Auto);
+        assert_eq!(legacy_py.effective_runtime(), ScriptRuntime::Python);
+        assert!(!legacy_py.is_rhai());
+
+        // Auto infers Rhai for .rhai extension (case-insensitive + whitespace)
+        let auto_rhai: ScriptNodeConfig = serde_json::from_value(serde_json::json!({
+            "script_path": "  nodes/rt_ecu.RHAI  "
+        }))
+        .unwrap();
+        assert_eq!(auto_rhai.runtime, ScriptRuntime::Auto);
+        assert_eq!(auto_rhai.effective_runtime(), ScriptRuntime::Rhai);
+        assert!(auto_rhai.is_rhai());
+
+        // Explicit overrides take precedence over file extension
+        let explicit_rhai: ScriptNodeConfig = serde_json::from_value(serde_json::json!({
+            "script_path": "nodes/custom.txt",
+            "runtime": "rhai"
+        }))
+        .unwrap();
+        assert_eq!(explicit_rhai.runtime, ScriptRuntime::Rhai);
+        assert_eq!(explicit_rhai.effective_runtime(), ScriptRuntime::Rhai);
+        assert!(explicit_rhai.is_rhai());
+
+        let explicit_py: ScriptNodeConfig = serde_json::from_value(serde_json::json!({
+            "script_path": "nodes/misnamed.rhai",
+            "runtime": "python"
+        }))
+        .unwrap();
+        assert_eq!(explicit_py.runtime, ScriptRuntime::Python);
+        assert_eq!(explicit_py.effective_runtime(), ScriptRuntime::Python);
+        assert!(!explicit_py.is_rhai());
+
+        // Round-trip snake_case serialization
+        let serialized = serde_json::to_value(&explicit_rhai).unwrap();
+        assert_eq!(serialized["runtime"], "rhai");
+        let round_trip: ScriptNodeConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(round_trip.runtime, ScriptRuntime::Rhai);
     }
 }
 

@@ -180,6 +180,102 @@ class CanxWorker:
         self.auto_contexts: Dict[str, Context] = {}
         self.active_runs: Dict[str, ActiveAutomationRun] = {}
         self._capture_waiters: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+        self._rt_waiters: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+        self._lifecycle_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+        self._lifecycle_task: Optional[asyncio.Task[Any]] = None
+        self._queued_run_ids: set[str] = set()
+        self._pending_run_flags: Dict[str, Dict[str, bool]] = {}
+        self._nodes_ready = asyncio.Event()
+        self._nodes_ready.set()
+        self._pending_start_nodes: int = 0
+        self._pending_rx_events: List[Tuple[str, Any]] = []
+        self._closed: bool = False
+
+    def _fail_pending_waiters(self, reason: str) -> None:
+        self._closed = True
+        for waiters in (self._rt_waiters, self._capture_waiters):
+            for fut in list(waiters.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError(reason))
+            waiters.clear()
+
+    async def send_rt_command(
+        self,
+        owner_id: str,
+        op: str,
+        params: Dict[str, Any],
+        timeout_sec: float = 10.0,
+    ) -> Dict[str, Any]:
+        if self._closed or self.writer is None or self.writer.is_closing():
+            raise RuntimeError("Python worker connection closed")
+        req_id = str(uuid.uuid4())
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+        self._rt_waiters[req_id] = fut
+        try:
+            await self.send_rpc({
+                "type": "rt_command",
+                "req_id": req_id,
+                "owner_id": owner_id,
+                "op": op,
+                "params": params,
+            })
+            return await asyncio.wait_for(fut, timeout=timeout_sec)
+        finally:
+            self._rt_waiters.pop(req_id, None)
+
+    def _compute_frame_filter(self, node_id: str) -> Tuple[List[str], List[int]]:
+        rn = self.nodes.get(node_id)
+        auto_ctxs = [
+            c
+            for c in self.auto_contexts.values()
+            if c.node_id == node_id and getattr(c, "_enabled", True)
+        ]
+
+        bus_ids: List[str] = []
+        wildcard = False
+        can_id_set: set[int] = set()
+
+        if rn is not None and rn.enabled:
+            target_buses = [b for b in rn.ctx.buses if b]
+            if target_buses:
+                if rn.ctx._frame_waiters:
+                    for b in target_buses:
+                        if b not in bus_ids:
+                            bus_ids.append(b)
+                    wildcard = True
+                elif rn.hooks["on_message"]:
+                    for b in target_buses:
+                        if b not in bus_ids:
+                            bus_ids.append(b)
+                    for _, opts in rn.hooks["on_message"]:
+                        cid = opts.get("can_id")
+                        if cid is None:
+                            wildcard = True
+                            break
+                        can_id_set.add(int(cid))
+
+        for ctx in auto_ctxs:
+            if ctx._frame_waiters:
+                for b in ctx.buses:
+                    if b and b not in bus_ids:
+                        bus_ids.append(b)
+                wildcard = True
+
+        if not bus_ids:
+            return [], []
+        if wildcard:
+            return bus_ids, []
+        return bus_ids, sorted(can_id_set)
+
+    async def update_frame_filter(self, node_id: str) -> None:
+        bus_ids, can_ids = self._compute_frame_filter(node_id)
+        await self.send_rpc({
+            "type": "update_frame_filter",
+            "node_id": node_id,
+            "bus_ids": bus_ids,
+            "can_ids": can_ids,
+        })
 
     async def request_report_capture(
         self,
@@ -188,6 +284,8 @@ class CanxWorker:
         kind: str,
         params: Dict[str, Any],
     ) -> Dict[str, Any]:
+        if self._closed or self.writer is None or self.writer.is_closing():
+            raise RuntimeError("Python worker connection closed")
         req_id = str(uuid.uuid4())
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
@@ -206,12 +304,82 @@ class CanxWorker:
             self._capture_waiters.pop(req_id, None)
 
     async def send_rpc(self, payload: Dict[str, Any]) -> None:
-        if self.writer is None:
+        if self.writer is None or self.writer.is_closing():
             return
         line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        async with self.write_lock:
-            self.writer.write(line)
-            await self.writer.drain()
+        try:
+            async with self.write_lock:
+                if self.writer is None or self.writer.is_closing():
+                    return
+                self.writer.write(line)
+                await self.writer.drain()
+        except (ConnectionError, BrokenPipeError, OSError):
+            pass
+
+    async def _lifecycle_worker(self) -> None:
+        while True:
+            msg = await self._lifecycle_queue.get()
+            if msg is None:
+                self._lifecycle_queue.task_done()
+                break
+            try:
+                await self._handle_lifecycle_message(msg)
+            except Exception:
+                await self.send_rpc({
+                    "type": "log",
+                    "node_id": "python_worker",
+                    "level": "error",
+                    "message": traceback.format_exc(),
+                })
+            finally:
+                self._lifecycle_queue.task_done()
+
+    async def _handle_lifecycle_message(self, msg: Dict[str, Any]) -> None:
+        mtype = msg.get("type")
+        if mtype == "start_nodes":
+            try:
+                await self.stop_all()
+                raw_svs = msg.get("sysvars", {})
+                self.sysvars = {k: decode_sysvar(v) for k, v in raw_svs.items()}
+                for desc in msg.get("nodes", []):
+                    await self.start_ecu_node(desc)
+            finally:
+                self._pending_start_nodes = max(0, self._pending_start_nodes - 1)
+                if self._pending_start_nodes == 0:
+                    while self._pending_rx_events:
+                        pending = list(self._pending_rx_events)
+                        self._pending_rx_events.clear()
+                        for kind, payload in pending:
+                            if kind == "frame_rx":
+                                await self.dispatch_frame(payload)
+                            elif kind == "sysvar_changed":
+                                sv_name, sv_val = payload
+                                _apply_local_sysvar(self.sysvars, sv_name, sv_val)
+                                await self.dispatch_sysvar(sv_name, sv_val)
+                    self._nodes_ready.set()
+        elif mtype == "stop_all":
+            await self.stop_all()
+        elif mtype == "port_rx":
+            await self.dispatch_port_rx(msg["node_id"], msg["port"], msg.get("value"))
+        elif mtype == "ui_action":
+            await self.dispatch_ui_action(msg["node_id"], msg["action"], msg.get("payload"))
+        elif mtype == "set_node_enabled":
+            await self.set_node_enabled(msg["node_id"], bool(msg.get("enabled", True)))
+        elif mtype == "update_node_buses":
+            await self.update_node_buses(msg["node_id"], list(msg.get("buses", [])))
+        elif mtype == "run_automation":
+            run_id = msg["run_id"]
+            node_id = msg["node_id"]
+            self._queued_run_ids.discard(run_id)
+            flags = self._pending_run_flags.pop(run_id, {})
+            ctrl = ActiveAutomationRun(run_id=run_id, node_id=node_id)
+            if flags.get("stop"):
+                ctrl.stop_requested = True
+            elif flags.get("paused"):
+                ctrl.paused = True
+                ctrl.pause_event.clear()
+            self.active_runs[run_id] = ctrl
+            ctrl.runner_task = asyncio.create_task(self.run_automation_script(msg, ctrl))
 
     async def run(self) -> None:
         self.reader, self.writer = await asyncio.open_connection(
@@ -221,35 +389,50 @@ class CanxWorker:
         )
         await self.send_rpc({"type": "ready"})
 
+        self._lifecycle_task = asyncio.create_task(self._lifecycle_worker())
         assert self.reader is not None
-        while True:
-            raw = await self.reader.readline()
-            if not raw:
-                break
-            try:
-                msg = json.loads(raw.decode("utf-8"))
-                await self.handle_message(msg)
-            except Exception:
-                await self.send_rpc({
-                    "type": "log",
-                    "node_id": "python_worker",
-                    "level": "error",
-                    "message": traceback.format_exc(),
-                })
-
-        await self.stop_all()
+        try:
+            while True:
+                raw = await self.reader.readline()
+                if not raw:
+                    break
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                    await self.handle_message(msg)
+                except Exception:
+                    await self.send_rpc({
+                        "type": "log",
+                        "node_id": "python_worker",
+                        "level": "error",
+                        "message": traceback.format_exc(),
+                    })
+        finally:
+            self._fail_pending_waiters("Python worker connection closed")
+            self._pending_start_nodes = 0
+            self._pending_rx_events.clear()
+            self._nodes_ready.set()
+            await self._lifecycle_queue.put(None)
+            if self._lifecycle_task is not None:
+                await self._lifecycle_task
+            await self.stop_all()
 
     async def handle_message(self, msg: Dict[str, Any]) -> None:
         mtype = msg.get("type")
         if mtype == "start_nodes":
-            await self.stop_all()
-            raw_svs = msg.get("sysvars", {})
-            self.sysvars = {k: decode_sysvar(v) for k, v in raw_svs.items()}
-            for desc in msg.get("nodes", []):
-                await self.start_ecu_node(desc)
-        elif mtype == "stop_all":
-            await self.stop_all()
-        elif mtype == "frame_rx":
+            self._pending_start_nodes += 1
+            self._nodes_ready.clear()
+            await self._lifecycle_queue.put(msg)
+            return
+        if mtype in (
+            "stop_all",
+            "port_rx",
+            "ui_action",
+            "set_node_enabled",
+            "update_node_buses",
+        ):
+            await self._lifecycle_queue.put(msg)
+            return
+        if mtype == "frame_rx":
             f = msg["frame"]
             rf = ReceivedFrame(
                 timestamp_us=f["timestamp_us"],
@@ -262,45 +445,59 @@ class CanxWorker:
                 data=f["data"],
                 message_name=msg.get("message_name"),
                 signals=msg.get("signals", {}),
+                hw_timestamp_ns=f.get("hw_timestamp_ns"),
             )
-            await self.dispatch_frame(rf)
+            if not self._nodes_ready.is_set():
+                if len(self._pending_rx_events) < 4096:
+                    self._pending_rx_events.append(("frame_rx", rf))
+            else:
+                await self.dispatch_frame(rf)
         elif mtype == "sysvar_changed":
             name = msg["name"]
             val = decode_sysvar(msg["value"])
             _apply_local_sysvar(self.sysvars, name, val)
-            await self.dispatch_sysvar(name, val)
+            if not self._nodes_ready.is_set():
+                if len(self._pending_rx_events) < 4096:
+                    self._pending_rx_events.append(("sysvar_changed", (name, val)))
+            else:
+                await self.dispatch_sysvar(name, val)
         elif mtype == "run_automation":
             run_id = msg["run_id"]
-            node_id = msg["node_id"]
-            ctrl = ActiveAutomationRun(run_id=run_id, node_id=node_id)
-            self.active_runs[run_id] = ctrl
-            ctrl.runner_task = asyncio.create_task(self.run_automation_script(msg, ctrl))
+            self._queued_run_ids.add(run_id)
+            await self._lifecycle_queue.put(msg)
         elif mtype == "pause_automation":
-            ctrl = self.active_runs.get(msg.get("run_id", ""))
+            run_id = msg.get("run_id", "")
+            ctrl = self.active_runs.get(run_id)
             if ctrl and not ctrl.stop_requested:
                 ctrl.paused = True
                 ctrl.pause_event.clear()
+            elif run_id in self._queued_run_ids:
+                flags = self._pending_run_flags.setdefault(run_id, {})
+                if not flags.get("stop"):
+                    flags["paused"] = True
         elif mtype == "resume_automation":
-            ctrl = self.active_runs.get(msg.get("run_id", ""))
+            run_id = msg.get("run_id", "")
+            ctrl = self.active_runs.get(run_id)
             if ctrl and not ctrl.stop_requested:
                 ctrl.paused = False
                 ctrl.pause_event.set()
+            elif run_id in self._queued_run_ids:
+                flags = self._pending_run_flags.setdefault(run_id, {})
+                if not flags.get("stop"):
+                    flags["paused"] = False
         elif mtype == "stop_automation":
-            ctrl = self.active_runs.get(msg.get("run_id", ""))
+            run_id = msg.get("run_id", "")
+            ctrl = self.active_runs.get(run_id)
             if ctrl:
                 ctrl.stop_requested = True
                 ctrl.paused = False
                 ctrl.pause_event.set()
                 if ctrl.current_case_task and not ctrl.current_case_task.done():
                     ctrl.current_case_task.cancel()
-        elif mtype == "port_rx":
-            await self.dispatch_port_rx(msg["node_id"], msg["port"], msg.get("value"))
-        elif mtype == "ui_action":
-            await self.dispatch_ui_action(msg["node_id"], msg["action"], msg.get("payload"))
-        elif mtype == "set_node_enabled":
-            await self.set_node_enabled(msg["node_id"], bool(msg.get("enabled", True)))
-        elif mtype == "update_node_buses":
-            self.update_node_buses(msg["node_id"], list(msg.get("buses", [])))
+            elif run_id in self._queued_run_ids:
+                flags = self._pending_run_flags.setdefault(run_id, {})
+                flags["stop"] = True
+                flags["paused"] = False
         elif mtype == "report_capture_response":
             req_id = msg.get("req_id", "")
             fut = self._capture_waiters.get(req_id)
@@ -309,10 +506,19 @@ class CanxWorker:
                     fut.set_result(msg.get("data") or {})
                 else:
                     fut.set_exception(RuntimeError(msg.get("error") or "Report capture failed"))
+        elif mtype == "rt_response":
+            req_id = msg.get("req_id", "")
+            fut = self._rt_waiters.get(req_id)
+            if fut and not fut.done():
+                if msg.get("ok"):
+                    fut.set_result(msg.get("data") or {})
+                else:
+                    fut.set_exception(RuntimeError(msg.get("error") or "RT command failed"))
 
     async def _activate_node(self, rn: RunningNode) -> None:
         rn.enabled = True
         rn.ctx._enabled = True
+        await self.update_frame_filter(rn.node_id)
         if not rn.started:
             for fn, _ in rn.hooks["on_start"]:
                 if not rn.enabled:
@@ -332,6 +538,7 @@ class CanxWorker:
     async def _deactivate_node(self, rn: RunningNode) -> None:
         rn.enabled = False
         rn.ctx._enabled = False
+        await self.update_frame_filter(rn.node_id)
         tasks = list(rn.tasks)
         rn.tasks.clear()
         for t in tasks:
@@ -374,7 +581,7 @@ class CanxWorker:
                 return
             await self._deactivate_node(rn)
 
-    def update_node_buses(self, node_id: str, buses: List[str]) -> None:
+    async def update_node_buses(self, node_id: str, buses: List[str]) -> None:
         clean_buses = list(buses)
         rn = self.nodes.get(node_id)
         if rn is not None:
@@ -382,10 +589,14 @@ class CanxWorker:
         for ctx in self.auto_contexts.values():
             if ctx.node_id == node_id:
                 ctx.buses = list(clean_buses)
+        await self.update_frame_filter(node_id)
 
     async def start_ecu_node(self, desc: Dict[str, Any]) -> None:
         node_id = desc["node_id"]
         script_path = desc["script_path"]
+        runtime = str(desc.get("runtime", "")).lower()
+        if runtime == "rhai" or script_path.strip().lower().endswith(".rhai"):
+            return
         buses = list(desc.get("buses", []))
         enabled = bool(desc.get("enabled", True))
         try:
@@ -416,12 +627,16 @@ class CanxWorker:
                 sysvars=self.sysvars,
                 send_rpc=self.send_rpc,
                 enabled=enabled,
+                rt_cb=self.send_rt_command,
+                filter_cb=self.update_frame_filter,
             )
             rn = RunningNode(node_id=node_id, instance=instance, ctx=ctx, enabled=enabled)
             self.nodes[node_id] = rn
 
             if enabled:
                 await self._activate_node(rn)
+            else:
+                await self.update_frame_filter(node_id)
 
         except Exception:
             await self.send_rpc({
@@ -585,8 +800,11 @@ class CanxWorker:
             suite_name=Path(script_path).stem,
             suite_start_mono=suite_start_mono,
             capture_cb=self.request_report_capture,
+            rt_cb=self.send_rt_command,
+            filter_cb=self.update_frame_filter,
         )
         self.auto_contexts[run_id] = ctx
+        await self.update_frame_filter(node_id)
 
         passed_count = 0
         failed_count = 0
@@ -901,6 +1119,7 @@ class CanxWorker:
         finally:
             self.auto_contexts.pop(run_id, None)
             self.active_runs.pop(run_id, None)
+            await self.update_frame_filter(node_id)
 
     async def stop_all(self) -> None:
         # Cancel active automation suites cleanly

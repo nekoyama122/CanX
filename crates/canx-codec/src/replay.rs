@@ -146,6 +146,7 @@ fn parse_asc_file(path: &Path, bus_id: &str) -> Result<Vec<CanFrame>, LogError> 
             };
             frames.push(CanFrame {
                 timestamp_us: rel_ts_us,
+                hw_timestamp_ns: None,
                 bus_id: bus_id.to_string(),
                 channel,
                 id: 0,
@@ -182,6 +183,7 @@ fn parse_asc_file(path: &Path, bus_id: &str) -> Result<Vec<CanFrame>, LogError> 
             }
             frames.push(CanFrame {
                 timestamp_us: rel_ts_us,
+                hw_timestamp_ns: None,
                 bus_id: bus_id.to_string(),
                 channel,
                 id,
@@ -217,6 +219,7 @@ fn parse_asc_file(path: &Path, bus_id: &str) -> Result<Vec<CanFrame>, LogError> 
 
         frames.push(CanFrame {
             timestamp_us: rel_ts_us,
+            hw_timestamp_ns: None,
             bus_id: bus_id.to_string(),
             channel,
             id,
@@ -276,6 +279,7 @@ fn parse_csv_file(path: &Path, bus_id: &str) -> Result<Vec<CanFrame>, LogError> 
 
         frames.push(CanFrame {
             timestamp_us: raw_ts_us.saturating_sub(first_ts),
+            hw_timestamp_ns: None,
             bus_id: bus_id.to_string(),
             channel,
             id,

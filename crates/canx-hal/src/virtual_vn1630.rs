@@ -107,6 +107,7 @@ impl VirtualVn1630Driver {
         chs[idx].error_count += 1;
         let err = CanFrame {
             timestamp_us,
+            hw_timestamp_ns: Some(timestamp_us.saturating_mul(1000)),
             bus_id: bus_id.to_string(),
             channel,
             id: 0x000,
@@ -269,6 +270,9 @@ impl CanDriver for VirtualVn1630Driver {
             self_rx.channel = channel;
             self_rx.direction = FrameDirection::Rx;
             self_rx.source = format!("{}:ch{}->self_ack", self.serial, channel);
+            if self_rx.hw_timestamp_ns.is_none() {
+                self_rx.hw_timestamp_ns = Some(self_rx.timestamp_us.saturating_mul(1000));
+            }
             chs[idx].rx_count += 1;
             chs[idx].bits_accum += bits;
             if chs[idx].rx_queue.len() >= MAX_VIRTUAL_RX_QUEUE {
@@ -285,6 +289,9 @@ impl CanDriver for VirtualVn1630Driver {
                 rx_frame.channel = partner;
                 rx_frame.direction = FrameDirection::Rx;
                 rx_frame.source = format!("{}:ch{}->ch{}", self.serial, channel, partner);
+                if rx_frame.hw_timestamp_ns.is_none() {
+                    rx_frame.hw_timestamp_ns = Some(rx_frame.timestamp_us.saturating_mul(1000));
+                }
                 chs[p_idx].rx_count += 1;
                 chs[p_idx].bits_accum += bits;
                 if chs[p_idx].rx_queue.len() >= MAX_VIRTUAL_RX_QUEUE {
@@ -441,5 +448,37 @@ mod tests {
 
         let st = drv.channel_stats(1).unwrap();
         assert_eq!(st.tx_count, 1);
+    }
+
+    #[test]
+    fn test_virtual_vn1630_hw_timestamp_ns_preserve_and_populate() {
+        let drv = VirtualVn1630Driver::new("VN1630-VIRT-TS");
+        drv.start_channel(1).unwrap();
+        drv.start_channel(2).unwrap();
+        drv.set_channel_mode(1, false, true).unwrap();
+        drv.set_loopback_partner(1, Some(2)).unwrap();
+
+        // 1. Frame without hw_timestamp_ns populates timestamp_us * 1000 on self-ack & loopback
+        let mut f_no_hw = CanFrame::new_data("bus_ts", 0x300, vec![1, 2], false, false, "test");
+        f_no_hw.timestamp_us = 42_000;
+        let emitted = drv.transmit(1, f_no_hw).unwrap();
+        assert_eq!(emitted.len(), 2);
+        for f in &emitted {
+            assert_eq!(f.hw_timestamp_ns, Some(42_000_000));
+        }
+
+        // 2. Frame with explicit hw_timestamp_ns preserves exact ns
+        let mut f_with_hw = CanFrame::new_data("bus_ts", 0x301, vec![3, 4], false, false, "test")
+            .with_hw_timestamp_ns(Some(98_765_432));
+        f_with_hw.timestamp_us = 42_000;
+        let emitted2 = drv.transmit(1, f_with_hw).unwrap();
+        assert_eq!(emitted2.len(), 2);
+        for f in &emitted2 {
+            assert_eq!(f.hw_timestamp_ns, Some(98_765_432));
+        }
+
+        // 3. inject_error_frame populates hw_timestamp_ns
+        let err = drv.inject_error_frame(1, "bus_ts", 55_500).unwrap();
+        assert_eq!(err.hw_timestamp_ns, Some(55_500_000));
     }
 }

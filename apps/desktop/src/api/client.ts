@@ -8,6 +8,10 @@ import type {
   ChannelRuntimeStats,
   CharacteristicValue,
   CustomRuntimeSnapshot,
+  CycleMonitorConfig,
+  CyclicFault,
+  CyclicTaskConfig,
+  CyclicTaskUpdate,
   DbcDetailResponse,
   DbcMessageSummary,
   DetectedDevice,
@@ -15,10 +19,14 @@ import type {
   FixedTraceRow,
   HardwareScanResult,
   ImportCustomModuleResult,
+  IsoTpConfig,
+  LatencyMonitorConfig,
   MeasurementState,
   NodeLogEvent,
   RecentProjectEntry,
   ReplayStatusEvent,
+  RtCleanupReport,
+  RtStatusSnapshot,
   ScopeSeriesWindow,
   SeedKeyDllInfo,
   SysVarDef,
@@ -29,6 +37,7 @@ import type {
   TopologyNode,
   TracePage,
   TraceStatRow,
+  TriggerRuleConfig,
   WorkspaceInfo,
   XcpCompareMode,
   XcpExperimentPanelConfig,
@@ -358,4 +367,36 @@ export const api = {
       "xcp_import_config",
       { nodeId, inputPath, mode }
     ),
+
+  // --- Phase 1–3 Real-Time Engine (`canx-rt`) APIs ---
+  rtGetStatus: () => invoke<RtStatusSnapshot>("rt_get_status"),
+  rtStartCyclic: (config: CyclicTaskConfig) =>
+    invoke<string>("rt_start_cyclic", { config }),
+  rtUpdateCyclic: (taskId: string, update: CyclicTaskUpdate) =>
+    invoke<void>("rt_update_cyclic", { taskId, update }),
+  rtInjectCyclicFault: (taskId: string, fault: CyclicFault) =>
+    invoke<void>("rt_inject_cyclic_fault", { taskId, fault }),
+  rtPauseCyclic: (taskId: string) => invoke<void>("rt_pause_cyclic", { taskId }),
+  rtResumeCyclic: (taskId: string) => invoke<void>("rt_resume_cyclic", { taskId }),
+  rtStopCyclic: (taskId: string) => invoke<void>("rt_stop_cyclic", { taskId }),
+  rtAddTrigger: (rule: TriggerRuleConfig) =>
+    invoke<string>("rt_add_trigger", { rule }),
+  rtRemoveTrigger: (triggerId: string) =>
+    invoke<void>("rt_remove_trigger", { triggerId }),
+  rtAddCycleMonitor: (config: CycleMonitorConfig) =>
+    invoke<string>("rt_add_cycle_monitor", { config }),
+  rtAddLatencyMonitor: (config: LatencyMonitorConfig) =>
+    invoke<string>("rt_add_latency_monitor", { config }),
+  rtRemoveMonitor: (monitorId: string) =>
+    invoke<void>("rt_remove_monitor", { monitorId }),
+  rtIsotpSend: (config: IsoTpConfig, data: number[]) =>
+    invoke<void>("rt_isotp_send", { config, data }),
+  rtIsotpRequest: (config: IsoTpConfig, data: number[], timeoutMs?: number) =>
+    invoke<number[]>("rt_isotp_request", {
+      config,
+      data,
+      timeoutMs: timeoutMs ?? null,
+    }),
+  rtCleanupOwner: (ownerId: string) =>
+    invoke<RtCleanupReport>("rt_cleanup_owner", { ownerId }),
 };

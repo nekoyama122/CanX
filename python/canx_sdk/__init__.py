@@ -84,6 +84,7 @@ class ReceivedFrame:
     data: List[int]
     message_name: Optional[str] = None
     signals: Dict[str, float] = field(default_factory=dict)
+    hw_timestamp_ns: Optional[int] = None
 
     def sig(self, name: str, default: float = 0.0) -> float:
         return self.signals.get(name, default)
@@ -243,6 +244,333 @@ class UiClient:
         })
 
 
+class RtCyclicClient:
+    """Real-time engine cyclic TX + E2E + fault-injection client (`ctx.rt.cyclic`)."""
+
+    def __init__(self, client: "RtClient"):
+        self._client = client
+
+    async def start(
+        self,
+        bus_id: str,
+        can_id: int,
+        data: Optional[Union[List[int], bytes, bytearray]] = None,
+        *,
+        message: Optional[str] = None,
+        signals: Optional[Dict[str, float]] = None,
+        period_ms: Optional[float] = None,
+        period_us: Optional[int] = None,
+        is_extended: bool = False,
+        is_fd: bool = False,
+        brs: bool = False,
+        e2e: Optional[Dict[str, Any]] = None,
+        max_count: Optional[int] = None,
+        id: Optional[str] = None,
+    ) -> str:
+        if period_us is not None:
+            resolved_period_us = max(1, int(period_us))
+        elif period_ms is not None:
+            resolved_period_us = max(1, int(round(float(period_ms) * 1000.0)))
+        else:
+            resolved_period_us = 10_000
+
+        if message is not None and signals is not None:
+            payload: Dict[str, Any] = {
+                "kind": "signals",
+                "message": str(message),
+                "signals": {str(k): float(v) for k, v in signals.items()},
+            }
+        else:
+            payload = {
+                "kind": "raw",
+                "data": [int(b) & 0xFF for b in (data or [])],
+            }
+
+        params: Dict[str, Any] = {
+            "bus_id": str(bus_id),
+            "can_id": int(can_id),
+            "is_extended": bool(is_extended),
+            "is_fd": bool(is_fd),
+            "brs": bool(brs),
+            "period_us": resolved_period_us,
+            "payload": payload,
+        }
+        if id is not None:
+            params["id"] = str(id)
+        if e2e is not None:
+            params["e2e"] = e2e
+        if max_count is not None:
+            params["max_count"] = int(max_count)
+
+        res = await self._client._call("cyclic.start", params)
+        return str(res.get("task_id") or res.get("id") or "")
+
+    async def update(
+        self,
+        task_id: str,
+        *,
+        data: Optional[Union[List[int], bytes, bytearray]] = None,
+        signals: Optional[Dict[str, float]] = None,
+        period_ms: Optional[float] = None,
+        period_us: Optional[int] = None,
+    ) -> None:
+        params: Dict[str, Any] = {"task_id": str(task_id)}
+        if data is not None:
+            params["data"] = [int(b) & 0xFF for b in data]
+        if signals is not None:
+            params["signals"] = {str(k): float(v) for k, v in signals.items()}
+        if period_us is not None:
+            params["period_us"] = max(1, int(period_us))
+        elif period_ms is not None:
+            params["period_us"] = max(1, int(round(float(period_ms) * 1000.0)))
+        await self._client._call("cyclic.update", params)
+
+    async def inject_fault(
+        self,
+        task_id: str,
+        kind: str = "none",
+        *,
+        count: Optional[int] = None,
+        xor_mask: Optional[int] = None,
+        delta: Optional[int] = None,
+    ) -> None:
+        fault: Dict[str, Any] = {"kind": str(kind)}
+        if count is not None:
+            fault["count"] = int(count)
+        if xor_mask is not None:
+            fault["xor_mask"] = int(xor_mask) & 0xFF
+        if delta is not None:
+            fault["delta"] = int(delta)
+        await self._client._call("cyclic.inject_fault", {"task_id": str(task_id), "fault": fault})
+
+    async def pause(self, task_id: str) -> None:
+        await self._client._call("cyclic.pause", {"task_id": str(task_id)})
+
+    async def resume(self, task_id: str) -> None:
+        await self._client._call("cyclic.resume", {"task_id": str(task_id)})
+
+    async def stop(self, task_id: str) -> None:
+        await self._client._call("cyclic.stop", {"task_id": str(task_id)})
+
+
+class RtTriggerClient:
+    """Real-time zero-IPC TriggerEngine client (`ctx.rt.trigger`)."""
+
+    def __init__(self, client: "RtClient"):
+        self._client = client
+
+    async def add(
+        self,
+        condition: Dict[str, Any],
+        action: Dict[str, Any],
+        *,
+        delay_us: int = 0,
+        delay_ms: Optional[float] = None,
+        one_shot: bool = False,
+        cooldown_us: int = 0,
+        enabled: bool = True,
+        name: Optional[str] = None,
+        id: Optional[str] = None,
+    ) -> str:
+        resolved_delay_us = int(round(float(delay_ms) * 1000.0)) if delay_ms is not None else int(delay_us)
+        params: Dict[str, Any] = {
+            "condition": condition,
+            "action": action,
+            "delay_us": max(0, resolved_delay_us),
+            "one_shot": bool(one_shot),
+            "cooldown_us": max(0, int(cooldown_us)),
+            "enabled": bool(enabled),
+        }
+        if id is not None:
+            params["id"] = str(id)
+        if name is not None:
+            params["name"] = str(name)
+        res = await self._client._call("trigger.add", params)
+        return str(res.get("trigger_id") or res.get("id") or "")
+
+    async def stats(self, trigger_id: str) -> Dict[str, Any]:
+        return await self._client._call("trigger.stats", {"trigger_id": str(trigger_id)})
+
+    async def remove(self, trigger_id: str) -> None:
+        await self._client._call("trigger.remove", {"trigger_id": str(trigger_id)})
+
+
+class RtMonitorClient:
+    """Real-time hardware-timestamp TimingMonitor client (`ctx.rt.monitor`)."""
+
+    def __init__(self, client: "RtClient"):
+        self._client = client
+
+    async def cycle(
+        self,
+        bus_id: str,
+        can_id: int,
+        expected_period_ms: Optional[float] = None,
+        *,
+        expected_period_us: Optional[int] = None,
+        tolerance_pct: float = 10.0,
+        id: Optional[str] = None,
+    ) -> str:
+        if expected_period_us is not None:
+            resolved_period_us = max(1, int(expected_period_us))
+        elif expected_period_ms is not None:
+            resolved_period_us = max(1, int(round(float(expected_period_ms) * 1000.0)))
+        else:
+            resolved_period_us = 10_000
+        params: Dict[str, Any] = {
+            "bus_id": str(bus_id),
+            "can_id": int(can_id),
+            "expected_period_us": resolved_period_us,
+            "tolerance_pct": float(tolerance_pct),
+        }
+        if id is not None:
+            params["id"] = str(id)
+        res = await self._client._call("monitor.cycle", params)
+        return str(res.get("monitor_id") or res.get("id") or "")
+
+    async def cycle_stats(self, monitor_id: str) -> Dict[str, Any]:
+        return await self._client._call("monitor.cycle_stats", {"monitor_id": str(monitor_id)})
+
+    async def latency(
+        self,
+        req_bus_id: str,
+        req_id: int,
+        resp_bus_id: str,
+        resp_id: int,
+        *,
+        timeout_ms: float = 1000.0,
+        timeout_us: Optional[int] = None,
+        req_byte_filter: Optional[Dict[str, Any]] = None,
+        resp_byte_filter: Optional[Dict[str, Any]] = None,
+        id: Optional[str] = None,
+    ) -> str:
+        resolved_timeout_us = (
+            max(1, int(timeout_us))
+            if timeout_us is not None
+            else max(1, int(round(float(timeout_ms) * 1000.0)))
+        )
+        params: Dict[str, Any] = {
+            "req_bus_id": str(req_bus_id),
+            "req_id": int(req_id),
+            "resp_bus_id": str(resp_bus_id),
+            "resp_id": int(resp_id),
+            "timeout_us": resolved_timeout_us,
+        }
+        if req_byte_filter is not None:
+            params["req_byte_filter"] = req_byte_filter
+        if resp_byte_filter is not None:
+            params["resp_byte_filter"] = resp_byte_filter
+        if id is not None:
+            params["id"] = str(id)
+        res = await self._client._call("monitor.latency", params)
+        return str(res.get("monitor_id") or res.get("id") or "")
+
+    async def latency_stats(self, monitor_id: str) -> Dict[str, Any]:
+        return await self._client._call("monitor.latency_stats", {"monitor_id": str(monitor_id)})
+
+    async def remove(self, monitor_id: str) -> None:
+        await self._client._call("monitor.remove", {"monitor_id": str(monitor_id)})
+
+
+class RtIsoTpClient:
+    """Real-time ISO 15765-2 (ISO-TP) transport client (`ctx.rt.isotp`)."""
+
+    def __init__(self, client: "RtClient"):
+        self._client = client
+
+    async def send(
+        self,
+        bus_id: str,
+        tx_id: int,
+        rx_id: int,
+        data: Union[bytes, bytearray, Sequence[int]],
+        *,
+        is_extended: bool = False,
+        is_fd: bool = False,
+        brs: bool = False,
+        stmin_ms: float = 0.0,
+        bs: int = 0,
+        padding_byte: Optional[int] = 0xAA,
+        n_bs_timeout_ms: int = 1000,
+        n_cr_timeout_ms: int = 1000,
+    ) -> None:
+        params: Dict[str, Any] = {
+            "bus_id": str(bus_id),
+            "tx_id": int(tx_id),
+            "rx_id": int(rx_id),
+            "data": [int(b) & 0xFF for b in data],
+            "is_extended": bool(is_extended),
+            "is_fd": bool(is_fd),
+            "brs": bool(brs),
+            "stmin_ms": float(stmin_ms),
+            "bs": int(bs),
+            "padding_byte": (int(padding_byte) & 0xFF) if padding_byte is not None else None,
+            "n_bs_timeout_ms": int(n_bs_timeout_ms),
+            "n_cr_timeout_ms": int(n_cr_timeout_ms),
+        }
+        await self._client._call("isotp.send", params)
+
+    async def request(
+        self,
+        bus_id: str,
+        tx_id: int,
+        rx_id: int,
+        data: Union[bytes, bytearray, Sequence[int]],
+        *,
+        timeout_ms: float = 2000.0,
+        is_extended: bool = False,
+        is_fd: bool = False,
+        brs: bool = False,
+        stmin_ms: float = 0.0,
+        bs: int = 0,
+        padding_byte: Optional[int] = 0xAA,
+        n_bs_timeout_ms: int = 1000,
+        n_cr_timeout_ms: int = 1000,
+    ) -> bytes:
+        params: Dict[str, Any] = {
+            "bus_id": str(bus_id),
+            "tx_id": int(tx_id),
+            "rx_id": int(rx_id),
+            "data": [int(b) & 0xFF for b in data],
+            "timeout_ms": max(1, int(round(float(timeout_ms)))),
+            "is_extended": bool(is_extended),
+            "is_fd": bool(is_fd),
+            "brs": bool(brs),
+            "stmin_ms": float(stmin_ms),
+            "bs": int(bs),
+            "padding_byte": (int(padding_byte) & 0xFF) if padding_byte is not None else None,
+            "n_bs_timeout_ms": int(n_bs_timeout_ms),
+            "n_cr_timeout_ms": int(n_cr_timeout_ms),
+        }
+        res = await self._client._call("isotp.request", params)
+        payload = res.get("payload", [])
+        if isinstance(payload, (bytes, bytearray)):
+            return bytes(payload)
+        return bytes(int(b) & 0xFF for b in payload)
+
+
+class RtClient:
+    """Real-time engine facade (`ctx.rt`) bound to an owner lifecycle (`node:<id>` or `auto:<run_id>`)."""
+
+    def __init__(
+        self,
+        owner_id: str,
+        rt_cb: Optional[Callable[[str, str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+    ):
+        self.owner_id = owner_id
+        self._rt_cb = rt_cb
+        self.cyclic = RtCyclicClient(self)
+        self.trigger = RtTriggerClient(self)
+        self.monitor = RtMonitorClient(self)
+        self.isotp = RtIsoTpClient(self)
+
+    async def _call(self, op: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if self._rt_cb is None:
+            raise RuntimeError("Real-time engine client (ctx.rt) is not available in this execution context")
+        res = await self._rt_cb(self.owner_id, op, params or {})
+        return res if isinstance(res, dict) else {}
+
+
 class Context:
     """Execution context injected into every ECU node, Custom module, and Automation script."""
 
@@ -254,6 +582,8 @@ class Context:
         send_rpc: Callable[[Dict[str, Any]], Awaitable[None]],
         sysvar_groups: Optional[Dict[str, str]] = None,
         enabled: bool = True,
+        rt_cb: Optional[Callable[[str, str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        filter_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ):
         self.node_id = node_id
         self.buses = list(buses)
@@ -262,10 +592,13 @@ class Context:
         self._sysvar_groups = sysvar_groups if sysvar_groups is not None else {}
         self._port_values: Dict[str, Any] = {}
         self._send_rpc = send_rpc
+        self._rt_cb = rt_cb
+        self._filter_cb = filter_cb
         self.sysvar = SysVarClient(self)
         self.log = LoggerClient(self)
         self.port = PortClient(self)
         self.ui = UiClient(self)
+        self.rt = RtClient(f"node:{node_id}", rt_cb)
         self._frame_waiters: List[Tuple[Callable[[ReceivedFrame], Tuple[bool, Any]], asyncio.Future[Any]]] = []
 
     def bus(self, bus_id: Optional[str] = None) -> BusHandle:
@@ -331,6 +664,8 @@ class Context:
 
         entry = (_matcher, fut)
         self._frame_waiters.append(entry)
+        if self._filter_cb is not None:
+            await self._filter_cb(self.node_id)
         try:
             return await asyncio.wait_for(fut, timeout=timeout_sec)
         except asyncio.TimeoutError:
@@ -338,6 +673,11 @@ class Context:
         finally:
             if entry in self._frame_waiters:
                 self._frame_waiters.remove(entry)
+            if self._filter_cb is not None:
+                try:
+                    await asyncio.shield(self._filter_cb(self.node_id))
+                except (asyncio.CancelledError, Exception):
+                    pass
 
 
 # --- CANoe-style Test Suite & TestContext API ---
@@ -751,8 +1091,18 @@ class TestContext(Context):
         suite_start_mono: Optional[float] = None,
         sysvar_groups: Optional[Dict[str, str]] = None,
         capture_cb: Optional[Callable[[str, str, str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        rt_cb: Optional[Callable[[str, str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        filter_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ):
-        super().__init__(node_id, buses, sysvars, send_rpc, sysvar_groups=sysvar_groups)
+        super().__init__(
+            node_id,
+            buses,
+            sysvars,
+            send_rpc,
+            sysvar_groups=sysvar_groups,
+            rt_cb=rt_cb,
+            filter_cb=filter_cb,
+        )
         self.run_id = run_id
         self.suite_name = suite_name
         self.case_id = case_id
@@ -766,6 +1116,8 @@ class TestContext(Context):
         self._capture_cb = capture_cb
         self.log = _TestLoggerClient(self)
         self.report = ReportClient(self)
+        owner_id = f"auto:{run_id}" if run_id else f"node:{node_id}"
+        self.rt = RtClient(owner_id, rt_cb)
 
     def _set_active_case(self, case_id: str, case_name: str) -> None:
         self.case_id = case_id
@@ -928,6 +1280,193 @@ class TestContext(Context):
         detail = f"actual={actual}, range=[{low}, {high}]"
         label = message or f"Expected value in [{low}, {high}], got {actual}"
         return self.expect(ok, label, detail=detail, fatal=fatal, ident=ident)
+
+    async def assert_cycle_timing(
+        self,
+        monitor_id: str,
+        *,
+        max_jitter_ms: Optional[float] = None,
+        max_violations: int = 0,
+        min_samples: int = 1,
+        max_dropped: Optional[int] = None,
+        message: str = "",
+        fatal: bool = True,
+        ident: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Verify CycleMonitor timing metrics, record a CANoe check table, and assert verdict."""
+        stats = await self.rt.monitor.cycle_stats(monitor_id)
+        sample_count = int(stats.get("sample_count", 0))
+        delta_count = int(stats.get("delta_count", 0))
+        jitter_ms = float(stats.get("jitter_us", 0.0)) / 1000.0
+        avg_ms = float(stats.get("avg_us", 0.0)) / 1000.0
+        expected_ms = float(stats.get("expected_period_us", 0)) / 1000.0
+        min_ms = (float(stats["min_us"]) / 1000.0) if stats.get("min_us") is not None else None
+        max_ms = (float(stats["max_us"]) / 1000.0) if stats.get("max_us") is not None else None
+        violations = int(stats.get("violations", 0))
+        dropped_est = int(stats.get("dropped_est", 0))
+
+        rows: List[Dict[str, Any]] = []
+        all_ok = True
+
+        samples_ok = sample_count >= int(min_samples)
+        all_ok = all_ok and samples_ok
+        rows.append({
+            "name": "Sample Count",
+            "expected": f">= {int(min_samples)}",
+            "actual": str(sample_count),
+            "unit": "frames",
+            "verdict": "pass" if samples_ok else "fail",
+        })
+
+        need_deltas = (max_jitter_ms is not None) or (max_violations is not None)
+        if need_deltas:
+            delta_ok = delta_count >= 1
+            all_ok = all_ok and delta_ok
+            rows.append({
+                "name": "Interval Delta Count",
+                "expected": ">= 1",
+                "actual": str(delta_count),
+                "unit": "intervals",
+                "verdict": "pass" if delta_ok else "fail",
+            })
+
+        if max_jitter_ms is not None:
+            jitter_ok = delta_count >= 1 and jitter_ms <= float(max_jitter_ms)
+            all_ok = all_ok and jitter_ok
+            rows.append({
+                "name": "Max Jitter",
+                "expected": f"<= {float(max_jitter_ms):.3f}",
+                "actual": f"{jitter_ms:.3f}",
+                "unit": "ms",
+                "verdict": "pass" if jitter_ok else "fail",
+            })
+
+        if max_violations is not None:
+            viol_ok = delta_count >= 1 and violations <= int(max_violations)
+            all_ok = all_ok and viol_ok
+            rows.append({
+                "name": "Timing Violations",
+                "expected": f"<= {int(max_violations)}",
+                "actual": str(violations),
+                "unit": "count",
+                "verdict": "pass" if viol_ok else "fail",
+            })
+
+        if max_dropped is not None:
+            drop_ok = dropped_est <= int(max_dropped)
+            all_ok = all_ok and drop_ok
+            rows.append({
+                "name": "Estimated Dropped",
+                "expected": f"<= {int(max_dropped)}",
+                "actual": str(dropped_est),
+                "unit": "frames",
+                "verdict": "pass" if drop_ok else "fail",
+            })
+
+        table_title = message or f"Cycle Timing Check ({monitor_id})"
+        self.report.add_check_table(table_title, rows, ident=ident)
+
+        min_str = f"{min_ms:.3f}" if min_ms is not None else "n/a"
+        max_str = f"{max_ms:.3f}" if max_ms is not None else "n/a"
+        detail = (
+            f"samples={sample_count}, deltas={delta_count}, expected={expected_ms:.3f}ms, "
+            f"min={min_str}ms, avg={avg_ms:.3f}ms, max={max_str}ms, "
+            f"jitter={jitter_ms:.3f}ms, violations={violations}, dropped_est={dropped_est}"
+        )
+        self.expect(all_ok, table_title, detail=detail, fatal=fatal, ident=ident)
+        return stats
+
+    async def assert_latency(
+        self,
+        monitor_id: str,
+        *,
+        max_p99_ms: Optional[float] = None,
+        max_avg_ms: Optional[float] = None,
+        max_max_ms: Optional[float] = None,
+        max_timeouts: int = 0,
+        min_samples: int = 1,
+        message: str = "",
+        fatal: bool = True,
+        ident: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Verify LatencyMonitor RTT metrics, record a CANoe check table, and assert verdict."""
+        stats = await self.rt.monitor.latency_stats(monitor_id)
+        sample_count = int(stats.get("sample_count", 0))
+        timeouts = int(stats.get("timeouts", 0))
+        avg_ms = float(stats.get("avg_us", 0.0)) / 1000.0
+        min_ms = (float(stats["min_us"]) / 1000.0) if stats.get("min_us") is not None else None
+        max_ms = (float(stats["max_us"]) / 1000.0) if stats.get("max_us") is not None else None
+        p99_ms = (float(stats["p99_us"]) / 1000.0) if stats.get("p99_us") is not None else None
+
+        rows: List[Dict[str, Any]] = []
+        all_ok = True
+
+        samples_ok = sample_count >= int(min_samples)
+        all_ok = all_ok and samples_ok
+        rows.append({
+            "name": "Sample Count",
+            "expected": f">= {int(min_samples)}",
+            "actual": str(sample_count),
+            "unit": "pairs",
+            "verdict": "pass" if samples_ok else "fail",
+        })
+
+        if max_p99_ms is not None:
+            p99_ok = sample_count >= 1 and p99_ms is not None and p99_ms <= float(max_p99_ms)
+            all_ok = all_ok and p99_ok
+            rows.append({
+                "name": "P99 Latency",
+                "expected": f"<= {float(max_p99_ms):.3f}",
+                "actual": f"{p99_ms:.3f}" if p99_ms is not None else "n/a",
+                "unit": "ms",
+                "verdict": "pass" if p99_ok else "fail",
+            })
+
+        if max_avg_ms is not None:
+            avg_ok = sample_count >= 1 and avg_ms <= float(max_avg_ms)
+            all_ok = all_ok and avg_ok
+            rows.append({
+                "name": "Avg Latency",
+                "expected": f"<= {float(max_avg_ms):.3f}",
+                "actual": f"{avg_ms:.3f}" if sample_count >= 1 else "n/a",
+                "unit": "ms",
+                "verdict": "pass" if avg_ok else "fail",
+            })
+
+        if max_max_ms is not None:
+            max_ok = sample_count >= 1 and max_ms is not None and max_ms <= float(max_max_ms)
+            all_ok = all_ok and max_ok
+            rows.append({
+                "name": "Max Latency",
+                "expected": f"<= {float(max_max_ms):.3f}",
+                "actual": f"{max_ms:.3f}" if max_ms is not None else "n/a",
+                "unit": "ms",
+                "verdict": "pass" if max_ok else "fail",
+            })
+
+        if max_timeouts is not None:
+            to_ok = timeouts <= int(max_timeouts)
+            all_ok = all_ok and to_ok
+            rows.append({
+                "name": "Timeouts",
+                "expected": f"<= {int(max_timeouts)}",
+                "actual": str(timeouts),
+                "unit": "count",
+                "verdict": "pass" if to_ok else "fail",
+            })
+
+        table_title = message or f"Latency Check ({monitor_id})"
+        self.report.add_check_table(table_title, rows, ident=ident)
+
+        min_str = f"{min_ms:.3f}" if min_ms is not None else "n/a"
+        max_str = f"{max_ms:.3f}" if max_ms is not None else "n/a"
+        p99_str = f"{p99_ms:.3f}" if p99_ms is not None else "n/a"
+        detail = (
+            f"samples={sample_count}, min={min_str}ms, avg={avg_ms:.3f}ms, "
+            f"p99={p99_str}ms, max={max_str}ms, timeouts={timeouts}"
+        )
+        self.expect(all_ok, table_title, detail=detail, fatal=fatal, ident=ident)
+        return stats
 
 
 def _slugify(text: str) -> str:

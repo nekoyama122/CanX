@@ -621,12 +621,18 @@ const CanxModuleNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
           badge: topo.config.mapping.is_virtual ? "Virtual" : "Real HW",
           badgeCls: topo.config.mapping.is_virtual ? "pill-blue" : "pill-green",
         };
-      case "ecu_node":
+      case "ecu_node": {
+        const rt = topo.config.runtime;
+        const isRhai =
+          rt === "rhai" ||
+          (rt !== "python" && topo.config.script_path.trim().toLowerCase().endsWith(".rhai"));
         return {
-          icon: <Cpu size={14} color="#7c3aed" />,
+          icon: <Cpu size={14} color={isRhai ? "#167936" : "#7c3aed"} />,
           badge: "ECU",
           badgeCls: "pill-purple",
+          isRhai,
         };
+      }
       case "automation_script":
         return {
           icon: <FlaskConical size={14} color="#d93025" />,
@@ -685,6 +691,11 @@ const CanxModuleNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
           {!isEnabled && <span className="pill pill-disabled">已停用</span>}
+          {meta.isRhai && (
+            <span className="pill pill-green" title="Rhai 无 GC 实时引擎节点">
+              RT
+            </span>
+          )}
           <span className={`pill ${meta.badgeCls}`}>{meta.badge}</span>
         </div>
       </div>

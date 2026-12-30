@@ -12,6 +12,9 @@ pub enum FrameDirection {
 pub struct CanFrame {
     /// Timestamp in microseconds since measurement start (or log start for Replay)
     pub timestamp_us: u64,
+    /// Raw hardware timestamp in nanoseconds (when provided by hardware/virtual driver)
+    #[serde(default)]
+    pub hw_timestamp_ns: Option<u64>,
     /// Logical CAN bus node ID in topology
     pub bus_id: String,
     /// Hardware channel index (1-based, e.g., 1..=4 for VN1630, 0 for virtual/internal)
@@ -88,6 +91,7 @@ impl CanFrame {
         };
         Self {
             timestamp_us: 0,
+            hw_timestamp_ns: None,
             bus_id: bus_id.into(),
             channel: 1,
             id,
@@ -117,6 +121,11 @@ impl CanFrame {
 
     pub fn with_brs(mut self, brs: bool) -> Self {
         self.brs = brs;
+        self
+    }
+
+    pub fn with_hw_timestamp_ns(mut self, ns: Option<u64>) -> Self {
+        self.hw_timestamp_ns = ns;
         self
     }
 
@@ -195,5 +204,30 @@ mod tests {
         assert!(!cc.is_fd);
         assert!(!cc.brs);
         assert_eq!(cc.dlc, 2);
+        assert_eq!(cc.hw_timestamp_ns, None);
+
+        let with_ts = cc.clone().with_hw_timestamp_ns(Some(123_456_789));
+        assert_eq!(with_ts.hw_timestamp_ns, Some(123_456_789));
+        assert_eq!(with_ts.with_hw_timestamp_ns(None).hw_timestamp_ns, None);
+
+        // Backward compatibility: JSON without hw_timestamp_ns deserializes with None
+        let legacy_json = serde_json::json!({
+            "timestamp_us": 1000,
+            "bus_id": "bus",
+            "channel": 1,
+            "id": 0x100,
+            "is_extended": false,
+            "is_fd": false,
+            "brs": false,
+            "esi": false,
+            "is_rtr": false,
+            "is_error": false,
+            "dlc": 1,
+            "data": [1],
+            "direction": "tx",
+            "source": "test"
+        });
+        let parsed: CanFrame = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.hw_timestamp_ns, None);
     }
 }

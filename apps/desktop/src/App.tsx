@@ -55,6 +55,9 @@ const LogReplayPanel = lazy(() =>
 const LogsPanel = lazy(() =>
   import("./components/panels/LogsPanel").then((m) => ({ default: m.LogsPanel }))
 );
+const RtMonitorPanel = lazy(() =>
+  import("./components/panels/RtMonitorPanel").then((m) => ({ default: m.RtMonitorPanel }))
+);
 const ScopePanel = lazy(() =>
   import("./components/panels/ScopePanel").then((m) => ({ default: m.ScopePanel }))
 );
@@ -105,6 +108,8 @@ export const App: React.FC = () => {
   const toggleMeasurement = useCanxStore((s) => s.toggleMeasurement);
   const terminalDock = useCanxStore((s) => s.terminalDock);
   const setTerminalDock = useCanxStore((s) => s.setTerminalDock);
+  const rtDrawerOpen = useCanxStore((s) => s.rtDrawerOpen);
+  const setRtDrawerOpen = useCanxStore((s) => s.setRtDrawerOpen);
   const openSysVarsWindow = useCanxStore((s) => s.openSysVarsWindow);
   const openLogsWindow = useCanxStore((s) => s.openLogsWindow);
   const upsertNode = useCanxStore((s) => s.upsertNode);
@@ -123,6 +128,7 @@ export const App: React.FC = () => {
   const [showImportCustomDialog, setShowImportCustomDialog] = useState(false);
   const [termWidth, setTermWidth] = useState(400);
   const [termHeight, setTermHeight] = useState(260);
+  const [rtDrawerHeight, setRtDrawerHeight] = useState(290);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -237,6 +243,7 @@ export const App: React.FC = () => {
           {windowMode === "sysvar" && <SysVarPanel />}
           {windowMode === "logs" && <LogsPanel />}
           {windowMode === "terminal" && <TerminalPanel standalone />}
+          {windowMode === "rt_monitor" && <RtMonitorPanel standalone />}
         </Suspense>
 
         <div className="toast-stack toast-stack-standalone">
@@ -267,7 +274,11 @@ export const App: React.FC = () => {
   }
 
   // --- Main Workbench Window (Minimalist Antigravity Style) ---
-  const addModule = (kind: TopologyNode["kind"], busMode: "live" | "replay" = "live") => {
+  const addModule = (
+    kind: TopologyNode["kind"],
+    busMode: "live" | "replay" = "live",
+    ecuRuntime: "python" | "rhai" = "python"
+  ) => {
     setAddMenuOpen(false);
     const id = `${kind}_${Date.now().toString().slice(-4)}`;
     const pos = { x: 180 + Math.random() * 240, y: 120 + Math.random() * 200 };
@@ -322,10 +333,23 @@ export const App: React.FC = () => {
       case "ecu_node":
         node = {
           id,
-          name: "New_ECU",
+          name: ecuRuntime === "rhai" ? "New_RT_ECU" : "New_ECU",
           position: pos,
           kind: "ecu_node",
-          config: { script_path: `nodes/${id}.py`, enabled: true, auto_start: true },
+          config:
+            ecuRuntime === "rhai"
+              ? {
+                  script_path: `nodes/${id}.rhai`,
+                  enabled: true,
+                  auto_start: true,
+                  runtime: "rhai",
+                }
+              : {
+                  script_path: `nodes/${id}.py`,
+                  enabled: true,
+                  auto_start: true,
+                  runtime: "python",
+                },
         };
         break;
       case "automation_script":
@@ -708,8 +732,11 @@ export const App: React.FC = () => {
                   <Disc3 size={14} color="#d97706" /> Log Replay 日志回放源
                 </button>
                 <div style={{ height: 1, background: "var(--border)", margin: "4px 6px" }} />
-                <button className="dropdown-item" onClick={() => addModule("ecu_node")}>
+                <button className="dropdown-item" onClick={() => addModule("ecu_node", "live", "python")}>
                   <Cpu size={14} color="#7c3aed" /> ECU 网络节点（Python）
+                </button>
+                <button className="dropdown-item" onClick={() => addModule("ecu_node", "live", "rhai")}>
+                  <Cpu size={14} color="#167936" /> ECU 实时节点（Rhai 无 GC）
                 </button>
                 <button className="dropdown-item" onClick={() => addModule("automation_script")}>
                   <FlaskConical size={14} color="#d93025" /> 自动化测试脚本（Python）
@@ -744,6 +771,13 @@ export const App: React.FC = () => {
 
         {/* Right Utility Actions (Independent Windows + Terminal Toggle + IDE + MCP) */}
         <div className="toolbar-group">
+          <button
+            className={`btn btn-sm ${rtDrawerOpen ? "btn-primary" : ""}`}
+            onClick={() => setRtDrawerOpen(!rtDrawerOpen)}
+            title="展开/收起 Phase 1–3 RT 实时引擎监控面板"
+          >
+            <Gauge size={13} color={rtDrawerOpen ? "#ffffff" : "#167936"} /> RT 监控
+          </button>
           <button className="btn btn-sm" onClick={openSysVarsWindow}>
             <Variable size={13} color="#1a73e8" /> 系统变量
           </button>
@@ -791,9 +825,39 @@ export const App: React.FC = () => {
         }`}
       >
         <div className="canvas-pane">
-          <Suspense fallback={<div className="panel-empty">正在加载拓扑画布...</div>}>
-            <TopologyCanvas />
-          </Suspense>
+          <div className="canvas-stage">
+            <Suspense fallback={<div className="panel-empty">正在加载拓扑画布...</div>}>
+              <TopologyCanvas />
+            </Suspense>
+          </div>
+          {rtDrawerOpen && (
+            <>
+              <div
+                className="resizer-h"
+                onMouseDown={(e) => {
+                  const startY = e.clientY;
+                  const startH = rtDrawerHeight;
+                  const onMove = (ev: MouseEvent) => {
+                    const delta = startY - ev.clientY;
+                    setRtDrawerHeight(
+                      Math.max(180, Math.min(window.innerHeight - 220, startH + delta))
+                    );
+                  };
+                  const onUp = () => {
+                    window.removeEventListener("mousemove", onMove);
+                    window.removeEventListener("mouseup", onUp);
+                  };
+                  window.addEventListener("mousemove", onMove);
+                  window.addEventListener("mouseup", onUp);
+                }}
+              />
+              <section className="rt-drawer-pane" style={{ height: rtDrawerHeight }}>
+                <Suspense fallback={<div className="panel-empty">正在加载 RT 实时监控...</div>}>
+                  <RtMonitorPanel onClose={() => setRtDrawerOpen(false)} />
+                </Suspense>
+              </section>
+            </>
+          )}
         </div>
 
         <div

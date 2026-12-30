@@ -22,7 +22,20 @@ pub fn open_script_in_ide(
         if let Some(parent) = full_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let template = "# CanX Python Script\nfrom canx_sdk import Context, EcuNode, on_start\n";
+        let is_rhai = full_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("rhai"))
+            .unwrap_or(false);
+        let template = if is_rhai {
+            let node_name = full_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("ecu_rt_node");
+            crate::rt_engine::default_ecu_node_rhai(node_name)
+        } else {
+            "# CanX Python Script\nfrom canx_sdk import Context, EcuNode, on_start\n".to_string()
+        };
         let _ = std::fs::write(&full_path, template);
     }
 

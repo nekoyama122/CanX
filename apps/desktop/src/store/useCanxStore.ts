@@ -11,6 +11,7 @@ import type {
   NodeLogEvent,
   RecentProjectEntry,
   ReplayStatusEvent,
+  RtStatusSnapshot,
   SysVarDef,
   TopologyEdge,
   TopologyNode,
@@ -37,10 +38,13 @@ interface CanxStore {
   selectedNodeIds: string[];
   selectedNodeId: string | null;
   terminalDock: TerminalDockPosition;
+  rtDrawerOpen: boolean;
 
   devices: DetectedDevice[];
   hardwareDiagnostics: VectorXlDiagnostics | null;
   virtualStats: ChannelRuntimeStats[];
+  rtStatus: RtStatusSnapshot | null;
+  rtRevision: number;
   sysvars: SysVarDef[];
   sysvarRevision: number;
   replays: ReplayStatusEvent[];
@@ -53,6 +57,7 @@ interface CanxStore {
   setVxlapiDllPath: (path: string | null) => Promise<HardwareScanResult | null>;
   refreshWorkspace: () => Promise<void>;
   refreshRuntime: () => Promise<void>;
+  refreshRtStatus: () => Promise<void>;
   refreshWindowData: (windowMode: string | null) => Promise<void>;
   createProject: (parentDir: string, name: string, description: string, template: string) => Promise<boolean>;
   openProject: (path: string) => Promise<boolean>;
@@ -61,6 +66,7 @@ interface CanxStore {
   selectNode: (nodeId: string | null) => void;
   selectNodes: (nodeIds: string[]) => void;
   setTerminalDock: (pos: TerminalDockPosition) => void;
+  setRtDrawerOpen: (open: boolean) => void;
 
   openNodeWindow: (node: TopologyNode) => Promise<void>;
   openXcpExperimentWindow: (node: TopologyNode) => Promise<void>;
@@ -75,6 +81,7 @@ interface CanxStore {
   openSysVarsWindow: () => Promise<void>;
   openLogsWindow: () => Promise<void>;
   openTerminalWindow: () => Promise<void>;
+  openRtMonitorWindow: () => Promise<void>;
 
   toggleMeasurement: () => Promise<void>;
   upsertNode: (node: TopologyNode) => Promise<void>;
@@ -118,10 +125,13 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
   selectedNodeIds: [],
   selectedNodeId: null,
   terminalDock: "right", // Default docked on the right as requested
+  rtDrawerOpen: false,
 
   devices: [],
   hardwareDiagnostics: null,
   virtualStats: [],
+  rtStatus: null,
+  rtRevision: 0,
   sysvars: [],
   sysvarRevision: 0,
   replays: [],
@@ -268,6 +278,9 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
       listen("workspace-changed", () => {
         get().refreshWorkspace();
       }),
+      listen("rt-updated", () => {
+        get().refreshRtStatus();
+      }),
     ]);
 
     return () => {
@@ -339,6 +352,19 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     }
   },
 
+  refreshRtStatus: async () => {
+    if (windowRefreshInFlight.has("rt_status")) return;
+    windowRefreshInFlight.add("rt_status");
+    try {
+      const rtStatus = await api.rtGetStatus();
+      set((s) => ({ rtStatus, rtRevision: s.rtRevision + 1 }));
+    } catch {
+      // ignore transient poll errors
+    } finally {
+      windowRefreshInFlight.delete("rt_status");
+    }
+  },
+
   refreshWindowData: async (windowMode) => {
     const key = windowMode ?? "main";
     if (windowRefreshInFlight.has(key)) return;
@@ -366,6 +392,11 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
           set({ sysvars });
           break;
         }
+        case "rt_monitor": {
+          const rtStatus = await api.rtGetStatus();
+          set((s) => ({ rtStatus, rtRevision: s.rtRevision + 1 }));
+          break;
+        }
         default:
           break;
       }
@@ -389,6 +420,7 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
     });
   },
   setTerminalDock: (terminalDock) => set({ terminalDock }),
+  setRtDrawerOpen: (rtDrawerOpen) => set({ rtDrawerOpen }),
 
   openNodeWindow: async (node) => {
     set({ selectedNodeIds: [node.id], selectedNodeId: node.id });
@@ -579,6 +611,21 @@ export const useCanxStore = create<CanxStore>((set, get) => ({
         "window=terminal",
         900,
         560
+      );
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  openRtMonitorWindow: async () => {
+    try {
+      set({ rtDrawerOpen: false });
+      await api.openModuleWindow(
+        "win_rt_monitor",
+        "Real-Time Engine Monitor — CanX",
+        "window=rt_monitor",
+        1180,
+        720
       );
     } catch (e) {
       get().pushToast("error", String(e));

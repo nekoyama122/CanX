@@ -14,6 +14,7 @@ canx-storage = { path = "../../../crates/canx-storage" }
 canx-pybridge = { path = "../../../crates/canx-pybridge" }
 canx-mcp = { path = "../../../crates/canx-mcp" }
 canx-xcp = { path = "../../../crates/canx-xcp" }
+canx-rt = { path = "../../../crates/canx-rt" }
 
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"

@@ -279,7 +279,16 @@ body,
   min-width: 280px;
   min-height: 220px;
   position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: #f5f7fa;
+}
+
+.canvas-stage {
+  flex: 1;
+  min-height: 160px;
+  position: relative;
 }
 
 .resizer-v {
@@ -4408,4 +4417,86 @@ body,
   color: #1e293b;
   text-align: right;
   outline: none;
+}
+
+/* Phase 1–3 Real-Time Engine Monitor Drawer & Panel */
+.rt-drawer-pane {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-chrome);
+  padding: 6px;
+  flex-shrink: 0;
+  min-height: 180px;
+  overflow: hidden;
+}
+
+.rt-monitor-root {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.rt-kpi-bar {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.rt-kpi-cell {
+  padding: 5px 9px;
+  border-right: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rt-kpi-cell:last-child {
+  border-right: none;
+}
+
+.rt-scroll-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+
+.rt-section {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rt-section-hdr {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.rt-empty {
+  padding: 10px 8px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-align: center;
+  background: #f8fafc;
+  border: 1px dashed var(--border-light);
+  border-radius: var(--radius-xs);
 }

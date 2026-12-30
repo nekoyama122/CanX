@@ -38,6 +38,12 @@ pub struct NodeMoveInput {
     pub y: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PyNodeFrameFilter {
+    pub bus_ids: Vec<String>,
+    pub can_ids: Vec<u32>,
+}
+
 #[inline]
 pub fn frame_requires_can_fd(f: &CanFrame) -> bool {
     f.is_fd || f.brs || f.esi || f.data.len() > 8
@@ -149,6 +155,8 @@ pub struct CanxEngine {
     /// O(1) reverse cache: sysvar_name -> [(node_id, characteristic_symbol)]
     pub xcp_cal_sysvar_index: RwLock<HashMap<String, Vec<(String, String)>>>,
     pub has_xcp_sysvar_bindings: AtomicBool,
+    pub rt_manager: RwLock<Option<Arc<canx_rt::RealtimeManager>>>,
+    pub rt_events: broadcast::Sender<()>,
     pub port_values: RwLock<HashMap<(String, String), Value>>,
     pub module_ui_states: RwLock<HashMap<String, Value>>,
     pub latest_signals: RwLock<HashMap<String, f64>>,
@@ -156,6 +164,8 @@ pub struct CanxEngine {
     discover_cache: RwLock<HashMap<String, (u128, TestSuiteDiscovery)>>,
     real_xl_sessions: RwLock<HashMap<String, Vec<Arc<VectorXlChannelSession>>>>,
     real_rx_stop: Arc<AtomicBool>,
+    real_xl_stop_event: RwLock<Option<usize>>,
+    real_rx_thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
     replays: RwLock<HashMap<String, ReplaySession>>,
     replay_active_tx: watch::Sender<bool>,
     replay_active_rx: watch::Receiver<bool>,
@@ -165,10 +175,12 @@ pub struct CanxEngine {
     py_subscribed_buses: RwLock<HashSet<String>>,
     py_ecu_nodes_buses: RwLock<HashMap<String, Vec<String>>>,
     py_active_auto_buses: RwLock<HashMap<String, Vec<String>>>,
+    pub py_node_filters: RwLock<HashMap<String, PyNodeFrameFilter>>,
+    pub py_out_tx: RwLock<Option<mpsc::UnboundedSender<CoreToPyMessage>>>,
     py_bridge: AsyncMutex<Option<PythonBridge>>,
     tx_warn_throttle: RwLock<HashMap<(String, String), Instant>>,
-    auto_waiters: RwLock<HashMap<String, oneshot::Sender<AutomationResult>>>,
-    active_run_by_node: RwLock<HashMap<String, String>>,
+    pub auto_waiters: RwLock<HashMap<String, oneshot::Sender<AutomationResult>>>,
+    pub active_run_by_node: RwLock<HashMap<String, String>>,
     run_case_orders: RwLock<HashMap<String, Vec<String>>>,
 }
 
@@ -191,6 +203,7 @@ impl CanxEngine {
         let (measurement_events, _) = broadcast::channel(64);
         let (test_run_events, _) = broadcast::channel(512);
         let (xcp_events, _) = broadcast::channel(256);
+        let (rt_events, _) = broadcast::channel(256);
         let (replay_active_tx, replay_active_rx) = watch::channel(false);
         let (measurement_active_tx, measurement_active_rx) = watch::channel(false);
 
@@ -226,6 +239,8 @@ impl CanxEngine {
             xcp_sysvar_index: RwLock::new(HashMap::new()),
             xcp_cal_sysvar_index: RwLock::new(HashMap::new()),
             has_xcp_sysvar_bindings: AtomicBool::new(false),
+            rt_manager: RwLock::new(None),
+            rt_events,
             port_values: RwLock::new(HashMap::new()),
             module_ui_states: RwLock::new(module_ui_states),
             latest_signals: RwLock::new(HashMap::new()),
@@ -233,6 +248,8 @@ impl CanxEngine {
             discover_cache: RwLock::new(HashMap::new()),
             real_xl_sessions: RwLock::new(HashMap::new()),
             real_rx_stop: Arc::new(AtomicBool::new(true)),
+            real_xl_stop_event: RwLock::new(None),
+            real_rx_thread: parking_lot::Mutex::new(None),
             replays: RwLock::new(HashMap::new()),
             replay_active_tx,
             replay_active_rx,
@@ -242,6 +259,8 @@ impl CanxEngine {
             py_subscribed_buses: RwLock::new(HashSet::new()),
             py_ecu_nodes_buses: RwLock::new(HashMap::new()),
             py_active_auto_buses: RwLock::new(HashMap::new()),
+            py_node_filters: RwLock::new(HashMap::new()),
+            py_out_tx: RwLock::new(None),
             py_bridge: AsyncMutex::new(None),
             tx_warn_throttle: RwLock::new(HashMap::new()),
             auto_waiters: RwLock::new(HashMap::new()),
@@ -271,6 +290,9 @@ impl CanxEngine {
             }
         });
         *engine.xcp_manager.write() = Some(xcp_mgr);
+        let rt_bridge = crate::rt_engine::EngineRtBridge::new(Arc::downgrade(&engine));
+        let rt_mgr = canx_rt::RealtimeManager::new(rt_bridge);
+        *engine.rt_manager.write() = Some(rt_mgr);
         engine.sync_xcp_sessions_from_project();
         engine.spawn_background_loops();
         engine
@@ -309,6 +331,9 @@ impl CanxEngine {
                             eng_sv.scope.push(&key, ev.timestamp_us, num);
                         }
                         let _ = eng_sv.sysvar_events.send(());
+                        if let Some(rt_mgr) = eng_sv.rt_manager.read().as_ref() {
+                            rt_mgr.on_sysvar_change(&ev.name, &ev.value);
+                        }
                         if !ev.source.starts_with("xcp:") {
                             let eng_xcp = eng_sv.clone();
                             let sv_name = ev.name.clone();
@@ -320,8 +345,8 @@ impl CanxEngine {
                                     .await;
                             });
                         }
-                        if let Some(ref bridge) = *eng_sv.py_bridge.lock().await {
-                            bridge.send(CoreToPyMessage::SysVarChanged {
+                        if let Some(tx) = eng_sv.py_out_tx.read().as_ref() {
+                            let _ = tx.send(CoreToPyMessage::SysVarChanged {
                                 name: ev.name,
                                 value: ev.value,
                             });
@@ -430,10 +455,20 @@ impl CanxEngine {
                 })
                 .collect()
         };
+        let filters = self.py_node_filters.read();
+        let ecu_buses = self.py_ecu_nodes_buses.read();
+        let active_runs = self.active_run_by_node.read();
+        let auto_buses = self.py_active_auto_buses.read();
+
         let mut buses = HashSet::new();
-        {
-            let ecu_buses = self.py_ecu_nodes_buses.read();
-            for list in ecu_buses.values() {
+        for (nid, list) in ecu_buses.iter() {
+            if let Some(f) = filters.get(nid) {
+                for b in &f.bus_ids {
+                    if enabled_buses.contains(b) {
+                        buses.insert(b.clone());
+                    }
+                }
+            } else {
                 for b in list {
                     if enabled_buses.contains(b) {
                         buses.insert(b.clone());
@@ -441,13 +476,29 @@ impl CanxEngine {
                 }
             }
         }
-        {
-            let auto_buses = self.py_active_auto_buses.read();
-            for list in auto_buses.values() {
+        for (run_id, list) in auto_buses.iter() {
+            let nid_opt = active_runs
+                .iter()
+                .find(|(_, rid)| *rid == run_id)
+                .map(|(nid, _)| nid);
+            if let Some(f) = nid_opt.and_then(|nid| filters.get(nid)) {
+                for b in &f.bus_ids {
+                    if enabled_buses.contains(b) {
+                        buses.insert(b.clone());
+                    }
+                }
+            } else {
                 for b in list {
                     if enabled_buses.contains(b) {
                         buses.insert(b.clone());
                     }
+                }
+            }
+        }
+        for f in filters.values() {
+            for b in &f.bus_ids {
+                if enabled_buses.contains(b) {
+                    buses.insert(b.clone());
                 }
             }
         }
@@ -462,7 +513,7 @@ impl CanxEngine {
             proj.nodes
                 .iter()
                 .filter_map(|n| match &n.kind {
-                    NodeKind::EcuNode(_) => {
+                    NodeKind::EcuNode(sc) if !sc.is_rhai() => {
                         Some((n.id.clone(), enabled_connected_buses(&proj, &n.id), n.is_enabled()))
                     }
                     NodeKind::CustomModule(cm)
@@ -489,14 +540,12 @@ impl CanxEngine {
         self.recompute_py_listeners();
 
         if is_running {
-            if let Ok(guard) = self.py_bridge.try_lock() {
-                if let Some(ref bridge) = *guard {
-                    for (nid, buses, _) in updates {
-                        bridge.send(CoreToPyMessage::UpdateNodeBuses {
-                            node_id: nid,
-                            buses,
-                        });
-                    }
+            if let Some(tx) = self.py_out_tx.read().as_ref() {
+                for (nid, buses, _) in updates {
+                    let _ = tx.send(CoreToPyMessage::UpdateNodeBuses {
+                        node_id: nid,
+                        buses,
+                    });
                 }
             }
         }
@@ -508,6 +557,44 @@ impl CanxEngine {
             return true;
         }
         self.py_subscribed_buses.read().contains(bus_id)
+    }
+
+    #[inline]
+    fn should_forward_to_python(&self, frame: &CanFrame) -> bool {
+        if !self.has_py_listener_for_bus(&frame.bus_id) {
+            return false;
+        }
+        let filters = self.py_node_filters.read();
+        for filter in filters.values() {
+            if filter.bus_ids.is_empty() {
+                continue;
+            }
+            if !filter.bus_ids.iter().any(|b| b == &frame.bus_id) {
+                continue;
+            }
+            if filter.can_ids.is_empty() || filter.can_ids.iter().any(|&id| id == frame.id) {
+                return true;
+            }
+        }
+        let ecu_buses = self.py_ecu_nodes_buses.read();
+        for (nid, buses) in ecu_buses.iter() {
+            if !filters.contains_key(nid) && buses.iter().any(|b| b == &frame.bus_id) {
+                return true;
+            }
+        }
+        let active_runs = self.active_run_by_node.read();
+        let auto_buses = self.py_active_auto_buses.read();
+        for (run_id, buses) in auto_buses.iter() {
+            let nid_opt = active_runs
+                .iter()
+                .find(|(_, rid)| *rid == run_id)
+                .map(|(nid, _)| nid);
+            let has_filter = nid_opt.is_some_and(|nid| filters.contains_key(nid));
+            if !has_filter && buses.iter().any(|b| b == &frame.bus_id) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn now_us(&self) -> u64 {
@@ -930,8 +1017,8 @@ impl CanxEngine {
             _ => None,
         };
         let script_starter_target = match &node.kind {
-            NodeKind::EcuNode(sc) => Some((false, node.name.clone(), sc.script_path.clone())),
-            NodeKind::AutomationScript(sc) => Some((true, node.name.clone(), sc.script_path.clone())),
+            NodeKind::EcuNode(sc) => Some((false, sc.is_rhai(), node.name.clone(), sc.script_path.clone())),
+            NodeKind::AutomationScript(sc) => Some((true, false, node.name.clone(), sc.script_path.clone())),
             _ => None,
         };
 
@@ -960,7 +1047,7 @@ impl CanxEngine {
         if let Some((nid, name, cfg)) = custom_scaffold_target {
             let _ = self.ensure_custom_module_scaffold(&nid, &name, &cfg);
         }
-        if let Some((is_test, name, rel_path)) = script_starter_target {
+        if let Some((is_test, is_rhai, name, rel_path)) = script_starter_target {
             if !rel_path.trim().is_empty() {
                 let p = resolve_path(&self.project_root.read(), &rel_path);
                 if !p.exists() {
@@ -969,6 +1056,8 @@ impl CanxEngine {
                     }
                     let tpl = if is_test {
                         default_testcase_python(&name)
+                    } else if is_rhai {
+                        crate::rt_engine::default_ecu_node_rhai(&name)
                     } else {
                         default_ecu_node_python(&name)
                     };
@@ -1077,9 +1166,17 @@ impl CanxEngine {
         }
         {
             let mut ecu_buses = self.py_ecu_nodes_buses.write();
+            let mut filters = self.py_node_filters.write();
             for id in &id_set {
                 ecu_buses.remove(id);
+                filters.remove(id);
             }
+        }
+        for run_id in &stopped_run_ids {
+            self.rt_cleanup_owner(&format!("auto:{}", run_id));
+        }
+        for id in &id_set {
+            self.rt_cleanup_owner(&format!("node:{}", id));
         }
 
         let xcp_mgr = self.xcp_manager.read().clone();
@@ -1208,7 +1305,7 @@ impl CanxEngine {
                     NodeKind::LogReplay(_) if !enabled => dis_rep.push(n.id.clone()),
                     NodeKind::XcpMaster(_) if !enabled => dis_xcp.push(n.id.clone()),
                     NodeKind::AutomationScript(_) if !enabled => dis_auto.push(n.id.clone()),
-                    NodeKind::EcuNode(_) => py_list.push(n.id.clone()),
+                    NodeKind::EcuNode(sc) if !sc.is_rhai() => py_list.push(n.id.clone()),
                     NodeKind::CustomModule(cm)
                         if cm.enable_python && !cm.script_path.trim().is_empty() =>
                     {
@@ -1299,6 +1396,20 @@ impl CanxEngine {
             }
         }
 
+        if !enabled {
+            let mut filters = self.py_node_filters.write();
+            for id in &id_set {
+                filters.remove(id);
+            }
+        }
+        for run_id in &stopped_auto_runs {
+            self.rt_cleanup_owner(&format!("auto:{}", run_id));
+        }
+        if !enabled {
+            for id in &id_set {
+                self.rt_cleanup_owner(&format!("node:{}", id));
+            }
+        }
         self.refresh_py_ecu_buses_and_push();
         if let Some(ref bridge) = *self.py_bridge.lock().await {
             for run_id in stopped_auto_runs {
@@ -1992,7 +2103,7 @@ impl CanxEngine {
             }
         }
 
-        // Spawn dedicated high-frequency RX polling loop for all active real Vector XL channels
+        // Spawn dedicated OS thread (`canx-xl-rx`) using xlSetNotification for all active real Vector XL channels
         if opened_real_count > 0 {
             let eng_rx = self.clone();
             let stop_flag = self.real_rx_stop.clone();
@@ -2002,31 +2113,93 @@ impl CanxEngine {
                 .values()
                 .flat_map(|v| v.iter().cloned())
                 .collect();
-            tokio::spawn(async move {
-                if sessions.is_empty() {
-                    return;
-                }
-                while !stop_flag.load(Ordering::Relaxed) {
-                    let mut received_any = false;
-                    let fallback_ts = eng_rx.now_us();
-                    for sess in &sessions {
-                        let frames = sess.poll_rx(fallback_ts);
-                        if !frames.is_empty() {
-                            received_any = true;
-                            for f in frames {
-                                eng_rx.ingest_hardware_rx_frame(f).await;
+            let stop_ev = canx_hal::create_manual_reset_event().unwrap_or(0);
+            *self.real_xl_stop_event.write() = (stop_ev != 0).then_some(stop_ev);
+            let rx_handles: Vec<usize> = sessions
+                .iter()
+                .filter_map(|s| s.rx_event_handle())
+                .collect();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("canx-xl-rx".into())
+                .spawn(move || {
+                    if sessions.is_empty() {
+                        return;
+                    }
+                    while !stop_flag.load(Ordering::Acquire) {
+                        loop {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let mut received_any = false;
+                            let fallback_ts = eng_rx.now_us();
+                            for sess in &sessions {
+                                let frames = sess.poll_rx(fallback_ts);
+                                if !frames.is_empty() {
+                                    received_any = true;
+                                    for f in frames {
+                                        eng_rx.ingest_hardware_rx_frame(f);
+                                    }
+                                }
+                            }
+                            if !received_any {
+                                break;
                             }
                         }
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        canx_hal::wait_for_rx_events(&rx_handles, stop_ev, 1);
                     }
-                    if !received_any {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                }
-            });
+                })
+            {
+                *self.real_rx_thread.lock() = Some(handle);
+            }
         }
 
-        // Launch Python Worker for ECU nodes and Automation Scripts (gracefully degraded if Python is not installed on target machine)
+        // Start Rhai GC-free real-time ECU nodes in RealtimeManager
         let root = self.project_root.read().clone();
+        let mut rhai_specs: Vec<canx_rt::RhaiNodeSpec> = Vec::new();
+        for n in &proj.nodes {
+            if let NodeKind::EcuNode(sc) = &n.kind {
+                if sc.enabled && sc.is_rhai() {
+                    let p = resolve_path(&root, &sc.script_path);
+                    match std::fs::read_to_string(&p) {
+                        Ok(source) => {
+                            rhai_specs.push(canx_rt::RhaiNodeSpec {
+                                node_id: n.id.clone(),
+                                bus_ids: enabled_connected_buses(&proj, &n.id),
+                                script_path: sc.script_path.clone(),
+                                source,
+                            });
+                        }
+                        Err(e) => {
+                            let err_msg = format!("读取 Rhai 节点脚本 '{}' 失败: {}", p.display(), e);
+                            self.push_log(&n.id, "error", &err_msg);
+                            self.close_all_real_xl_sessions();
+                            *self.state.write() = MeasurementState::Idle;
+                            *self.start_instant.write() = None;
+                            let _ = self.measurement_active_tx.send(false);
+                            let _ = self.measurement_events.send(MeasurementState::Idle);
+                            return Err(err_msg);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rt) = self.rt_manager.read().as_ref() {
+            if let Err(e) = rt.start_session(rhai_specs) {
+                self.close_all_real_xl_sessions();
+                *self.state.write() = MeasurementState::Idle;
+                *self.start_instant.write() = None;
+                let _ = self.measurement_active_tx.send(false);
+                let _ = self.measurement_events.send(MeasurementState::Idle);
+                self.push_log("system", "error", &e);
+                return Err(e);
+            }
+            self.emit_rt_updated();
+        }
+
+        // Launch Python Worker for Python ECU nodes and Automation Scripts (gracefully degraded if Python is not installed on target machine)
         let py_exe = resolve_python_executable(&root, proj.ide.python_executable.as_deref());
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<PyToCoreMessage>();
 
@@ -2036,7 +2209,7 @@ impl CanxEngine {
                     .nodes
                     .iter()
                     .filter_map(|n| match &n.kind {
-                        NodeKind::EcuNode(sc) => Some(PyNodeDescriptor {
+                        NodeKind::EcuNode(sc) if !sc.is_rhai() => Some(PyNodeDescriptor {
                             node_id: n.id.clone(),
                             name: n.name.clone(),
                             script_path: sc.script_path.clone(),
@@ -2074,6 +2247,7 @@ impl CanxEngine {
                         }
                     }
                 }
+                self.py_node_filters.write().clear();
                 self.recompute_py_listeners();
 
                 bridge.send(CoreToPyMessage::StartNodes {
@@ -2081,11 +2255,23 @@ impl CanxEngine {
                     sysvars: sv_map,
                 });
 
+                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<CoreToPyMessage>();
+                *self.py_out_tx.write() = Some(out_tx);
                 *self.py_bridge.lock().await = Some(bridge);
+                let eng_out = self.clone();
+                tokio::spawn(async move {
+                    while let Some(msg) = out_rx.recv().await {
+                        if let Some(ref br) = *eng_out.py_bridge.lock().await {
+                            br.send(msg);
+                        } else {
+                            break;
+                        }
+                    }
+                });
                 self.push_log(
                     "system",
                     "info",
-                    "Measurement started (Virtual/Mapped Channels + Python Worker active)",
+                    "Measurement started (Virtual/Mapped Channels + RT Engine + Python Worker active)",
                 );
 
                 // Pump incoming messages from Python Worker
@@ -2094,6 +2280,7 @@ impl CanxEngine {
                     while let Some(msg) = in_rx.recv().await {
                         eng.handle_py_message(msg).await;
                     }
+                    eng.cleanup_python_worker_on_exit();
                 });
             }
             Err(e) => {
@@ -2108,7 +2295,7 @@ impl CanxEngine {
                 self.push_log(
                     "system",
                     "info",
-                    "Measurement started (Hardware/Virtual Channels active; Python Worker skipped)",
+                    "Measurement started (Hardware/Virtual Channels + RT Engine active; Python Worker skipped)",
                 );
             }
         }
@@ -2121,17 +2308,23 @@ impl CanxEngine {
         *self.start_instant.write() = None;
         let _ = self.measurement_active_tx.send(false);
         let _ = self.measurement_events.send(MeasurementState::Idle);
+        if let Some(rt) = self.rt_manager.read().as_ref() {
+            rt.stop_session();
+        }
         let xcp_mgr = self.xcp_manager.read().clone();
         if let Some(mgr) = xcp_mgr {
             mgr.disconnect_all().await;
         }
         self.close_all_real_xl_sessions();
+        *self.py_out_tx.write() = None;
+        self.py_node_filters.write().clear();
         self.py_ecu_nodes_buses.write().clear();
         self.py_active_auto_buses.write().clear();
         self.recompute_py_listeners();
         if let Some(mut bridge) = self.py_bridge.lock().await.take() {
             bridge.shutdown().await;
         }
+        self.emit_rt_updated();
         // Finalize any active automation runs interrupted by stopping measurement
         let interrupted_runs: Vec<(String, String)> = self
             .active_run_by_node
@@ -2186,8 +2379,62 @@ impl CanxEngine {
         Ok(())
     }
 
+    fn cleanup_python_worker_on_exit(&self) {
+        *self.py_out_tx.write() = None;
+        self.py_node_filters.write().clear();
+        self.py_ecu_nodes_buses.write().clear();
+        self.py_active_auto_buses.write().clear();
+        self.recompute_py_listeners();
+
+        let rhai_node_ids: HashSet<String> = {
+            let proj = self.project.read();
+            proj.nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    NodeKind::EcuNode(sc) if sc.is_rhai() => Some(n.id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let owners_to_clean: HashSet<String> = {
+            let snap = self.rt_get_status();
+            snap.cyclic_tasks
+                .iter()
+                .map(|t| t.owner_id.as_str())
+                .chain(snap.triggers.iter().map(|t| t.owner_id.as_str()))
+                .chain(snap.cycle_monitors.iter().map(|m| m.owner_id.as_str()))
+                .chain(snap.latency_monitors.iter().map(|m| m.owner_id.as_str()))
+                .chain(snap.isotp_sessions.iter().map(|s| s.owner_id.as_str()))
+                .filter(|owner| {
+                    if owner.starts_with("auto:") {
+                        true
+                    } else if let Some(nid) = owner.strip_prefix("node:") {
+                        !rhai_node_ids.contains(nid)
+                    } else {
+                        false
+                    }
+                })
+                .map(|s| s.to_string())
+                .collect()
+        };
+
+        for owner_id in owners_to_clean {
+            self.rt_cleanup_owner(&owner_id);
+        }
+    }
+
     fn close_all_real_xl_sessions(&self) {
         self.real_rx_stop.store(true, Ordering::SeqCst);
+        if let Some(ev) = *self.real_xl_stop_event.read() {
+            canx_hal::signal_event(ev);
+        }
+        if let Some(handle) = self.real_rx_thread.lock().take() {
+            let _ = handle.join();
+        }
+        if let Some(ev) = self.real_xl_stop_event.write().take() {
+            canx_hal::close_win_handle(ev);
+        }
         let mut map = self.real_xl_sessions.write();
         for sessions in map.values() {
             for s in sessions {
@@ -2197,7 +2444,7 @@ impl CanxEngine {
         map.clear();
     }
 
-    async fn ingest_hardware_rx_frame(&self, frame: CanFrame) {
+    fn ingest_hardware_rx_frame(&self, frame: CanFrame) {
         let bus_enabled = self
             .project
             .read()
@@ -2210,17 +2457,22 @@ impl CanxEngine {
             return;
         }
         let is_self_ack = frame.source.starts_with("hw_self_ack:");
+        let forward_py = !is_self_ack && self.should_forward_to_python(&frame);
+        let need_sig_map = forward_py || (!is_self_ack && self.rt_manager.read().is_some());
+        let (msg_name, sig_map) =
+            self.record_decoded_frame_inner(frame.clone(), !is_self_ack, need_sig_map);
         if !is_self_ack {
             if let Some(mgr) = self.xcp_manager.read().as_ref() {
                 mgr.on_can_frame(&frame);
             }
+            if let Some(rt) = self.rt_manager.read().as_ref() {
+                let decoded_ref = msg_name.as_deref().map(|n| (n, &sig_map));
+                rt.on_can_frame(&frame, decoded_ref);
+            }
         }
-        let forward_py = !is_self_ack && self.has_py_listener_for_bus(&frame.bus_id);
-        let (msg_name, sig_map) =
-            self.record_decoded_frame_inner(frame.clone(), !is_self_ack, forward_py);
         if forward_py {
-            if let Some(ref bridge) = *self.py_bridge.lock().await {
-                bridge.send(CoreToPyMessage::FrameRx {
+            if let Some(tx) = self.py_out_tx.read().as_ref() {
+                let _ = tx.send(CoreToPyMessage::FrameRx {
                     frame,
                     message_name: msg_name,
                     signals: sig_map,
@@ -2249,7 +2501,7 @@ impl CanxEngine {
         Ok(())
     }
 
-    async fn handle_py_message(&self, msg: PyToCoreMessage) {
+    async fn handle_py_message(self: &Arc<Self>, msg: PyToCoreMessage) {
         match msg {
             PyToCoreMessage::Ready => {
                 self.push_log("python_worker", "info", "Python worker connected");
@@ -2692,7 +2944,9 @@ impl CanxEngine {
                     }
                 }
                 self.py_active_auto_buses.write().remove(&run_id);
+                self.py_node_filters.write().remove(&node_id);
                 self.recompute_py_listeners();
+                self.rt_cleanup_owner(&format!("auto:{}", run_id));
                 let case_order = self
                     .run_case_orders
                     .write()
@@ -2769,6 +3023,73 @@ impl CanxEngine {
                     value: state,
                     timestamp_us: self.now_us(),
                 });
+            }
+            PyToCoreMessage::RtCommand {
+                req_id,
+                owner_id,
+                op,
+                params,
+            } => {
+                if op == "isotp.send" || op == "isotp.request" {
+                    let eng = self.clone();
+                    tokio::spawn(async move {
+                        let eng_blk = eng.clone();
+                        let oid = owner_id.clone();
+                        let op_name = op.clone();
+                        let p = params;
+                        let res = tokio::task::spawn_blocking(move || {
+                            eng_blk.rt_dispatch_py_command(&oid, &op_name, p)
+                        })
+                        .await
+                        .map_err(|e| format!("RT blocking task failed: {}", e))
+                        .and_then(|r| r);
+                        let resp = match res {
+                            Ok(data) => CoreToPyMessage::RtResponse {
+                                req_id,
+                                ok: true,
+                                data,
+                                error: None,
+                            },
+                            Err(err) => CoreToPyMessage::RtResponse {
+                                req_id,
+                                ok: false,
+                                data: Value::Null,
+                                error: Some(err),
+                            },
+                        };
+                        if let Some(tx) = eng.py_out_tx.read().as_ref() {
+                            let _ = tx.send(resp);
+                        }
+                    });
+                } else {
+                    let resp = match self.rt_dispatch_py_command(&owner_id, &op, params) {
+                        Ok(data) => CoreToPyMessage::RtResponse {
+                            req_id,
+                            ok: true,
+                            data,
+                            error: None,
+                        },
+                        Err(err) => CoreToPyMessage::RtResponse {
+                            req_id,
+                            ok: false,
+                            data: Value::Null,
+                            error: Some(err),
+                        },
+                    };
+                    if let Some(tx) = self.py_out_tx.read().as_ref() {
+                        let _ = tx.send(resp);
+                    }
+                }
+            }
+            PyToCoreMessage::UpdateFrameFilter {
+                node_id,
+                bus_ids,
+                can_ids,
+            } => {
+                self.py_node_filters
+                    .write()
+                    .insert(node_id, PyNodeFrameFilter { bus_ids, can_ids });
+                self.recompute_py_listeners();
             }
         }
     }
@@ -3151,10 +3472,8 @@ impl CanxEngine {
         })
     }
 
-    /// Route a frame on a Live CAN Bus: verify origin connectivity/enabled, bus enabled & CAN 2.0 vs FD guard,
-    /// verify not a Replay bus, pass through mapped CAN Channel, decode with DBC, store in Trace + Scope,
-    /// and forward to Python listeners!
-    pub async fn route_live_frame(
+    /// Synchronous live CAN Bus frame routing (callable from `RtHostBridge` hot paths without `.await`).
+    pub fn route_live_frame_sync(
         &self,
         mut frame: CanFrame,
         origin_node_id: Option<&str>,
@@ -3284,6 +3603,7 @@ impl CanxEngine {
                     Err(HalError::BusOff) => {
                         let err_frame = CanFrame {
                             timestamp_us: frame.timestamp_us,
+                            hw_timestamp_ns: None,
                             bus_id: frame.bus_id.clone(),
                             channel: logical_ch,
                             id: 0,
@@ -3337,20 +3657,25 @@ impl CanxEngine {
             }
         }
 
-        let forward_py = self.has_py_listener_for_bus(&frame.bus_id);
+        let forward_py = self.should_forward_to_python(&frame);
+        let need_sig_map = forward_py || self.rt_manager.read().is_some();
         let (msg_name, sig_map) =
-            self.record_decoded_frame_inner(frame.clone(), true, forward_py);
+            self.record_decoded_frame_inner(frame.clone(), true, need_sig_map);
         {
             if let Some(mgr) = self.xcp_manager.read().as_ref() {
                 mgr.on_can_frame(&frame);
             }
         }
+        if let Some(rt) = self.rt_manager.read().as_ref() {
+            let decoded_ref = msg_name.as_deref().map(|n| (n, &sig_map));
+            rt.on_can_frame(&frame, decoded_ref);
+        }
 
-        // Forward to Python Worker only when an ECU/Custom node or active Automation suite listens on this bus
+        // Forward to Python Worker only when an ECU/Custom node or active Automation suite matches filter
         if forward_py {
-            if let Some(ref bridge) = *self.py_bridge.lock().await {
+            if let Some(tx) = self.py_out_tx.read().as_ref() {
                 let _ = origin_node_id;
-                bridge.send(CoreToPyMessage::FrameRx {
+                let _ = tx.send(CoreToPyMessage::FrameRx {
                     frame,
                     message_name: msg_name,
                     signals: sig_map,
@@ -3358,6 +3683,17 @@ impl CanxEngine {
             }
         }
         Ok(())
+    }
+
+    /// Route a frame on a Live CAN Bus: verify origin connectivity/enabled, bus enabled & CAN 2.0 vs FD guard,
+    /// verify not a Replay bus, pass through mapped CAN Channel, decode with DBC, store in Trace + Scope,
+    /// notify RT/XCP managers, and forward to Python listeners!
+    pub async fn route_live_frame(
+        &self,
+        frame: CanFrame,
+        origin_node_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.route_live_frame_sync(frame, origin_node_id)
     }
 
     fn ingest_replay_frame(&self, frame: CanFrame) {
@@ -3880,7 +4216,9 @@ impl CanxEngine {
             .cloned()
             .ok_or_else(|| "当前没有运行中的测试任务".to_string())?;
         self.py_active_auto_buses.write().remove(&run_id);
+        self.py_node_filters.write().remove(node_id);
         self.recompute_py_listeners();
+        self.rt_cleanup_owner(&format!("auto:{}", run_id));
         if let Some(ref bridge) = *self.py_bridge.lock().await {
             bridge.send(CoreToPyMessage::StopAutomation { run_id });
             Ok(())
@@ -4825,8 +5163,18 @@ impl McpBackend for CanxEngine {
                 NodeKind::CanBus(cfg)
             }
             "ecu_node" => {
+                let default_ext = if cfg_patch
+                    .get("runtime")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("rhai"))
+                    .unwrap_or(false)
+                {
+                    "rhai"
+                } else {
+                    "py"
+                };
                 let mut base = json!({
-                    "script_path": format!("nodes/{}.py", id),
+                    "script_path": format!("nodes/{}.{}", id, default_ext),
                     "enabled": true,
                     "auto_start": true,
                     "args": {}
@@ -4842,8 +5190,12 @@ impl McpBackend for CanxEngine {
                 if let Some(code) = script_code {
                     std::fs::write(&sp, code).map_err(|e| e.to_string())?;
                 } else if !sp.exists() {
-                    std::fs::write(&sp, default_ecu_node_python(&name))
-                        .map_err(|e| e.to_string())?;
+                    let tpl = if cfg.is_rhai() {
+                        crate::rt_engine::default_ecu_node_rhai(&name)
+                    } else {
+                        default_ecu_node_python(&name)
+                    };
+                    std::fs::write(&sp, tpl).map_err(|e| e.to_string())?;
                 }
                 NodeKind::EcuNode(cfg)
             }
@@ -5161,7 +5513,12 @@ impl McpBackend for CanxEngine {
                 }
             }
         }
-        self.record_decoded_frame(frame.clone());
+        let (msg_name, sig_map) =
+            self.record_decoded_frame_inner(frame.clone(), true, self.rt_manager.read().is_some());
+        if let Some(rt) = self.rt_manager.read().as_ref() {
+            let decoded_ref = msg_name.as_deref().map(|n| (n, &sig_map));
+            rt.on_can_frame(&frame, decoded_ref);
+        }
         let _ = self.trace_events.send(());
         Ok(json!({ "sent": true, "bus_id": bus_id, "id_hex": format!("0x{:X}", id), "dlc": frame.dlc }))
     }
@@ -5229,7 +5586,12 @@ impl McpBackend for CanxEngine {
                 }
             }
         }
-        self.record_decoded_frame(frame);
+        let (msg_name, sig_map) =
+            self.record_decoded_frame_inner(frame.clone(), true, self.rt_manager.read().is_some());
+        if let Some(rt) = self.rt_manager.read().as_ref() {
+            let decoded_ref = msg_name.as_deref().map(|n| (n, &sig_map));
+            rt.on_can_frame(&frame, decoded_ref);
+        }
         let _ = self.trace_events.send(());
         Ok(json!({ "sent": true, "bus_id": bus_id, "message": message, "id_hex": format!("0x{:X}", id) }))
     }
@@ -5405,6 +5767,21 @@ impl McpBackend for EngineMcpAdapter {
         let eng = self.0.clone();
         let tname = tool_name.to_string();
         Box::pin(async move { eng.xcp_mcp_dispatch(&tname, args, allow_real_hw).await })
+    }
+
+    fn rt_get_status(&self) -> Value {
+        self.0.rt_get_status_json()
+    }
+
+    fn rt_dispatch(
+        &self,
+        tool_name: &str,
+        args: Value,
+        allow_real_hw: bool,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let eng = self.0.clone();
+        let tname = tool_name.to_string();
+        Box::pin(async move { eng.rt_mcp_dispatch(&tname, args, allow_real_hw).await })
     }
 }
 
@@ -8785,6 +9162,609 @@ ASAP2_VERSION 1 71
         );
         eng.stop_measurement().await.unwrap();
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_m4_rhai_ecu_node_virtual_vn1630_and_rt_status() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_m4_rhai_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let eng = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        eng.define_sysvar(json!({ "name": "Rhai::Started", "type": "int", "value": 0 }))
+            .unwrap();
+        eng.define_sysvar(json!({ "name": "Rhai::RxCount", "type": "int", "value": 0 }))
+            .unwrap();
+        eng.define_sysvar(json!({ "name": "Rhai::SvHook", "type": "int", "value": 0 }))
+            .unwrap();
+        eng.define_sysvar(json!({ "name": "Rhai::Stopped", "type": "int", "value": 0 }))
+            .unwrap();
+        eng.define_sysvar(json!({ "name": "Rhai::Cmd", "type": "int", "value": 0 }))
+            .unwrap();
+
+        eng.add_topology_node(json!({
+            "id": "bus_pt",
+            "kind": "can_bus",
+            "name": "PT_CAN",
+            "config": { "mode": "live", "is_fd": true, "bitrate": 500000 }
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "ch_virt",
+            "kind": "can_channel",
+            "name": "Virt_CH1",
+            "connect_to_bus": "bus_pt"
+        }))
+        .unwrap();
+
+        // 1. Auto-template generation when adding a Rhai ECU node without script_code
+        eng.add_topology_node(json!({
+            "id": "ecu_tpl",
+            "kind": "ecu_node",
+            "name": "RhaiTemplateNode",
+            "config": { "runtime": "rhai", "enabled": false }
+        }))
+        .unwrap();
+        let tpl_path = tmp_dir.join("nodes/ecu_tpl.rhai");
+        assert!(tpl_path.exists(), "Expected .rhai starter template to be written");
+        let tpl_src = std::fs::read_to_string(&tpl_path).unwrap();
+        assert!(tpl_src.contains("fn on_start()"));
+        assert!(tpl_src.contains("fn on_message(frame)"));
+
+        // 2. Active Rhai ECU node with timers, TX, RX, CRC, and SysVar hooks
+        eng.add_topology_node(json!({
+            "id": "ecu_rhai",
+            "kind": "ecu_node",
+            "name": "BMS_RT",
+            "connect_to_bus": "bus_pt",
+            "config": { "script_path": "nodes/bms_rt.rhai", "runtime": "auto", "enabled": true },
+            "script_code": r#"
+let seq = 0;
+
+fn on_start() {
+    rt_sysvar_set("Rhai::Started", 1);
+    rt_set_timer("hb", 15, "on_hb");
+}
+
+fn on_hb() {
+    seq = seq + 1;
+    let crc = rt_crc8_sae_j1850([0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39]);
+    rt_tx_frame("bus_pt", 0x310, [seq & 0xFF, crc, 0xAA, 0x55]);
+}
+
+fn on_message(frame) {
+    if frame.id == 0x210 {
+        let cur = rt_sysvar_get("Rhai::RxCount");
+        rt_sysvar_set("Rhai::RxCount", cur + 1);
+        rt_tx_frame("bus_pt", 0x211, [0x99, frame.data[0]]);
+    }
+}
+
+fn on_sysvar_change(name, value) {
+    if name == "Rhai::Cmd" {
+        rt_sysvar_set("Rhai::SvHook", value);
+    }
+}
+
+fn on_stop() {
+    rt_sysvar_set("Rhai::Stopped", 1);
+}
+"#
+        }))
+        .unwrap();
+
+        let mut rt_ev_rx = eng.rt_events.subscribe();
+        eng.start_measurement().await.unwrap();
+        assert!(rt_ev_rx.try_recv().is_ok(), "start_measurement should emit rt_events");
+
+        // Wait for timer frames on VirtualVn1630
+        for _ in 0..30 {
+            if eng
+                .query_trace(&TraceQuery {
+                    bus_ids: vec!["bus_pt".into()],
+                    ..Default::default()
+                })
+                .entries
+                .iter()
+                .any(|e| e.frame.id == 0x310)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(eng.sysvars.get("Rhai::Started"), Some(SysVarValue::Int(1)));
+        let trace_310 = eng.query_trace(&TraceQuery {
+            bus_ids: vec!["bus_pt".into()],
+            id_hex: Some("310".into()),
+            ..Default::default()
+        });
+        assert!(!trace_310.entries.is_empty(), "Rhai timer must transmit 0x310 frames");
+        assert_eq!(
+            trace_310.entries[0].frame.data[1], 0x4B,
+            "rt_crc8_sae_j1850('123456789') must equal 0x4B"
+        );
+
+        let virt_stats = eng.virtual_channel_stats();
+        assert!(
+            virt_stats.iter().any(|s| s.channel_index == 1 && s.tx_count >= 1),
+            "VirtualVn1630 CH1 must record TX from Rhai node"
+        );
+
+        let status_json = eng.rt_get_status_json();
+        assert_eq!(status_json["running"], json!(true));
+        let rhai_nodes = status_json["rhai_nodes"].as_array().unwrap();
+        assert_eq!(rhai_nodes.len(), 1);
+        assert_eq!(rhai_nodes[0]["node_id"], json!("ecu_rhai"));
+        assert_eq!(rhai_nodes[0]["name"], json!("BMS_RT"));
+        assert_eq!(rhai_nodes[0]["tripped"], json!(false));
+        assert!(rhai_nodes[0]["op_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(rhai_nodes[0]["timer_count"].as_u64().unwrap_or(0) >= 1);
+
+        // Route an external 0x210 frame -> Rhai on_message responds immediately with 0x211
+        let mut req_f = CanFrame::new_data("bus_pt", 0x210, vec![0x42, 0x00], false, false, "ext_tester");
+        req_f.timestamp_us = eng.now_us();
+        eng.route_live_frame_sync(req_f, None).unwrap();
+        assert_eq!(eng.sysvars.get("Rhai::RxCount"), Some(SysVarValue::Int(1)));
+        let trace_211 = eng.query_trace(&TraceQuery {
+            bus_ids: vec!["bus_pt".into()],
+            id_hex: Some("211".into()),
+            ..Default::default()
+        });
+        assert_eq!(trace_211.total, 1);
+        assert_eq!(trace_211.entries[0].frame.data, vec![0x99, 0x42]);
+
+        // Update SysVar -> triggers Rhai on_sysvar_change via sysvars.subscribe() loop
+        eng.sysvars
+            .set("Rhai::Cmd", SysVarValue::Int(77), eng.now_us(), "test");
+        for _ in 0..25 {
+            if eng.sysvars.get("Rhai::SvHook") == Some(SysVarValue::Int(77)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(eng.sysvars.get("Rhai::SvHook"), Some(SysVarValue::Int(77)));
+
+        eng.stop_measurement().await.unwrap();
+        assert_eq!(eng.sysvars.get("Rhai::Stopped"), Some(SysVarValue::Int(1)));
+        let stopped_snap = eng.rt_get_status();
+        assert!(!stopped_snap.running);
+        assert!(stopped_snap.rhai_nodes.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_m4_python_rt_sdk_reports_filter_pushdown_rhai_skip_and_cleanup() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_m4_py_rt_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let eng = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        eng.define_sysvar(json!({ "name": "PyRt::FilteredHits", "type": "int", "value": 0 }))
+            .unwrap();
+        eng.define_sysvar(json!({ "name": "PyRt::UnexpectedHits", "type": "int", "value": 0 }))
+            .unwrap();
+        eng.define_sysvar(json!({ "name": "PyRt::IsoTpOk", "type": "int", "value": 0 }))
+            .unwrap();
+
+        eng.add_topology_node(json!({
+            "id": "bus_rt",
+            "kind": "can_bus",
+            "name": "RT_Bus",
+            "config": { "mode": "live", "is_fd": true, "bitrate": 500000 }
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "ch_rt",
+            "kind": "can_channel",
+            "name": "Virt_CH",
+            "connect_to_bus": "bus_rt"
+        }))
+        .unwrap();
+
+        // 1. Rhai node must be skipped by Python worker while running in RealtimeManager
+        eng.add_topology_node(json!({
+            "id": "ecu_rhai_skip",
+            "kind": "ecu_node",
+            "name": "RhaiIsoTpResponder",
+            "connect_to_bus": "bus_rt",
+            "config": { "script_path": "nodes/isotp_resp.rhai", "runtime": "rhai" },
+            "script_code": r#"
+fn on_start() {
+    rt_log_info("Rhai responder active");
+}
+fn on_message(frame) {
+    // Respond to ISO-TP Single Frame request on 0x7E0 with Single Frame on 0x7E8
+    if frame.id == 0x7E0 && frame.data.len() >= 2 && frame.data[0] == 0x02 && frame.data[1] == 0x10 {
+        rt_tx_frame("bus_rt", 0x7E8, [0x02, 0x50, 0x01, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA]);
+    }
+}
+"#
+        }))
+        .unwrap();
+
+        // 2. Python ECU node with strict @on_message(can_id=0x222) filter pushdown
+        eng.add_topology_node(json!({
+            "id": "ecu_py_filt",
+            "kind": "ecu_node",
+            "name": "PyFilteredNode",
+            "connect_to_bus": "bus_rt",
+            "script_code": r#"from canx_sdk import Context, EcuNode, ReceivedFrame, on_message
+
+class PyFilteredNode(EcuNode):
+    @on_message(can_id=0x222)
+    async def on_222(self, ctx: Context, frame: ReceivedFrame) -> None:
+        cur = int(ctx.sysvar.get("PyRt::FilteredHits", 0))
+        await ctx.sysvar.set("PyRt::FilteredHits", cur + 1)
+
+    @on_message(can_id=0x333)
+    async def on_333(self, ctx: Context, frame: ReceivedFrame) -> None:
+        # We only ever expect 0x222 or 0x333; we'll test dropping 0x444 via UpdateFrameFilter
+        cur = int(ctx.sysvar.get("PyRt::UnexpectedHits", 0))
+        await ctx.sysvar.set("PyRt::UnexpectedHits", cur + 1)
+"#
+        }))
+        .unwrap();
+
+        // 3. Python Automation TestSuite using ctx.rt.* + assert_cycle_timing + assert_latency + isotp
+        eng.add_topology_node(json!({
+            "id": "tm_rt",
+            "kind": "automation_script",
+            "name": "RT_SDK_Suite",
+            "connect_to_bus": "bus_rt",
+            "script_code": r#"from canx_sdk import TestContext, TestSuite
+
+suite = TestSuite("RT_SDK_Suite")
+
+@suite.testcase("TC_RT_Full_Verification", id="tc_rt_full")
+async def tc_rt_full(ctx: TestContext) -> None:
+    # 1. Start CycleMonitor + CyclicTx (15ms) with E2E
+    c_mon = await ctx.rt.monitor.cycle("bus_rt", 0x400, expected_period_ms=15.0, tolerance_pct=60.0)
+    cyc_id = await ctx.rt.cyclic.start(
+        "bus_rt",
+        0x400,
+        [0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+        period_ms=15.0,
+        e2e={"profile": "profile1", "data_id": 0x1234, "crc_byte_offset": 0, "counter_bit_offset": 8},
+    )
+
+    # 2. TriggerEngine 0ms responder + LatencyMonitor
+    l_mon = await ctx.rt.monitor.latency("bus_rt", 0x500, "bus_rt", 0x501, timeout_ms=500.0)
+    trg_id = await ctx.rt.trigger.add(
+        {"bus_id": "bus_rt", "can_id": 0x500},
+        {"kind": "send_frame", "bus_id": "bus_rt", "can_id": 0x501, "data": [0xDE, 0xAD]},
+    )
+
+    for i in range(4):
+        await ctx.bus("bus_rt").send_frame(0x500, [i, 0x01])
+        await ctx.sleep_ms(20)
+
+    await ctx.sleep_ms(60)
+    trg_stats = await ctx.rt.trigger.stats(trg_id)
+    ctx.expect(int(trg_stats.get("hit_count", 0)) >= 4, "Trigger hit_count >= 4")
+
+    # 3. ISO-TP request -> answered by Rhai responder (offloaded via spawn_blocking + req_id)
+    resp = await ctx.rt.isotp.request("bus_rt", 0x7E0, 0x7E8, bytes([0x10, 0x01]), timeout_ms=1000.0)
+    ctx.expect_eq(list(resp), [0x50, 0x01], "ISO-TP response payload matches")
+    await ctx.sysvar.set("PyRt::IsoTpOk", 1)
+
+    # 4. CANoe-style RT assertions -> write CheckTable blocks to Test Report
+    await ctx.assert_cycle_timing(c_mon, max_jitter_ms=50.0, max_violations=2, min_samples=3, message="Cycle 0x400 Timing")
+    await ctx.assert_latency(l_mon, max_p99_ms=100.0, max_timeouts=0, min_samples=4, message="Trigger 0x500->0x501 RTT")
+
+    # Keep cyc_id alive on purpose so anti-ghost cleanup_owner on AutomationFinished is verified!
+    ctx.step(f"Leaving cyclic {cyc_id} for automatic owner cleanup")
+
+@suite.testcase("TC_RT_Ghost_Loop", id="tc_rt_ghost")
+async def tc_rt_ghost(ctx: TestContext) -> None:
+    await ctx.rt.cyclic.start("bus_rt", 0x401, [0xAA, 0xBB], period_ms=10.0)
+    for _ in range(30):
+        await ctx.sleep_ms(50)
+"#
+        }))
+        .unwrap();
+
+        eng.start_measurement().await.unwrap();
+
+        // Wait briefly for Python worker startup & UpdateFrameFilter pushdown
+        for _ in 0..40 {
+            if eng.py_node_filters.read().contains_key("ecu_py_filt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            eng.py_node_filters.read().contains_key("ecu_py_filt"),
+            "Python ECU node must push UpdateFrameFilter on startup"
+        );
+        // Rhai node must NOT be in py_ecu_nodes_buses
+        assert!(!eng.py_ecu_nodes_buses.read().contains_key("ecu_rhai_skip"));
+
+        // Verify filter pushdown: 0x222 forwarded, 0x444 filtered out by should_forward_to_python
+        let f_allowed = CanFrame::new_data("bus_rt", 0x222, vec![1], false, false, "test");
+        let f_filtered = CanFrame::new_data("bus_rt", 0x444, vec![1], false, false, "test");
+        assert!(eng.should_forward_to_python(&f_allowed));
+        assert!(!eng.should_forward_to_python(&f_filtered));
+
+        // Also verify empty bus_ids filter => 0 frames forwarded
+        eng.handle_py_message(PyToCoreMessage::UpdateFrameFilter {
+            node_id: "ecu_py_filt".into(),
+            bus_ids: vec![],
+            can_ids: vec![],
+        })
+        .await;
+        assert!(!eng.should_forward_to_python(&f_allowed));
+
+        // Restore [0x222] filter and route a frame
+        eng.handle_py_message(PyToCoreMessage::UpdateFrameFilter {
+            node_id: "ecu_py_filt".into(),
+            bus_ids: vec!["bus_rt".into()],
+            can_ids: vec![0x222],
+        })
+        .await;
+        let mut f_222 = CanFrame::new_data("bus_rt", 0x222, vec![0x01], false, false, "test");
+        f_222.timestamp_us = eng.now_us();
+        eng.route_live_frame_sync(f_222, None).unwrap();
+        for _ in 0..25 {
+            if eng.sysvars.get("PyRt::FilteredHits") == Some(SysVarValue::Int(1)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(eng.sysvars.get("PyRt::FilteredHits"), Some(SysVarValue::Int(1)));
+
+        // Run TC_RT_Full_Verification -> verify CheckTables, ISO-TP, and anti-ghost cleanup_owner on AutomationFinished!
+        let res = eng
+            .run_automation_script_with_options("tm_rt", Some(vec!["tc_rt_full".into()]), Some(true))
+            .await
+            .expect("automation finishes");
+        assert!(res.passed, "TC_RT_Full_Verification failed: {:?}", res);
+        assert_eq!(eng.sysvars.get("PyRt::IsoTpOk"), Some(SysVarValue::Int(1)));
+
+        // Anti-ghost check: after AutomationFinished, NO auto:* cyclic/trigger/monitor/isotp tasks remain!
+        let snap_after = eng.rt_get_status();
+        assert!(
+            snap_after.cyclic_tasks.is_empty(),
+            "Anti-ghost cleanup must remove all cyclic tasks on AutomationFinished, found {:?}",
+            snap_after.cyclic_tasks
+        );
+        assert!(snap_after.triggers.is_empty());
+        assert!(snap_after.cycle_monitors.is_empty());
+        assert!(snap_after.latency_monitors.is_empty());
+        assert!(snap_after.isotp_sessions.is_empty());
+
+        // Verify TestRunSnapshot contains CheckTable blocks and exports cleanly to HTML
+        let run_snap = eng.get_test_run_snapshot("tm_rt").unwrap();
+        let check_tables = run_snap
+            .steps
+            .iter()
+            .filter(|s| matches!(s.block, Some(ReportBlock::CheckTable { .. })))
+            .count();
+        assert!(check_tables >= 2, "Expected >= 2 CheckTable blocks, got {}", check_tables);
+        let html_path = tmp_dir.join("rt_report.html");
+        eng.export_test_report("tm_rt", "html", &html_path.to_string_lossy())
+            .unwrap();
+        let html_text = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html_text.contains("Cycle 0x400 Timing"));
+        assert!(html_text.contains("Trigger 0x500-&gt;0x501 RTT") || html_text.contains("Trigger 0x500->0x501 RTT"));
+
+        // Verify stop_automation mid-run also triggers anti-ghost cleanup_owner!
+        let _run2 = eng
+            .start_automation_suite("tm_rt", Some(vec!["tc_rt_ghost".into()]), Some(false))
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if !eng.rt_get_status().cyclic_tasks.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !eng.rt_get_status().cyclic_tasks.is_empty(),
+            "tc_rt_ghost should have started cyclic task 0x401"
+        );
+        eng.stop_automation("tm_rt").await.unwrap();
+        assert!(
+            eng.rt_get_status().cyclic_tasks.is_empty(),
+            "stop_automation must immediately cleanup_owner and prevent ghost TX"
+        );
+
+        eng.stop_measurement().await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_m4_mcp_rt_tools_safe_mode_lock_and_disabled_disconnected_gating() {
+        use canx_core::{CanChannelNodeConfig, ChannelMappingTarget, HardwareKind};
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_m4_mcp_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let eng = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        eng.add_topology_node(json!({
+            "id": "bus_real",
+            "kind": "can_bus",
+            "name": "Real_Bus",
+            "config": { "mode": "live" }
+        }))
+        .unwrap();
+        eng.update_node(TopologyNode {
+            id: "ch_real".into(),
+            name: "Real_CH".into(),
+            position: canx_core::NodePosition { x: 0.0, y: 100.0 },
+            kind: NodeKind::CanChannel(CanChannelNodeConfig {
+                mapping: ChannelMappingTarget {
+                    driver_kind: HardwareKind::VectorVn1630,
+                    device_serial: "VN1630-REAL-1111".into(),
+                    hardware_channel: 1,
+                    is_virtual: false,
+                },
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        eng.add_edge(TopologyEdge {
+            id: "e_real".into(),
+            source: "ch_real".into(),
+            source_handle: None,
+            target: "bus_real".into(),
+            target_handle: None,
+            bus_tap_ratio: None,
+        })
+        .unwrap();
+
+        eng.add_topology_node(json!({
+            "id": "bus_virt",
+            "kind": "can_bus",
+            "name": "Virt_Bus",
+            "config": { "mode": "live" }
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "ch_virt",
+            "kind": "can_channel",
+            "name": "Virt_CH",
+            "connect_to_bus": "bus_virt"
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "bus_replay",
+            "kind": "can_bus",
+            "name": "Replay_Bus",
+            "config": { "mode": "replay" }
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "ecu_disabled",
+            "kind": "ecu_node",
+            "name": "Disabled_ECU",
+            "connect_to_bus": "bus_virt",
+            "config": { "enabled": false }
+        }))
+        .unwrap();
+        eng.add_topology_node(json!({
+            "id": "ecu_disconnected",
+            "kind": "ecu_node",
+            "name": "Disconnected_ECU",
+            "config": { "enabled": true }
+        }))
+        .unwrap();
+
+        let mcp_url = canx_mcp::start_mcp_server(Arc::new(EngineMcpAdapter(eng.clone())), 0)
+            .await
+            .unwrap();
+
+        // 1. Safe Mode locked -> real-HW bus frame-transmitting RT tools must return isError=true
+        assert!(!eng.safe_mode_unlocked.load(Ordering::Relaxed));
+        for (idx, (tool, args)) in [
+            ("rt_cyclic_control", json!({ "action": "start", "bus_id": "bus_real", "can_id": 0x100, "data": [1, 2], "period_ms": 10 })),
+            ("rt_trigger_control", json!({
+                "action": "add",
+                "condition": { "bus_id": "bus_real", "can_id": 0x200 },
+                "trigger_action": { "kind": "send_frame", "bus_id": "bus_real", "can_id": 0x201, "data": [3, 4] }
+            })),
+            ("rt_isotp_transfer", json!({ "action": "send", "bus_id": "bus_real", "tx_id": 0x7E0, "rx_id": 0x7E8, "data": [0x10, 0x01] })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = post_mcp_jsonrpc(
+                &mcp_url,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            )
+            .await;
+            assert_eq!(resp["result"]["isError"], json!(true), "Expected lock block for {}", tool);
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(txt.contains("MCP 锁") && txt.contains("解锁"), "got: {}", txt);
+        }
+
+        // 2. Virtual bus RT ops & read-only status/monitors succeed while locked
+        let cyc_resp = post_mcp_jsonrpc(
+            &mcp_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "rt_cyclic_control",
+                    "arguments": { "action": "start", "bus_id": "bus_virt", "can_id": 0x120, "data": [1, 2, 3], "period_ms": 50 }
+                }
+            }),
+        )
+        .await;
+        assert!(cyc_resp["result"].get("isError").is_none(), "virt cyclic failed: {:?}", cyc_resp);
+
+        let mon_resp = post_mcp_jsonrpc(
+            &mcp_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "rt_monitor_control",
+                    "arguments": { "action": "add_cycle", "bus_id": "bus_virt", "can_id": 0x120, "expected_period_ms": 50 }
+                }
+            }),
+        )
+        .await;
+        assert!(mon_resp["result"].get("isError").is_none());
+
+        let status_resp = post_mcp_jsonrpc(
+            &mcp_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": { "name": "rt_status", "arguments": {} }
+            }),
+        )
+        .await;
+        assert!(status_resp["result"].get("isError").is_none());
+        assert!(status_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cyclic_tasks"));
+
+        // 3. Unlock Safe Mode -> real-HW bus cyclic task succeeds
+        eng.safe_mode_unlocked.store(true, Ordering::Relaxed);
+        let unlocked_resp = post_mcp_jsonrpc(
+            &mcp_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "rt_cyclic_control",
+                    "arguments": { "action": "start", "bus_id": "bus_real", "can_id": 0x100, "data": [1, 2], "period_ms": 50 }
+                }
+            }),
+        )
+        .await;
+        assert!(unlocked_resp["result"].get("isError").is_none(), "unlocked failed: {:?}", unlocked_resp);
+
+        // 4. Disabled, disconnected, and Replay bus gating via validate_owner_bus
+        let rt_mgr = eng.rt_mgr().unwrap();
+        let bridge = rt_mgr.bridge();
+        assert!(bridge.validate_owner_bus("node:ecu_disabled", "bus_virt").is_err());
+        assert!(bridge.validate_owner_bus("node:ecu_disconnected", "bus_virt").is_err());
+        assert!(bridge.validate_owner_bus("mcp", "bus_replay").is_err());
+        assert!(bridge.validate_owner_bus("mcp", "bus_virt").is_ok());
+
+        eng.rt_cleanup_owner("mcp");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

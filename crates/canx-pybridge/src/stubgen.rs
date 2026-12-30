@@ -121,6 +121,7 @@ class ReceivedFrame:
     data: List[int]
     message_name: Optional[str]
     signals: Dict[str, float]
+    hw_timestamp_ns: Optional[int]
     def sig(self, name: str, default: float = 0.0) -> float: ...
 
 class BusHandle:
@@ -146,6 +147,133 @@ class PortClient:
 class UiClient:
     async def push(self, state: Any) -> None: ...
 
+class RtCyclicClient:
+    async def start(
+        self,
+        bus_id: str,
+        can_id: int,
+        data: Optional[Union[List[int], bytes, bytearray]] = None,
+        *,
+        message: Optional[str] = None,
+        signals: Optional[Dict[str, float]] = None,
+        period_ms: Optional[float] = None,
+        period_us: Optional[int] = None,
+        is_extended: bool = False,
+        is_fd: bool = False,
+        brs: bool = False,
+        e2e: Optional[Dict[str, Any]] = None,
+        max_count: Optional[int] = None,
+        id: Optional[str] = None,
+    ) -> str: ...
+    async def update(
+        self,
+        task_id: str,
+        *,
+        data: Optional[Union[List[int], bytes, bytearray]] = None,
+        signals: Optional[Dict[str, float]] = None,
+        period_ms: Optional[float] = None,
+        period_us: Optional[int] = None,
+    ) -> None: ...
+    async def inject_fault(
+        self,
+        task_id: str,
+        kind: str = "none",
+        *,
+        count: Optional[int] = None,
+        xor_mask: Optional[int] = None,
+        delta: Optional[int] = None,
+    ) -> None: ...
+    async def pause(self, task_id: str) -> None: ...
+    async def resume(self, task_id: str) -> None: ...
+    async def stop(self, task_id: str) -> None: ...
+
+class RtTriggerClient:
+    async def add(
+        self,
+        condition: Dict[str, Any],
+        action: Dict[str, Any],
+        *,
+        delay_us: int = 0,
+        delay_ms: Optional[float] = None,
+        one_shot: bool = False,
+        cooldown_us: int = 0,
+        enabled: bool = True,
+        name: Optional[str] = None,
+        id: Optional[str] = None,
+    ) -> str: ...
+    async def stats(self, trigger_id: str) -> Dict[str, Any]: ...
+    async def remove(self, trigger_id: str) -> None: ...
+
+class RtMonitorClient:
+    async def cycle(
+        self,
+        bus_id: str,
+        can_id: int,
+        expected_period_ms: Optional[float] = None,
+        *,
+        expected_period_us: Optional[int] = None,
+        tolerance_pct: float = 10.0,
+        id: Optional[str] = None,
+    ) -> str: ...
+    async def cycle_stats(self, monitor_id: str) -> Dict[str, Any]: ...
+    async def latency(
+        self,
+        req_bus_id: str,
+        req_id: int,
+        resp_bus_id: str,
+        resp_id: int,
+        *,
+        timeout_ms: float = 1000.0,
+        timeout_us: Optional[int] = None,
+        req_byte_filter: Optional[Dict[str, Any]] = None,
+        resp_byte_filter: Optional[Dict[str, Any]] = None,
+        id: Optional[str] = None,
+    ) -> str: ...
+    async def latency_stats(self, monitor_id: str) -> Dict[str, Any]: ...
+    async def remove(self, monitor_id: str) -> None: ...
+
+class RtIsoTpClient:
+    async def send(
+        self,
+        bus_id: str,
+        tx_id: int,
+        rx_id: int,
+        data: Union[bytes, bytearray, Sequence[int]],
+        *,
+        is_extended: bool = False,
+        is_fd: bool = False,
+        brs: bool = False,
+        stmin_ms: float = 0.0,
+        bs: int = 0,
+        padding_byte: Optional[int] = 0xAA,
+        n_bs_timeout_ms: int = 1000,
+        n_cr_timeout_ms: int = 1000,
+    ) -> None: ...
+    async def request(
+        self,
+        bus_id: str,
+        tx_id: int,
+        rx_id: int,
+        data: Union[bytes, bytearray, Sequence[int]],
+        *,
+        timeout_ms: float = 2000.0,
+        is_extended: bool = False,
+        is_fd: bool = False,
+        brs: bool = False,
+        stmin_ms: float = 0.0,
+        bs: int = 0,
+        padding_byte: Optional[int] = 0xAA,
+        n_bs_timeout_ms: int = 1000,
+        n_cr_timeout_ms: int = 1000,
+    ) -> bytes: ...
+
+class RtClient:
+    owner_id: str
+    cyclic: RtCyclicClient
+    trigger: RtTriggerClient
+    monitor: RtMonitorClient
+    isotp: RtIsoTpClient
+
 class Context:
     node_id: str
     buses: List[str]
@@ -153,6 +281,7 @@ class Context:
     log: LoggerClient
     port: PortClient
     ui: UiClient
+    rt: RtClient
     def bus(self, bus_id: Optional[str] = None) -> BusHandle: ...
     async def sleep_ms(self, ms: float) -> None: ...
     async def wait_for_signal(self, message: str, signal: str, predicate: Callable[[float], bool], timeout_sec: float = 5.0, bus_id: Optional[str] = None) -> float: ...
@@ -201,6 +330,8 @@ class TestContext(Context):
     def expect(self, condition: bool, message: str, *, detail: Optional[str] = None, fatal: bool = True, ident: Optional[str] = None) -> bool: ...
     def expect_eq(self, actual: Any, expected: Any, message: str = "", *, tol: Optional[float] = None, fatal: bool = True, ident: Optional[str] = None) -> bool: ...
     def expect_range(self, actual: float, low: float, high: float, message: str = "", *, fatal: bool = True, ident: Optional[str] = None) -> bool: ...
+    async def assert_cycle_timing(self, monitor_id: str, *, max_jitter_ms: Optional[float] = None, max_violations: int = 0, min_samples: int = 1, max_dropped: Optional[int] = None, message: str = "", fatal: bool = True, ident: Optional[str] = None) -> Dict[str, Any]: ...
+    async def assert_latency(self, monitor_id: str, *, max_p99_ms: Optional[float] = None, max_avg_ms: Optional[float] = None, max_max_ms: Optional[float] = None, max_timeouts: int = 0, min_samples: int = 1, message: str = "", fatal: bool = True, ident: Optional[str] = None) -> Dict[str, Any]: ...
 
 class TestCaseDef:
     id: str
@@ -263,5 +394,37 @@ fn sanitize_ident(raw: &str) -> String {
         "_unnamed".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_sdk_stub_includes_rt_and_test_assertions() {
+        let tmp = std::env::temp_dir().join(format!("canx_stub_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let bus_dbcs = HashMap::new();
+        generate_python_stubs(&tmp, &bus_dbcs, &[]).expect("generate_python_stubs");
+
+        let pyi = fs::read_to_string(tmp.join(".canx").join("stubs").join("canx_sdk.pyi"))
+            .expect("read canx_sdk.pyi");
+        for needle in [
+            "class RtCyclicClient:",
+            "class RtTriggerClient:",
+            "class RtMonitorClient:",
+            "class RtIsoTpClient:",
+            "class RtClient:",
+            "rt: RtClient",
+            "async def assert_cycle_timing(",
+            "async def assert_latency(",
+            "hw_timestamp_ns: Optional[int]",
+        ] {
+            assert!(pyi.contains(needle), "missing `{needle}` in canx_sdk.pyi");
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

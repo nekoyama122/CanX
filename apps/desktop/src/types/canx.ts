@@ -63,10 +63,13 @@ export interface TestReportConfig {
   default_setup_info: [string, string][];
 }
 
+export type ScriptRuntime = "auto" | "python" | "rhai";
+
 export interface ScriptNodeConfig {
   script_path: string;
   enabled: boolean;
   auto_start: boolean;
+  runtime?: ScriptRuntime;
   args?: Record<string, string>;
   disabled_case_ids?: string[];
   stop_on_fail?: boolean;
@@ -345,6 +348,7 @@ export interface WorkspaceInfo {
 
 export interface CanFrame {
   timestamp_us: number;
+  hw_timestamp_ns?: number | null;
   bus_id: string;
   channel: number;
   id: number;
@@ -1023,3 +1027,274 @@ export type CharacteristicValue =
       axis_y_editable: boolean;
     }
   | { kind: "ascii"; text: string };
+
+// =========================================================================
+// Phase 1–3 Real-Time Engine (`canx-rt`) Types
+// =========================================================================
+
+export type E2eProfile =
+  | "profile1"
+  | "profile2"
+  | "profile4"
+  | "profile5"
+  | "profile6"
+  | "profile11"
+  | "custom_crc";
+
+export type E2eDataIdMode = "all16_bit" | "alternating" | "lower8_bit" | "nibble";
+
+export interface E2eConfig {
+  profile: E2eProfile;
+  data_id?: number;
+  data_id_list?: number[];
+  data_id_mode?: E2eDataIdMode;
+  crc_byte_offset?: number;
+  counter_bit_offset?: number;
+  counter_max?: number | null;
+  custom_crc_algo?: string | null;
+}
+
+export type CyclicFault =
+  | { kind: "none" }
+  | { kind: "drop"; count?: number | null }
+  | { kind: "stop" }
+  | { kind: "bad_crc"; xor_mask?: number | null }
+  | { kind: "freeze_counter" }
+  | { kind: "jump_counter"; delta: number };
+
+export type CyclicPayload =
+  | { kind: "raw"; data: number[] }
+  | { kind: "signals"; message: string; signals: Record<string, number> };
+
+export interface CyclicTaskConfig {
+  id?: string | null;
+  owner_id: string;
+  bus_id: string;
+  can_id: number;
+  is_extended?: boolean;
+  is_fd?: boolean;
+  brs?: boolean;
+  period_us: number;
+  payload: CyclicPayload;
+  e2e?: E2eConfig | null;
+  max_count?: number | null;
+}
+
+export interface CyclicTaskUpdate {
+  data?: number[] | null;
+  signals?: Record<string, number> | null;
+  period_us?: number | null;
+}
+
+export interface CyclicTaskStats {
+  id: string;
+  owner_id: string;
+  bus_id: string;
+  can_id: number;
+  is_extended: boolean;
+  is_fd: boolean;
+  period_us: number;
+  paused: boolean;
+  fault: CyclicFault;
+  tx_count: number;
+  dropped_count: number;
+  error_count: number;
+  last_tx_us: number | null;
+  last_jitter_us: number;
+  max_abs_jitter_us: number;
+}
+
+export interface ByteMaskMatch {
+  offset: number;
+  mask: number;
+  value: number;
+}
+
+export type CompareOp = "eq" | "ne" | "gt" | "ge" | "lt" | "le";
+
+export interface SignalPredicate {
+  message?: string | null;
+  signal: string;
+  op: CompareOp;
+  value: number;
+}
+
+export interface TriggerCondition {
+  bus_id?: string | null;
+  can_id?: number | null;
+  id_mask?: number | null;
+  byte_matches?: ByteMaskMatch[];
+  signal_matches?: SignalPredicate[];
+}
+
+export type TriggerAction =
+  | {
+      kind: "send_frame";
+      bus_id?: string | null;
+      can_id: number;
+      data: number[];
+      is_extended?: boolean;
+      is_fd?: boolean;
+      brs?: boolean;
+    }
+  | {
+      kind: "send_signal";
+      bus_id?: string | null;
+      message: string;
+      signals: Record<string, number>;
+    }
+  | {
+      kind: "set_sys_var";
+      name: string;
+      value: SysVarValue;
+    }
+  | {
+      kind: "stop_cyclic_task";
+      task_id: string;
+    };
+
+export interface TriggerRuleConfig {
+  id?: string | null;
+  owner_id: string;
+  name?: string | null;
+  condition: TriggerCondition;
+  action: TriggerAction;
+  delay_us?: number;
+  one_shot?: boolean;
+  cooldown_us?: number;
+  enabled?: boolean;
+}
+
+export interface TriggerStats {
+  id: string;
+  owner_id: string;
+  name?: string | null;
+  hit_count: number;
+  action_count: number;
+  delay_us: number;
+  one_shot: boolean;
+  enabled: boolean;
+  last_hit_us: number | null;
+  last_exec_latency_us: number | null;
+}
+
+export interface CycleMonitorConfig {
+  id?: string | null;
+  owner_id: string;
+  bus_id: string;
+  can_id: number;
+  expected_period_us: number;
+  tolerance_pct?: number;
+}
+
+export interface CycleMonitorStats {
+  id: string;
+  owner_id: string;
+  bus_id: string;
+  can_id: number;
+  expected_period_us: number;
+  tolerance_pct: number;
+  sample_count: number;
+  delta_count: number;
+  min_us?: number | null;
+  max_us?: number | null;
+  avg_us: number;
+  jitter_us: number;
+  peak_to_peak_jitter_us: number;
+  violations: number;
+  dropped_est: number;
+  uses_hw_timestamp: boolean;
+}
+
+export interface LatencyMonitorConfig {
+  id?: string | null;
+  owner_id: string;
+  req_bus_id: string;
+  req_id: number;
+  resp_bus_id: string;
+  resp_id: number;
+  timeout_us: number;
+  req_byte_filter?: ByteMaskMatch | null;
+  resp_byte_filter?: ByteMaskMatch | null;
+}
+
+export interface LatencyMonitorStats {
+  id: string;
+  owner_id: string;
+  req_id: number;
+  resp_id: number;
+  timeout_us: number;
+  sample_count: number;
+  min_us?: number | null;
+  max_us?: number | null;
+  avg_us: number;
+  p99_us?: number | null;
+  timeouts: number;
+}
+
+export interface RhaiNodeStatus {
+  node_id: string;
+  name?: string | null;
+  script_path: string;
+  bus_ids?: string[];
+  active_timers?: number;
+  call_count?: number;
+  op_count?: number;
+  timer_count?: number;
+  tripped: boolean;
+  last_error?: string | null;
+}
+
+export interface IsoTpConfig {
+  owner_id: string;
+  bus_id: string;
+  tx_id: number;
+  rx_id: number;
+  is_extended?: boolean;
+  is_fd?: boolean;
+  brs?: boolean;
+  stmin_ms?: number;
+  bs?: number;
+  padding_byte?: number | null;
+  n_bs_timeout_ms?: number;
+  n_cr_timeout_ms?: number;
+}
+
+export interface IsoTpSessionStats {
+  session_id: string;
+  owner_id: string;
+  bus_id: string;
+  tx_id: number;
+  rx_id: number;
+  tx_pdus: number;
+  rx_pdus: number;
+  active: boolean;
+}
+
+export interface RtCleanupReport {
+  owner_id: string;
+  cyclic_removed: number;
+  triggers_removed: number;
+  monitors_removed: number;
+  isotp_removed: number;
+  rhai_removed: number;
+}
+
+export interface RtStatusSnapshot {
+  running: boolean;
+  timer_thread_active: boolean;
+  timer_wakeup_count: number;
+  cyclic_tasks: CyclicTaskStats[];
+  triggers: TriggerStats[];
+  cycle_monitors: CycleMonitorStats[];
+  latency_monitors: LatencyMonitorStats[];
+  rhai_nodes: RhaiNodeStatus[];
+  isotp_sessions: IsoTpSessionStats[];
+}
+
+export type RtCyclicTaskStats = CyclicTaskStats;
+export type RtTriggerStats = TriggerStats;
+export type RtCycleMonitorStats = CycleMonitorStats;
+export type RtLatencyMonitorStats = LatencyMonitorStats;
+export type RtRhaiNodeStatus = RhaiNodeStatus;
+export type RtIsoTpStats = IsoTpSessionStats;

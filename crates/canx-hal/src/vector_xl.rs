@@ -8,7 +8,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 // ============================================================================
@@ -20,6 +20,7 @@ pub type XlStatus = i16;
 pub type XlPortHandle = i32; // Windows x64 C `long` is 32-bit
 pub type XlAccess = u64;
 pub type XlUint64 = u64;
+pub type XlHandle = *mut std::ffi::c_void;
 
 pub const XL_SUCCESS: XlStatus = 0;
 pub const XL_ERR_QUEUE_IS_EMPTY: XlStatus = 10;
@@ -309,6 +310,8 @@ type FnXlCanTransmitEx =
     unsafe extern "C" fn(XlPortHandle, XlAccess, u32, *mut u32, *mut XlCanTxEvent) -> XlStatus;
 type FnXlReceive = unsafe extern "C" fn(XlPortHandle, *mut u32, *mut XlEvent) -> XlStatus;
 type FnXlCanReceive = unsafe extern "C" fn(XlPortHandle, *mut XlCanRxEvent) -> XlStatus;
+type FnXlSetNotification =
+    unsafe extern "C" fn(XlPortHandle, *mut XlHandle, i32) -> XlStatus;
 
 // ============================================================================
 // Helper Conversions (DLC, Timing, Hardware Names, C Strings)
@@ -734,6 +737,7 @@ struct VectorXlApi {
     xl_can_transmit_ex: Option<FnXlCanTransmitEx>,
     xl_receive: FnXlReceive,
     xl_can_receive: Option<FnXlCanReceive>,
+    xl_set_notification: Option<FnXlSetNotification>,
 }
 
 unsafe impl Send for VectorXlApi {}
@@ -794,6 +798,10 @@ impl VectorXlApi {
                 .get::<FnXlCanReceive>(b"xlCanReceive\0")
                 .ok()
                 .map(|s| *s);
+            let xl_set_notification: Option<FnXlSetNotification> = lib
+                .get::<FnXlSetNotification>(b"xlSetNotification\0")
+                .ok()
+                .map(|s| *s);
 
             Ok(Arc::new(Self {
                 _lib: lib,
@@ -814,6 +822,7 @@ impl VectorXlApi {
                 xl_can_transmit_ex,
                 xl_receive,
                 xl_can_receive,
+                xl_set_notification,
             }))
         }
     }
@@ -1231,6 +1240,8 @@ pub struct VectorXlChannelSession {
     error_count: AtomicU64,
     bus_off: AtomicBool,
     closed: AtomicBool,
+    /// Win32 event handle returned by `xlSetNotification` (owned by Vector XL; do NOT CloseHandle)
+    rx_event_handle: AtomicUsize,
 }
 
 unsafe impl Send for VectorXlChannelSession {}
@@ -1434,6 +1445,22 @@ impl VectorXlChannelSession {
             api.loaded_path
         );
 
+        let mut rx_event_raw: usize = 0;
+        if let Some(set_notif) = api.xl_set_notification {
+            let mut xl_handle: XlHandle = std::ptr::null_mut();
+            let st_notif = unsafe { set_notif(port_handle, &mut xl_handle, 1) };
+            if st_notif == XL_SUCCESS && !xl_handle.is_null() {
+                rx_event_raw = xl_handle as usize;
+            } else {
+                tracing::debug!(
+                    "xlSetNotification unavailable/failed for {} CH{}: {}",
+                    target.serial,
+                    target.hw_channel_1based,
+                    api.err_text(st_notif)
+                );
+            }
+        }
+
         Ok(Arc::new(Self {
             api,
             port_handle: Mutex::new(port_handle),
@@ -1450,6 +1477,7 @@ impl VectorXlChannelSession {
             error_count: AtomicU64::new(0),
             bus_off: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            rx_event_handle: AtomicUsize::new(rx_event_raw),
         }))
     }
 
@@ -1628,6 +1656,7 @@ impl VectorXlChannelSession {
                     break;
                 }
 
+                let hw_timestamp_ns = (rx_ev.time_stamp > 0).then_some(rx_ev.time_stamp);
                 let ts_us = if rx_ev.time_stamp > 0 {
                     rx_ev.time_stamp / 1000
                 } else {
@@ -1653,6 +1682,7 @@ impl VectorXlChannelSession {
                         self.rx_count.fetch_add(1, Ordering::Relaxed);
                         frames.push(CanFrame {
                             timestamp_us: ts_us,
+                            hw_timestamp_ns,
                             bus_id: self.bus_id.clone(),
                             channel: self.logical_channel,
                             id,
@@ -1673,6 +1703,7 @@ impl VectorXlChannelSession {
                         self.error_count.fetch_add(1, Ordering::Relaxed);
                         frames.push(CanFrame {
                             timestamp_us: ts_us,
+                            hw_timestamp_ns,
                             bus_id: self.bus_id.clone(),
                             channel: self.logical_channel,
                             id: 0,
@@ -1711,6 +1742,7 @@ impl VectorXlChannelSession {
                             self.rx_count.fetch_add(1, Ordering::Relaxed);
                             frames.push(CanFrame {
                                 timestamp_us: ts_us,
+                                hw_timestamp_ns,
                                 bus_id: self.bus_id.clone(),
                                 channel: self.logical_channel,
                                 id,
@@ -1745,6 +1777,7 @@ impl VectorXlChannelSession {
                     break;
                 }
 
+                let hw_timestamp_ns = (ev.time_stamp > 0).then_some(ev.time_stamp);
                 let ts_us = if ev.time_stamp > 0 {
                     ev.time_stamp / 1000
                 } else {
@@ -1782,6 +1815,7 @@ impl VectorXlChannelSession {
 
                         frames.push(CanFrame {
                             timestamp_us: ts_us,
+                            hw_timestamp_ns,
                             bus_id: self.bus_id.clone(),
                             channel: self.logical_channel,
                             id,
@@ -1810,6 +1844,15 @@ impl VectorXlChannelSession {
         frames
     }
 
+    /// Hardware RX notification Win32 event handle (owned by Vector XL; do NOT CloseHandle).
+    pub fn rx_event_handle(&self) -> Option<usize> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let h = self.rx_event_handle.load(Ordering::Acquire);
+        (h != 0).then_some(h)
+    }
+
     pub fn stats(&self) -> ChannelRuntimeStats {
         ChannelRuntimeStats {
             channel_index: self.hw_channel,
@@ -1828,6 +1871,8 @@ impl VectorXlChannelSession {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Clear rx_event_handle without CloseHandle: Vector XL owns it and frees it in xlClosePort.
+        self.rx_event_handle.store(0, Ordering::Release);
         let mut ph_guard = self.port_handle.lock();
         let ph = *ph_guard;
         if ph != XL_INVALID_PORTHANDLE {
@@ -1976,6 +2021,153 @@ pub fn enumerate_all_devices() -> Vec<DetectedDevice> {
     scan_all_hardware().devices
 }
 
+// ============================================================================
+// Event-Driven RX Notification Wait & Win32 Manual-Reset Event Helpers
+// ============================================================================
+
+#[cfg(windows)]
+mod win_events {
+    use std::ffi::c_void;
+
+    pub type WinHandle = *mut c_void;
+    pub const MAXIMUM_WAIT_OBJECTS: usize = 64;
+    pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> WinHandle;
+        fn SetEvent(h_event: WinHandle) -> i32;
+        fn CloseHandle(h_object: WinHandle) -> i32;
+        fn WaitForSingleObject(h_handle: WinHandle, dw_milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const WinHandle,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+    }
+
+    pub fn create_manual_reset_event() -> Option<usize> {
+        let h = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        if h.is_null() {
+            None
+        } else {
+            Some(h as usize)
+        }
+    }
+
+    pub fn signal_event(handle: usize) {
+        if handle != 0 {
+            unsafe {
+                let _ = SetEvent(handle as WinHandle);
+            }
+        }
+    }
+
+    pub fn close_win_handle(handle: usize) {
+        if handle != 0 {
+            unsafe {
+                let _ = CloseHandle(handle as WinHandle);
+            }
+        }
+    }
+
+    pub fn wait_for_rx_events(
+        handles: &[usize],
+        stop_event_handle: usize,
+        fallback_timeout_ms: u32,
+    ) {
+        let mut unique: Vec<WinHandle> = Vec::with_capacity(handles.len().min(MAXIMUM_WAIT_OBJECTS));
+        for &h in handles {
+            if h != 0 {
+                let wh = h as WinHandle;
+                if !unique.contains(&wh) {
+                    unique.push(wh);
+                }
+            }
+        }
+
+        let stop_slots = usize::from(stop_event_handle != 0);
+        let timeout = fallback_timeout_ms.max(1);
+        if unique.is_empty() || (unique.len() + stop_slots) > MAXIMUM_WAIT_OBJECTS {
+            if stop_event_handle != 0 {
+                unsafe {
+                    let _ = WaitForSingleObject(stop_event_handle as WinHandle, timeout);
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(timeout as u64));
+            }
+            return;
+        }
+
+        let mut wait_handles = Vec::with_capacity(unique.len() + stop_slots);
+        if stop_event_handle != 0 {
+            wait_handles.push(stop_event_handle as WinHandle);
+        }
+        wait_handles.extend(unique);
+
+        let res = unsafe {
+            WaitForMultipleObjects(
+                wait_handles.len() as u32,
+                wait_handles.as_ptr(),
+                0, // wake when any handle is signaled
+                timeout,
+            )
+        };
+        if res == WAIT_FAILED {
+            std::thread::sleep(std::time::Duration::from_millis(timeout as u64));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_events {
+    pub fn create_manual_reset_event() -> Option<usize> {
+        None
+    }
+
+    pub fn signal_event(_handle: usize) {}
+
+    pub fn close_win_handle(_handle: usize) {}
+
+    pub fn wait_for_rx_events(
+        _handles: &[usize],
+        _stop_event_handle: usize,
+        fallback_timeout_ms: u32,
+    ) {
+        std::thread::sleep(std::time::Duration::from_millis(
+            fallback_timeout_ms.max(1) as u64,
+        ));
+    }
+}
+
+/// Create a Windows manual-reset event object (returns `None` on non-Windows).
+pub fn create_manual_reset_event() -> Option<usize> {
+    win_events::create_manual_reset_event()
+}
+
+/// Signal a Windows event handle created by `create_manual_reset_event()`.
+pub fn signal_event(handle: usize) {
+    win_events::signal_event(handle);
+}
+
+/// Close a Windows handle created by `create_manual_reset_event()`.
+/// Never call this on `VectorXlChannelSession::rx_event_handle()`, which is owned by Vector XL.
+pub fn close_win_handle(handle: usize) {
+    win_events::close_win_handle(handle);
+}
+
+/// Wait on Vector XL notification handles (`xlSetNotification`) and an optional stop event,
+/// falling back cleanly to a bounded sleep / `WaitForSingleObject` when handles are empty or >63.
+pub fn wait_for_rx_events(handles: &[usize], stop_event_handle: usize, fallback_timeout_ms: u32) {
+    win_events::wait_for_rx_events(handles, stop_event_handle, fallback_timeout_ms);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2077,5 +2269,26 @@ mod tests {
         // FD-enabled channel accepts all of them
         assert!(validate_can20_guard(true, "XL CH1", &fd_flag_frame).is_ok());
         assert!(validate_can20_guard(true, "XL CH1", &long_payload).is_ok());
+    }
+
+    #[test]
+    fn test_win_event_helpers_and_wait_for_rx_events() {
+        // Empty handles fallback completes cleanly
+        wait_for_rx_events(&[], 0, 1);
+
+        #[cfg(windows)]
+        {
+            let ev = create_manual_reset_event().expect("CreateEventW should succeed");
+            let stop_ev = create_manual_reset_event().expect("CreateEventW stop should succeed");
+
+            // Signaling stop wakes wait_for_rx_events immediately even with 1000ms timeout
+            signal_event(stop_ev);
+            let t0 = std::time::Instant::now();
+            wait_for_rx_events(&[ev], stop_ev, 1000);
+            assert!(t0.elapsed() < std::time::Duration::from_millis(250));
+
+            close_win_handle(ev);
+            close_win_handle(stop_ev);
+        }
     }
 }

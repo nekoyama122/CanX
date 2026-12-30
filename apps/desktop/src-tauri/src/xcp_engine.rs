@@ -2099,6 +2099,7 @@ ASAP2_VERSION 1 71
         // Feed DTO containing both sigA and sigB
         sess.on_can_frame(&CanFrame {
             timestamp_us: 5000,
+            hw_timestamp_ns: None,
             bus_id: "bus_live".into(),
             channel: 1,
             id: 0x621,

@@ -402,6 +402,13 @@ pub enum CoreToPyMessage {
         #[serde(default)]
         error: Option<String>,
     },
+    RtResponse {
+        req_id: String,
+        ok: bool,
+        data: serde_json::Value,
+        #[serde(default)]
+        error: Option<String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -544,6 +551,18 @@ pub enum PyToCoreMessage {
     PushUiState {
         node_id: String,
         state: serde_json::Value,
+    },
+    RtCommand {
+        req_id: String,
+        owner_id: String,
+        op: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    UpdateFrameFilter {
+        node_id: String,
+        bus_ids: Vec<String>,
+        can_ids: Vec<u32>,
     },
 }
 
@@ -812,5 +831,88 @@ mod tests {
         };
         let v3: serde_json::Value = serde_json::to_value(&sv_msg).unwrap();
         assert_eq!(v3["type"], "sysvar_changed");
+    }
+
+    #[test]
+    fn rt_messages_serde_roundtrip_and_defaults() {
+        let resp = CoreToPyMessage::RtResponse {
+            req_id: "req-1".to_string(),
+            ok: true,
+            data: serde_json::json!({"task_id": "t1"}),
+            error: None,
+        };
+        let resp_val: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_val["type"], "rt_response");
+        assert_eq!(resp_val["req_id"], "req-1");
+        assert_eq!(resp_val["ok"], true);
+        assert_eq!(resp_val["data"]["task_id"], "t1");
+
+        let resp_minimal: CoreToPyMessage =
+            serde_json::from_str(r#"{"type":"rt_response","req_id":"r2","ok":false,"data":{}}"#)
+                .expect("deserialize minimal rt_response");
+        match resp_minimal {
+            CoreToPyMessage::RtResponse {
+                req_id,
+                ok,
+                data,
+                error,
+            } => {
+                assert_eq!(req_id, "r2");
+                assert!(!ok);
+                assert_eq!(data, serde_json::json!({}));
+                assert_eq!(error, None);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let cmd_json = r#"{"type":"rt_command","req_id":"r3","owner_id":"auto:run1","op":"cyclic.start"}"#;
+        let cmd: PyToCoreMessage = serde_json::from_str(cmd_json).expect("deserialize rt_command");
+        match &cmd {
+            PyToCoreMessage::RtCommand {
+                req_id,
+                owner_id,
+                op,
+                params,
+            } => {
+                assert_eq!(req_id, "r3");
+                assert_eq!(owner_id, "auto:run1");
+                assert_eq!(op, "cyclic.start");
+                assert_eq!(params, &serde_json::Value::Null);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let cmd_val: serde_json::Value = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(cmd_val["type"], "rt_command");
+        assert_eq!(cmd_val["owner_id"], "auto:run1");
+
+        let filter_msg = PyToCoreMessage::UpdateFrameFilter {
+            node_id: "ecu_bms".to_string(),
+            bus_ids: vec!["bus_pt".to_string()],
+            can_ids: vec![0x100, 0x201],
+        };
+        let filter_str = serde_json::to_string(&filter_msg).unwrap();
+        let filter_val: serde_json::Value = serde_json::from_str(&filter_str).unwrap();
+        assert_eq!(filter_val["type"], "update_frame_filter");
+        assert_eq!(filter_val["node_id"], "ecu_bms");
+        assert_eq!(filter_val["bus_ids"], serde_json::json!(["bus_pt"]));
+        assert_eq!(filter_val["can_ids"], serde_json::json!([256, 513]));
+
+        let filter_roundtrip: PyToCoreMessage = serde_json::from_str(&filter_str).unwrap();
+        match filter_roundtrip {
+            PyToCoreMessage::UpdateFrameFilter {
+                node_id,
+                bus_ids,
+                can_ids,
+            } => {
+                assert_eq!(node_id, "ecu_bms");
+                assert_eq!(bus_ids, vec!["bus_pt"]);
+                assert_eq!(can_ids, vec![0x100, 0x201]);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let set_sv_json = r#"{"type":"set_sysvar","node_id":"n1","name":"G::X","value":{"type":"int","value":7}}"#;
+        let set_sv: PyToCoreMessage = serde_json::from_str(set_sv_json).expect("set_sysvar preserved");
+        assert!(matches!(set_sv, PyToCoreMessage::SetSysVar { .. }));
     }
 }
