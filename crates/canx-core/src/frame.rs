@@ -17,7 +17,7 @@ pub struct CanFrame {
     pub hw_timestamp_ns: Option<u64>,
     /// Logical CAN bus node ID in topology
     pub bus_id: String,
-    /// Hardware channel index (1-based, e.g., 1..=4 for VN1630, 0 for virtual/internal)
+    /// Hardware channel index (1-based, e.g., 1..=4 for hardware/virtual channels, 0 for internal)
     pub channel: u8,
     /// Arbitration CAN ID (11-bit standard or 29-bit extended)
     pub id: u32,
@@ -33,7 +33,7 @@ pub struct CanFrame {
     pub dlc: u8,
     pub data: Vec<u8>,
     pub direction: FrameDirection,
-    /// Originating node ID or name (e.g. "vn1630_1:ch1", "bms_sim", "replay_1")
+    /// Originating node ID or name (e.g. "CANX-VIRT-0001:ch1", "bms_sim", "replay_1")
     pub source: String,
 }
 

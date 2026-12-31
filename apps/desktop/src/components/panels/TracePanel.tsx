@@ -1109,7 +1109,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
     manualRefreshTick,
   ]);
 
-  // Apply CANoe-style Analysis Filters (Stop Filter, Pass Filter, Changed Events Only)
+  // Apply Analysis Filters (Stop Filter, Pass Filter, Changed Events Only)
   const filteredChrono = useMemo(() => {
     let list = entries;
     if (filterActive) {
@@ -1851,7 +1851,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         border: "1px solid var(--border-strong)",
       }}
     >
-      {/* CANoe-style Dense Top Icon Toolbar */}
+      {/* Dense Top Icon Toolbar */}
       <div className="ind-toolbar" style={{ border: "none", borderBottom: "1px solid var(--border-strong)", borderRadius: 0 }}>
         <button
           className={`btn btn-icon ${paused ? "btn-active" : "btn-ghost"}`}
@@ -1960,7 +1960,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
             className="btn btn-sm btn-ghost"
             disabled={connectedBusIds.length === 0}
             onClick={handleExportAsc}
-            title="导出为 Vector CANoe .asc 日志"
+            title="导出为 ASCII (.asc) 日志"
           >
             <Download size={12} /> .asc
           </button>
@@ -2008,7 +2008,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
                 setSelectedStatIds(new Set());
               }}
             >
-            {/* CANoe Filter Active/Deactivated Banner */}
+            {/* Filter Active/Deactivated Banner */}
             <div
               style={{
                 padding: "5px 8px",
@@ -2096,7 +2096,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
           </>
         )}
 
-        {/* CANoe-style Trace Statistics Pane (Statistics... | Minimum | Maximum | Average | Count) */}
+        {/* Trace Statistics Pane (Statistics... | Minimum | Maximum | Average | Count) */}
         {showStatsPane && (
           <>
             <aside
@@ -2631,7 +2631,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({ nodeId }) => {
         </div>
       </div>
 
-      {/* Bottom CANoe-style Time & Bus Sheet Tabs Status Bar */}
+      {/* Bottom Time & Bus Sheet Tabs Status Bar */}
       <div className="ind-statusbar">
         <div style={{ display: "flex", alignItems: "center", gap: 14, fontFamily: "var(--font-mono)" }}>
           <span>

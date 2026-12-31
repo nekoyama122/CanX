@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 // ============================================================================
 // Vector XL Driver Library (`vxlapi64.dll`) Exact 64-bit Windows C ABI
-// Verified byte-for-byte against official Vector vxlapi.h / python-can layouts
+// 64-bit Windows C ABI layout for dynamic interop with user-installed vxlapi64.dll
 // ============================================================================
 
 pub type XlStatus = i16;
@@ -530,7 +530,7 @@ fn scan_dir_for_vxlapi64(root: &Path, max_depth: usize, found: &mut Vec<PathBuf>
             subdirs.push(entry.path());
         }
     }
-    // Sort descending so newer versioned directories (e.g. CANoe 17 before CANoe 11, XL Driver 20.x before 10.x) come first
+    // Sort descending so newer versioned Vector driver directories (e.g. XL Driver 20.x before 10.x) come first
     subdirs.sort_by(|a, b| {
         b.to_string_lossy()
             .to_ascii_lowercase()
@@ -590,7 +590,7 @@ fn discover_fast_vxlapi64_candidates() -> (Vec<String>, HashSet<String>) {
     let common_pf86 = std::env::var("CommonProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)\Common Files".to_string());
 
     let well_known = [
-        // Vector Platform Manager (standard on CANoe 11/16/17 + Vector Hardware Manager setups)
+        // Vector Platform Manager (standard on Vector Hardware Manager / Vector runtime setups)
         Path::new(&pf86).join(r"Vector Platform Manager\VtpDrivers\Common\vxlapi64.dll"),
         Path::new(&pf).join(r"Vector Platform Manager\VtpDrivers\Common\vxlapi64.dll"),
         // Vector XL Driver Library
@@ -684,7 +684,7 @@ fn discover_deep_vxlapi64_candidates(seen: &mut HashSet<String>) -> Vec<String> 
 
 /// Discover candidate `vxlapi64.dll` locations in priority order.
 /// Short-circuits immediately when any concrete Fast Path DLL file exists on disk so machines
-/// with many Vector/CANoe installs avoid walking tens of thousands of files.
+/// with many third-party Vector installs avoid walking tens of thousands of files.
 pub fn discover_vxlapi64_candidates() -> Vec<String> {
     let (mut out, mut seen) = discover_fast_vxlapi64_candidates();
     let has_concrete_fast_hit = out
@@ -1150,7 +1150,7 @@ impl VectorXlProbe {
 
         if fast_loaded.is_empty() && deep_loaded.is_empty() {
             let msg = format!(
-                "未检测到 Vector XL 驱动 (vxlapi64.dll)，已检查 {} 个候选路径（含 System32、Vector Platform Manager、XL Driver Library、CANoe 等目录）。可在通道映射界面手动指定 vxlapi64.dll，或切换使用内置 Virtual VN1630。",
+                "未检测到 Vector XL 驱动 (vxlapi64.dll)，已检查 {} 个候选路径（含 System32、Vector Platform Manager、XL Driver Library 等目录）。可在通道映射界面手动指定 vxlapi64.dll，或切换使用内置 CanX Virtual CAN。",
                 tried_paths.len()
             );
             tracing::info!("{}", msg);
@@ -2010,13 +2010,13 @@ impl CanDriver for VectorVn1630Driver {
 
 /// Scan all available devices and return detailed Vector XL driver diagnostics.
 pub fn scan_all_hardware() -> HardwareScanResult {
-    let mut devices = vec![crate::VirtualVn1630Driver::new("VN1630-VIRT-0001").info()];
+    let mut devices = vec![crate::CanxVirtualDriver::new(canx_core::CANX_VIRTUAL_SERIAL).info()];
     let (xl_devices, vector_xl) = VectorXlProbe::detect_with_diagnostics();
     devices.extend(xl_devices);
     HardwareScanResult { devices, vector_xl }
 }
 
-/// Enumerate all available devices: always includes built-in Virtual VN1630 plus any detected real hardware.
+/// Enumerate all available devices: always includes built-in CanX Virtual CAN plus any detected real hardware.
 pub fn enumerate_all_devices() -> Vec<DetectedDevice> {
     scan_all_hardware().devices
 }
@@ -2237,8 +2237,8 @@ mod tests {
 
         let scan = scan_all_hardware();
         assert!(
-            scan.devices.iter().any(|d| d.is_virtual && d.serial == "VN1630-VIRT-0001"),
-            "Built-in Virtual VN1630 must always be present"
+            scan.devices.iter().any(|d| d.is_virtual && d.serial == canx_core::CANX_VIRTUAL_SERIAL),
+            "Built-in CanX Virtual CAN must always be present"
         );
         assert!(!scan.vector_xl.tried_paths.is_empty());
     }

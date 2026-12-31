@@ -31,7 +31,7 @@ import {
 } from "./SignalSearchModal";
 import "./scopePanelOverrides.css";
 
-// High-contrast industrial oscilloscope trace palette (Vector CANoe / Tektronix light-bg optimized)
+// High-contrast industrial oscilloscope trace palette (light-bg optimized)
 const PALETTE = [
   "#005fb8",
   "#167936",

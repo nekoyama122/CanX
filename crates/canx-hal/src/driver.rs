@@ -79,7 +79,7 @@ pub struct ChannelBitTiming {
     pub sjw: u8,
 }
 
-/// Unified hardware driver interface for VN1630 (real & virtual) and future adapters (PCAN, Kvaser, ZLG, etc.)
+/// Unified hardware driver interface for CanX Virtual CAN, Vector XL, and future adapters (PCAN, Kvaser, ZLG, etc.)
 pub trait CanDriver: Send + Sync {
     fn info(&self) -> DetectedDevice;
     fn configure_channel(&self, channel: u8, timing: ChannelBitTiming) -> Result<(), HalError>;

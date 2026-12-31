@@ -7,12 +7,12 @@ from canx_sdk import TestContext, TestSuite
 
 suite = TestSuite("Powertrain_ECU_Tester", description="BMS & MCU automated HIL regression suite")
 
-# CANoe-style report header metadata (SUT, Test Engineer, Bench Setup, External Refs)
+# Structured report header metadata (SUT, Test Engineer, Bench Setup, External Refs)
 suite.report.add_sut_info("ECU Name", "Powertrain VCU/BMS/MCU HIL")
 suite.report.add_sut_info("Software Version", "SW 2.4.1 (CAN-FD)")
 suite.report.add_sut_info("Hardware Revision", "HW Rev.C")
 suite.report.add_engineer_info("Test Engineer", "CanX Validation Team")
-suite.report.add_setup_info("Bench", "Virtual VN1630A / Powertrain_FD")
+suite.report.add_setup_info("Bench", "CanX Virtual CAN / Powertrain_FD")
 suite.report.add_external_ref(
     "Powertrain HIL Test Specification",
     "https://example.com/specs/powertrain-hil-v2",

@@ -20,8 +20,8 @@ import type {
   DbcDetailSignal,
 } from "../../types/canx";
 
-const CANDB_SIG_ROW_H = 21;
-const CANDB_SIG_OVERSCAN = 15;
+const DBCV_SIG_ROW_H = 21;
+const DBCV_SIG_OVERSCAN = 15;
 
 interface DbcViewerPanelProps {
   busId?: string;
@@ -77,10 +77,10 @@ const BIT_BORDERS = [
   "#ec4899",
 ];
 
-// --- Crisp Vector CANdb++ Inspired Miniature SVG Icons ---
+// --- Crisp Miniature SVG Icons ---
 
 const IconNetwork: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" className="candb-ico">
+  <svg width="14" height="14" viewBox="0 0 16 16" className="dbcv-ico">
     <line x1="2" y1="8" x2="14" y2="8" stroke="#334155" strokeWidth="1.5" />
     <rect x="3" y="2" width="4" height="4" fill="#cbd5e1" stroke="#334155" strokeWidth="1" />
     <line x1="5" y1="6" x2="5" y2="8" stroke="#334155" strokeWidth="1" />
@@ -90,7 +90,7 @@ const IconNetwork: React.FC = () => (
 );
 
 const IconEcu: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" className="candb-ico">
+  <svg width="14" height="14" viewBox="0 0 16 16" className="dbcv-ico">
     <rect x="3" y="3" width="10" height="10" rx="1" fill="#e2e8f0" stroke="#475569" strokeWidth="1.2" />
     <rect x="5.5" y="5.5" width="5" height="5" fill="#94a3b8" />
     <line x1="6" y1="1" x2="6" y2="3" stroke="#475569" strokeWidth="1" />
@@ -101,8 +101,8 @@ const IconEcu: React.FC = () => (
 );
 
 const IconNode: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" className="candb-ico">
-    {/* Matches CANdb++ crimson-capped bus node T-icon */}
+  <svg width="14" height="14" viewBox="0 0 16 16" className="dbcv-ico">
+    {/* Bus node T-icon */}
     <rect x="3" y="2" width="10" height="3.5" fill="#b91c1c" stroke="#7f1d1d" strokeWidth="0.9" />
     <line x1="8" y1="5.5" x2="8" y2="12" stroke="#334155" strokeWidth="1.3" />
     <line x1="3" y1="12" x2="13" y2="12" stroke="#334155" strokeWidth="1.5" />
@@ -111,7 +111,7 @@ const IconNode: React.FC = () => (
 );
 
 const IconMessage: React.FC<{ isFd?: boolean; dir?: "tx" | "rx" }> = ({ isFd, dir }) => (
-  <svg width="15" height="14" viewBox="0 0 16 15" className="candb-ico">
+  <svg width="15" height="14" viewBox="0 0 16 15" className="dbcv-ico">
     <rect x="1" y="2" width="11" height="8.5" fill="#f8fafc" stroke="#475569" strokeWidth="1" />
     <polyline points="1.5,2.5 6.5,6.8 11.5,2.5" fill="none" stroke="#475569" strokeWidth="0.9" />
     {dir === "tx" && (
@@ -132,7 +132,7 @@ const IconMessage: React.FC<{ isFd?: boolean; dir?: "tx" | "rx" }> = ({ isFd, di
 );
 
 const IconSignal: React.FC<{ dir?: "tx" | "rx" }> = ({ dir }) => (
-  <svg width="15" height="14" viewBox="0 0 16 14" className="candb-ico">
+  <svg width="15" height="14" viewBox="0 0 16 14" className="dbcv-ico">
     <circle cx="6.5" cy="7" r="5" fill="#f1f5f9" stroke="#64748b" strokeWidth="1" />
     <path
       d="M3 7 Q4.8 3.2 6.5 7 T10 7"
@@ -150,7 +150,7 @@ const IconSignal: React.FC<{ dir?: "tx" | "rx" }> = ({ dir }) => (
 );
 
 const IconWaveSimple: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 16 14" className="candb-ico">
+  <svg width="14" height="14" viewBox="0 0 16 14" className="dbcv-ico">
     <path d="M1.5 7.5 Q4.8 2 8 7.5 T14.5 7.5" fill="none" stroke="#1e293b" strokeWidth="1.4" />
   </svg>
 );
@@ -442,7 +442,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
         const res = await api.inspectDbcDetail(busId, targetPath || undefined);
         setData(res);
 
-        // Update native window title to match Vector CANdb++ style
+        // Update native window title
         const titleTarget = res.resolved_path || res.file_name || res.bus_name || "Database";
         document.title = `CanX DBC Viewer - ${titleTarget} - [Overall View]`;
 
@@ -990,7 +990,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
   const renderSortMark = (col: string) => {
     if (sortCol !== col) return null;
-    return <span className="candb-sort-arrow">{sortDir === "asc" ? "▲" : "▼"}</span>;
+    return <span className="dbcv-sort-arrow">{sortDir === "asc" ? "▲" : "▼"}</span>;
   };
 
   const renderColHeader = (colKey: string, label: string, sortable = true) => (
@@ -998,16 +998,16 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
       key={colKey}
       style={{ width: colWidths[colKey] ?? 100, minWidth: 46 }}
       onClick={sortable ? () => toggleSort(colKey) : undefined}
-      className={sortable ? "candb-th-sortable" : undefined}
+      className={sortable ? "dbcv-th-sortable" : undefined}
       title={label}
     >
-      <div className="candb-th-inner">
-        <span className="candb-th-text">
+      <div className="dbcv-th-inner">
+        <span className="dbcv-th-text">
           {label}
           {sortable && renderSortMark(colKey)}
         </span>
         <span
-          className="candb-col-resizer"
+          className="dbcv-col-resizer"
           onMouseDown={(e) => startResizeCol(colKey, e)}
           onClick={(e) => e.stopPropagation()}
         />
@@ -1055,20 +1055,20 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
   const useSigVirtual = activeView.kind === "signals" && sortedSignalRows.length > 150;
   const maxSigIdx = Math.max(0, sortedSignalRows.length - 1);
   const sigVirtStart = useSigVirtual
-    ? Math.max(0, Math.min(maxSigIdx, Math.floor(tableScrollTop / CANDB_SIG_ROW_H) - CANDB_SIG_OVERSCAN))
+    ? Math.max(0, Math.min(maxSigIdx, Math.floor(tableScrollTop / DBCV_SIG_ROW_H) - DBCV_SIG_OVERSCAN))
     : 0;
   const sigVirtEnd = useSigVirtual
     ? Math.min(
         sortedSignalRows.length,
-        Math.ceil((tableScrollTop + tableViewportH) / CANDB_SIG_ROW_H) + CANDB_SIG_OVERSCAN
+        Math.ceil((tableScrollTop + tableViewportH) / DBCV_SIG_ROW_H) + DBCV_SIG_OVERSCAN
       )
     : sortedSignalRows.length;
   const visibleSignalRows = useSigVirtual
     ? sortedSignalRows.slice(sigVirtStart, sigVirtEnd)
     : sortedSignalRows;
-  const sigTopPad = useSigVirtual ? sigVirtStart * CANDB_SIG_ROW_H : 0;
+  const sigTopPad = useSigVirtual ? sigVirtStart * DBCV_SIG_ROW_H : 0;
   const sigBottomPad = useSigVirtual
-    ? Math.max(0, (sortedSignalRows.length - sigVirtEnd) * CANDB_SIG_ROW_H)
+    ? Math.max(0, (sortedSignalRows.length - sigVirtEnd) * DBCV_SIG_ROW_H)
     : 0;
 
   const showBottomDrawer = showBitLayout || showInspector;
@@ -1085,24 +1085,24 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
   return (
     <div
-      className="candb-shell"
+      className="dbcv-shell"
       onClick={() => {
         if (openMenu) setOpenMenu(null);
       }}
     >
-      {/* Classic Vector CANdb++ Menu Bar */}
-      <div className="candb-menubar">
-        <div className="candb-menu-group" onClick={(e) => e.stopPropagation()}>
+      {/* Menu Bar */}
+      <div className="dbcv-menubar">
+        <div className="dbcv-menu-group" onClick={(e) => e.stopPropagation()}>
           <button
-            className={`candb-menu-btn ${openMenu === "file" ? "open" : ""}`}
+            className={`dbcv-menu-btn ${openMenu === "file" ? "open" : ""}`}
             onClick={() => setOpenMenu(openMenu === "file" ? null : "file")}
           >
             File
           </button>
           {openMenu === "file" && (
-            <div className="candb-menu-dropdown">
+            <div className="dbcv-menu-dropdown">
               <button
-                className="candb-menu-item"
+                className="dbcv-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   loadDbc(activeDbcPath, false);
@@ -1111,7 +1111,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                 <RefreshCw size={12} /> Reload DBC from Disk
               </button>
               <button
-                className="candb-menu-item"
+                className="dbcv-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   exportCurrentCsv();
@@ -1123,17 +1123,17 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
           )}
         </div>
 
-        <div className="candb-menu-group" onClick={(e) => e.stopPropagation()}>
+        <div className="dbcv-menu-group" onClick={(e) => e.stopPropagation()}>
           <button
-            className={`candb-menu-btn ${openMenu === "view" ? "open" : ""}`}
+            className={`dbcv-menu-btn ${openMenu === "view" ? "open" : ""}`}
             onClick={() => setOpenMenu(openMenu === "view" ? null : "view")}
           >
             View
           </button>
           {openMenu === "view" && (
-            <div className="candb-menu-dropdown">
+            <div className="dbcv-menu-dropdown">
               <button
-                className="candb-menu-item"
+                className="dbcv-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   setShowBitLayout((v) => !v);
@@ -1142,7 +1142,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                 <Grid3X3 size={12} /> {showBitLayout ? "✓ " : ""}Message Bit Layout
               </button>
               <button
-                className="candb-menu-item"
+                className="dbcv-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   setShowInspector((v) => !v);
@@ -1150,9 +1150,9 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
               >
                 <Info size={12} /> {showInspector ? "✓ " : ""}Signal Value Table & Details
               </button>
-              <div className="candb-menu-sep" />
+              <div className="dbcv-menu-sep" />
               <button
-                className="candb-menu-item"
+                className="dbcv-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   expandAllTree();
@@ -1161,7 +1161,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                 Expand All Tree Nodes
               </button>
               <button
-                className="candb-menu-item"
+                className="dbcv-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   collapseAllTree();
@@ -1173,17 +1173,17 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
           )}
         </div>
 
-        <div className="candb-menu-group" onClick={(e) => e.stopPropagation()}>
+        <div className="dbcv-menu-group" onClick={(e) => e.stopPropagation()}>
           <button
-            className={`candb-menu-btn ${openMenu === "options" ? "open" : ""}`}
+            className={`dbcv-menu-btn ${openMenu === "options" ? "open" : ""}`}
             onClick={() => setOpenMenu(openMenu === "options" ? null : "options")}
           >
             Options
           </button>
           {openMenu === "options" && (
-            <div className="candb-menu-dropdown">
+            <div className="dbcv-menu-dropdown">
               <button
-                className="candb-menu-item"
+                className="dbcv-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   setHexMode(true);
@@ -1192,7 +1192,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                 {hexMode ? "● " : "○ "}Hexadecimal ID Display (0x...)
               </button>
               <button
-                className="candb-menu-item"
+                className="dbcv-menu-item"
                 onClick={() => {
                   setOpenMenu(null);
                   setHexMode(false);
@@ -1204,11 +1204,11 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
           )}
         </div>
 
-        <div className="candb-menubar-file" title={data?.resolved_path ?? ""}>
+        <div className="dbcv-menubar-file" title={data?.resolved_path ?? ""}>
           {data ? (
             <>
-              <span className="candb-view-tag">[Overall View]</span>
-              <span className="candb-file-path">{data.resolved_path || data.file_name}</span>
+              <span className="dbcv-view-tag">[Overall View]</span>
+              <span className="dbcv-file-path">{data.resolved_path || data.file_name}</span>
             </>
           ) : (
             <span>Loading DBC...</span>
@@ -1216,47 +1216,47 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
         </div>
       </div>
 
-      {/* Classic Vector CANdb++ Icon Toolbar */}
-      <div className="candb-toolbar">
+      {/* Icon Toolbar */}
+      <div className="dbcv-toolbar">
         <button
-          className="candb-tool-btn"
+          className="dbcv-tool-btn"
           title="重新加载 DBC 文件"
           onClick={() => loadDbc(activeDbcPath, false)}
         >
           <RefreshCw size={13} />
         </button>
         <button
-          className="candb-tool-btn"
+          className="dbcv-tool-btn"
           title="导出当前列表为 CSV"
           onClick={exportCurrentCsv}
         >
           <Download size={13} />
         </button>
 
-        <div className="candb-tool-sep" />
+        <div className="dbcv-tool-sep" />
 
         <button
-          className="candb-tool-btn"
+          className="dbcv-tool-btn"
           title="展开全部节点"
           onClick={expandAllTree}
         >
           <ChevronDown size={13} />
-          <span className="candb-tool-lbl">展开</span>
+          <span className="dbcv-tool-lbl">展开</span>
         </button>
         <button
-          className="candb-tool-btn"
+          className="dbcv-tool-btn"
           title="折叠节点树"
           onClick={collapseAllTree}
         >
           <ChevronRight size={13} />
-          <span className="candb-tool-lbl">折叠</span>
+          <span className="dbcv-tool-lbl">折叠</span>
         </button>
 
-        <div className="candb-tool-sep" />
+        <div className="dbcv-tool-sep" />
 
-        {/* Iconic CANdb++ stacked dec/hex toggle button */}
+        {/* Stacked dec/hex toggle button */}
         <button
-          className={`candb-tool-btn candb-dechex-btn ${hexMode ? "active" : ""}`}
+          className={`dbcv-tool-btn dbcv-dechex-btn ${hexMode ? "active" : ""}`}
           title={hexMode ? "当前: Hexadecimal (点击切换 Decimal)" : "当前: Decimal (点击切换 Hexadecimal)"}
           onClick={() => setHexMode((v) => !v)}
         >
@@ -1264,32 +1264,32 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
           <span className={hexMode ? "dechex-hi" : ""}>hex</span>
         </button>
 
-        <div className="candb-tool-sep" />
+        <div className="dbcv-tool-sep" />
 
         <button
-          className={`candb-tool-btn ${showBitLayout ? "active" : ""}`}
+          className={`dbcv-tool-btn ${showBitLayout ? "active" : ""}`}
           title="显示/隐藏报文位布局矩阵 (CAN / CAN-FD Layout)"
           onClick={() => setShowBitLayout((v) => !v)}
         >
           <Grid3X3 size={13} />
-          <span className="candb-tool-lbl">Layout</span>
+          <span className="dbcv-tool-lbl">Layout</span>
         </button>
         <button
-          className={`candb-tool-btn ${showInspector ? "active" : ""}`}
+          className={`dbcv-tool-btn ${showInspector ? "active" : ""}`}
           title="显示/隐藏信号值表与注释详情"
           onClick={() => setShowInspector((v) => !v)}
         >
           <Info size={13} />
-          <span className="candb-tool-lbl">Value Table</span>
+          <span className="dbcv-tool-lbl">Value Table</span>
         </button>
 
         {data && data.mounted_files.length > 1 && (
           <>
-            <div className="candb-tool-sep" />
+            <div className="dbcv-tool-sep" />
             <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
               <FolderKanban size={12} color="#475569" />
               <select
-                className="candb-select"
+                className="dbcv-select"
                 value={activeDbcPath}
                 onChange={(e) => {
                   const next = e.target.value;
@@ -1311,7 +1311,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
         <div style={{ flex: 1 }} />
 
-        <div className="candb-search-box">
+        <div className="dbcv-search-box">
           <Search size={12} color="#64748b" />
           <input
             value={search}
@@ -1319,7 +1319,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
             placeholder="过滤信号 / 报文 / ID / 节点..."
           />
           {search && (
-            <button className="candb-search-clear" onClick={() => setSearch("")} title="清空搜索">
+            <button className="dbcv-search-clear" onClick={() => setSearch("")} title="清空搜索">
               <X size={11} />
             </button>
           )}
@@ -1328,7 +1328,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
       {/* Main Split Body: Left Tree + Right Table (+ Optional Bottom Bit Layout / Inspector) */}
       {error ? (
-        <div className="candb-error-box">
+        <div className="dbcv-error-box">
           <b>DBC 解析失败</b>
           <div>{error}</div>
           <button className="btn btn-sm" onClick={() => loadDbc(activeDbcPath, false)}>
@@ -1336,16 +1336,16 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
           </button>
         </div>
       ) : (
-        <div className="candb-body">
-          {/* Left Hierarchical Object Tree (Vector CANdb++ Overall View Tree) */}
-          <aside className="candb-tree-pane" style={{ width: treeWidth }}>
+        <div className="dbcv-body">
+          {/* Left Hierarchical Object Tree (DBC Overall View Tree) */}
+          <aside className="dbcv-tree-pane" style={{ width: treeWidth }}>
             {loading && !data ? (
-              <div className="candb-muted-pad">正在解析 DBC...</div>
+              <div className="dbcv-muted-pad">正在解析 DBC...</div>
             ) : data ? (
-              <div className="candb-tree-scroll">
+              <div className="dbcv-tree-scroll">
                 {/* 1. Networks */}
                 <div
-                  className={`candb-tree-row ${isSelectedTree({ kind: "networks" }) ? "selected" : ""}`}
+                  className={`dbcv-tree-row ${isSelectedTree({ kind: "networks" }) ? "selected" : ""}`}
                   style={{ paddingLeft: 4 }}
                   onClick={() => {
                     setSelection({ kind: "networks" });
@@ -1353,14 +1353,14 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                     setSelectedRowKey(null);
                   }}
                 >
-                  <span className="candb-twist-spacer" />
+                  <span className="dbcv-twist-spacer" />
                   <IconNetwork />
-                  <span className="candb-tree-label">Networks</span>
+                  <span className="dbcv-tree-label">Networks</span>
                 </div>
 
                 {/* 2. ECUs */}
                 <div
-                  className={`candb-tree-row ${isSelectedTree({ kind: "ecus" }) ? "selected" : ""}`}
+                  className={`dbcv-tree-row ${isSelectedTree({ kind: "ecus" }) ? "selected" : ""}`}
                   style={{ paddingLeft: 4 }}
                   onClick={() => {
                     setSelection({ kind: "ecus" });
@@ -1368,14 +1368,14 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                     setSelectedRowKey(null);
                   }}
                 >
-                  <span className="candb-twist-spacer" />
+                  <span className="dbcv-twist-spacer" />
                   <IconEcu />
-                  <span className="candb-tree-label">ECUs</span>
+                  <span className="dbcv-tree-label">ECUs</span>
                 </div>
 
                 {/* 3. Network nodes */}
                 <div
-                  className={`candb-tree-row ${isSelectedTree({ kind: "network_nodes" }) ? "selected" : ""}`}
+                  className={`dbcv-tree-row ${isSelectedTree({ kind: "network_nodes" }) ? "selected" : ""}`}
                   style={{ paddingLeft: 4 }}
                   onClick={() => {
                     setSelection({ kind: "network_nodes" });
@@ -1386,7 +1386,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                 >
                   {model.nodes.length > 0 ? (
                     <button
-                      className="candb-twist"
+                      className="dbcv-twist"
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleExpand("network_nodes");
@@ -1395,10 +1395,10 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                       {expanded["network_nodes"] ? "−" : "+"}
                     </button>
                   ) : (
-                    <span className="candb-twist-spacer" />
+                    <span className="dbcv-twist-spacer" />
                   )}
                   <IconNode />
-                  <span className="candb-tree-label">Network nodes</span>
+                  <span className="dbcv-tree-label">Network nodes</span>
                 </div>
 
                 {expanded["network_nodes"] &&
@@ -1415,9 +1415,9 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                     const rxSigKey = `node_rx_sigs:${nodeName}`;
 
                     return (
-                      <div key={nodeName} className="candb-tree-branch">
+                      <div key={nodeName} className="dbcv-tree-branch">
                         <div
-                          className={`candb-tree-row ${isSelectedTree({ kind: "node", node: nodeName }) ? "selected" : ""}`}
+                          className={`dbcv-tree-row ${isSelectedTree({ kind: "node", node: nodeName }) ? "selected" : ""}`}
                           style={{ paddingLeft: 18 }}
                           onClick={() => {
                             setSelection({ kind: "node", node: nodeName });
@@ -1427,7 +1427,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                           onDoubleClick={() => toggleExpand(nodeKey)}
                         >
                           <button
-                            className="candb-twist"
+                            className="dbcv-twist"
                             onClick={(e) => {
                               e.stopPropagation();
                               toggleExpand(nodeKey);
@@ -1436,14 +1436,14 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                             {nodeOpen ? "−" : "+"}
                           </button>
                           <IconNode />
-                          <span className="candb-tree-label">{nodeName}</span>
+                          <span className="dbcv-tree-label">{nodeName}</span>
                         </div>
 
                         {nodeOpen && (
-                          <div className="candb-tree-children">
+                          <div className="dbcv-tree-children">
                             {/* Tx Messages */}
                             <div
-                              className={`candb-tree-row ${isSelectedTree({ kind: "node_tx_msgs", node: nodeName }) ? "selected" : ""}`}
+                              className={`dbcv-tree-row ${isSelectedTree({ kind: "node_tx_msgs", node: nodeName }) ? "selected" : ""}`}
                               style={{ paddingLeft: 34 }}
                               onClick={() => {
                                 setSelection({ kind: "node_tx_msgs", node: nodeName });
@@ -1454,7 +1454,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                             >
                               {txMsgs.length > 0 ? (
                                 <button
-                                  className="candb-twist"
+                                  className="dbcv-twist"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     toggleExpand(txKey);
@@ -1463,17 +1463,17 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                                   {expanded[txKey] ? "−" : "+"}
                                 </button>
                               ) : (
-                                <span className="candb-twist-spacer" />
+                                <span className="dbcv-twist-spacer" />
                               )}
                               <IconMessage dir="tx" />
-                              <span className="candb-tree-label">Tx Messages</span>
+                              <span className="dbcv-tree-label">Tx Messages</span>
                             </div>
 
                             {expanded[txKey] &&
                               txMsgs.map((m) => (
                                 <div
                                   key={`tx_${m.id}`}
-                                  className={`candb-tree-row ${
+                                  className={`dbcv-tree-row ${
                                     isSelectedTree({ kind: "node_tx_msg", node: nodeName, msgId: m.id })
                                       ? "selected"
                                       : ""
@@ -1486,9 +1486,9 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                                   }}
                                   title={`${m.name} (${formatCanId(m.id, m.is_extended, hexMode)})`}
                                 >
-                                  <span className="candb-twist-spacer" />
+                                  <span className="dbcv-twist-spacer" />
                                   <IconMessage isFd={m.is_fd} />
-                                  <span className="candb-tree-label">
+                                  <span className="dbcv-tree-label">
                                     {m.name} ({formatCanId(m.id, m.is_extended, hexMode)})
                                   </span>
                                 </div>
@@ -1496,7 +1496,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
                             {/* Rx Messages */}
                             <div
-                              className={`candb-tree-row ${isSelectedTree({ kind: "node_rx_msgs", node: nodeName }) ? "selected" : ""}`}
+                              className={`dbcv-tree-row ${isSelectedTree({ kind: "node_rx_msgs", node: nodeName }) ? "selected" : ""}`}
                               style={{ paddingLeft: 34 }}
                               onClick={() => {
                                 setSelection({ kind: "node_rx_msgs", node: nodeName });
@@ -1507,7 +1507,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                             >
                               {rxMsgs.length > 0 ? (
                                 <button
-                                  className="candb-twist"
+                                  className="dbcv-twist"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     toggleExpand(rxKey);
@@ -1516,17 +1516,17 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                                   {expanded[rxKey] ? "−" : "+"}
                                 </button>
                               ) : (
-                                <span className="candb-twist-spacer" />
+                                <span className="dbcv-twist-spacer" />
                               )}
                               <IconMessage dir="rx" />
-                              <span className="candb-tree-label">Rx Messages</span>
+                              <span className="dbcv-tree-label">Rx Messages</span>
                             </div>
 
                             {expanded[rxKey] &&
                               rxMsgs.map((m) => (
                                 <div
                                   key={`rx_${m.id}`}
-                                  className={`candb-tree-row ${
+                                  className={`dbcv-tree-row ${
                                     isSelectedTree({ kind: "node_rx_msg", node: nodeName, msgId: m.id })
                                       ? "selected"
                                       : ""
@@ -1539,9 +1539,9 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                                   }}
                                   title={`${m.name} (${formatCanId(m.id, m.is_extended, hexMode)})`}
                                 >
-                                  <span className="candb-twist-spacer" />
+                                  <span className="dbcv-twist-spacer" />
                                   <IconMessage isFd={m.is_fd} />
-                                  <span className="candb-tree-label">
+                                  <span className="dbcv-tree-label">
                                     {m.name} ({formatCanId(m.id, m.is_extended, hexMode)})
                                   </span>
                                 </div>
@@ -1549,7 +1549,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
                             {/* Mapped Tx Signals */}
                             <div
-                              className={`candb-tree-row ${
+                              className={`dbcv-tree-row ${
                                 isSelectedTree({ kind: "node_tx_sigs", node: nodeName }) ? "selected" : ""
                               }`}
                               style={{ paddingLeft: 34 }}
@@ -1562,7 +1562,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                             >
                               {txSigs.length > 0 ? (
                                 <button
-                                  className="candb-twist"
+                                  className="dbcv-twist"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     toggleExpand(txSigKey);
@@ -1571,17 +1571,17 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                                   {expanded[txSigKey] ? "−" : "+"}
                                 </button>
                               ) : (
-                                <span className="candb-twist-spacer" />
+                                <span className="dbcv-twist-spacer" />
                               )}
                               <IconSignal dir="tx" />
-                              <span className="candb-tree-label">Mapped Tx Signals</span>
+                              <span className="dbcv-tree-label">Mapped Tx Signals</span>
                             </div>
 
                             {expanded[txSigKey] &&
                               txSigs.map((r) => (
                                 <div
                                   key={`txsig_${r.key}`}
-                                  className={`candb-tree-row ${
+                                  className={`dbcv-tree-row ${
                                     isSelectedTree({
                                       kind: "node_tx_sigs",
                                       node: nodeName,
@@ -1600,15 +1600,15 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                                     setSelectedRowKey(r.key);
                                   }}
                                 >
-                                  <span className="candb-twist-spacer" />
+                                  <span className="dbcv-twist-spacer" />
                                   <IconSignal />
-                                  <span className="candb-tree-label">{r.signal.name}</span>
+                                  <span className="dbcv-tree-label">{r.signal.name}</span>
                                 </div>
                               ))}
 
                             {/* Mapped Rx Signals */}
                             <div
-                              className={`candb-tree-row ${
+                              className={`dbcv-tree-row ${
                                 isSelectedTree({ kind: "node_rx_sigs", node: nodeName }) ? "selected" : ""
                               }`}
                               style={{ paddingLeft: 34 }}
@@ -1621,7 +1621,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                             >
                               {rxSigs.length > 0 ? (
                                 <button
-                                  className="candb-twist"
+                                  className="dbcv-twist"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     toggleExpand(rxSigKey);
@@ -1630,17 +1630,17 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                                   {expanded[rxSigKey] ? "−" : "+"}
                                 </button>
                               ) : (
-                                <span className="candb-twist-spacer" />
+                                <span className="dbcv-twist-spacer" />
                               )}
                               <IconSignal dir="rx" />
-                              <span className="candb-tree-label">Mapped Rx Signals</span>
+                              <span className="dbcv-tree-label">Mapped Rx Signals</span>
                             </div>
 
                             {expanded[rxSigKey] &&
                               rxSigs.map((r) => (
                                 <div
                                   key={`rxsig_${r.key}`}
-                                  className={`candb-tree-row ${
+                                  className={`dbcv-tree-row ${
                                     isSelectedTree({
                                       kind: "node_rx_sigs",
                                       node: nodeName,
@@ -1659,9 +1659,9 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                                     setSelectedRowKey(r.key);
                                   }}
                                 >
-                                  <span className="candb-twist-spacer" />
+                                  <span className="dbcv-twist-spacer" />
                                   <IconSignal />
-                                  <span className="candb-tree-label">{r.signal.name}</span>
+                                  <span className="dbcv-tree-label">{r.signal.name}</span>
                                 </div>
                               ))}
                           </div>
@@ -1672,7 +1672,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
                 {/* 4. Messages */}
                 <div
-                  className={`candb-tree-row ${isSelectedTree({ kind: "messages" }) ? "selected" : ""}`}
+                  className={`dbcv-tree-row ${isSelectedTree({ kind: "messages" }) ? "selected" : ""}`}
                   style={{ paddingLeft: 4 }}
                   onClick={() => {
                     setSelection({ kind: "messages" });
@@ -1683,7 +1683,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                 >
                   {data.messages.length > 0 ? (
                     <button
-                      className="candb-twist"
+                      className="dbcv-twist"
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleExpand("messages");
@@ -1692,17 +1692,17 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                       {expanded["messages"] ? "−" : "+"}
                     </button>
                   ) : (
-                    <span className="candb-twist-spacer" />
+                    <span className="dbcv-twist-spacer" />
                   )}
                   <IconMessage />
-                  <span className="candb-tree-label">Messages</span>
+                  <span className="dbcv-tree-label">Messages</span>
                 </div>
 
                 {expanded["messages"] &&
                   data.messages.map((m) => (
                     <div
                       key={`allmsg_${m.id}`}
-                      className={`candb-tree-row ${isSelectedTree({ kind: "message", msgId: m.id }) ? "selected" : ""}`}
+                      className={`dbcv-tree-row ${isSelectedTree({ kind: "message", msgId: m.id }) ? "selected" : ""}`}
                       style={{ paddingLeft: 20 }}
                       onClick={() => {
                         setSelection({ kind: "message", msgId: m.id });
@@ -1711,9 +1711,9 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                       }}
                       title={`${m.name} (${formatCanId(m.id, m.is_extended, hexMode)})`}
                     >
-                      <span className="candb-twist-spacer" />
+                      <span className="dbcv-twist-spacer" />
                       <IconMessage isFd={m.is_fd} />
-                      <span className="candb-tree-label">
+                      <span className="dbcv-tree-label">
                         {m.name} ({formatCanId(m.id, m.is_extended, hexMode)})
                       </span>
                     </div>
@@ -1721,7 +1721,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
 
                 {/* 5. Signals */}
                 <div
-                  className={`candb-tree-row ${isSelectedTree({ kind: "signals" }) ? "selected" : ""}`}
+                  className={`dbcv-tree-row ${isSelectedTree({ kind: "signals" }) ? "selected" : ""}`}
                   style={{ paddingLeft: 4 }}
                   onClick={() => {
                     setSelection({ kind: "signals" });
@@ -1729,22 +1729,22 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                     setSelectedRowKey(null);
                   }}
                 >
-                  <span className="candb-twist-spacer" />
+                  <span className="dbcv-twist-spacer" />
                   <IconWaveSimple />
-                  <span className="candb-tree-label">Signals</span>
+                  <span className="dbcv-tree-label">Signals</span>
                 </div>
               </div>
             ) : null}
           </aside>
 
           {/* Resizable Vertical Splitter */}
-          <div className="candb-splitter-v" onMouseDown={startResizeTree} />
+          <div className="dbcv-splitter-v" onMouseDown={startResizeTree} />
 
           {/* Right Detail Area (Table + Optional Bottom Bit Layout / Inspector) */}
-          <div className="candb-right-col">
+          <div className="dbcv-right-col">
             <div
               ref={tablePaneRef}
-              className="candb-table-pane"
+              className="dbcv-table-pane"
               onScroll={(ev) => {
                 const el = ev.currentTarget;
                 if (tableScrollRafRef.current === null) {
@@ -1756,7 +1756,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
               }}
             >
               {activeView.kind === "signals" && (
-                <table className="candb-table">
+                <table className="dbcv-table">
                   <thead>
                     <tr>
                       {renderColHeader("name", "Name")}
@@ -1780,7 +1780,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                   <tbody>
                     {sortedSignalRows.length === 0 ? (
                       <tr>
-                        <td colSpan={16} className="candb-empty-cell">
+                        <td colSpan={16} className="dbcv-empty-cell">
                           {q ? (
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                               <span>当前视图下未找到匹配 "{search}" 的信号</span>
@@ -1815,21 +1815,21 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                               onClick={() => setSelectedRowKey(row.key)}
                               onDoubleClick={() => setShowInspector(true)}
                             >
-                              <td className="candb-name-cell" title={s.name}>
+                              <td className="dbcv-name-cell" title={s.name}>
                                 <IconSignal />
                                 <span>{s.name}</span>
                               </td>
                               <td title={row.message.name}>{row.message.name}</td>
                               <td>{s.multiplexer_label}</td>
-                              <td className="candb-num">{s.start_bit}</td>
-                              <td className="candb-num candb-blue">{s.length}</td>
-                              <td className="candb-blue">{formatByteOrder(s.byte_order)}</td>
-                              <td className="candb-blue">{formatValueType(s.value_type)}</td>
-                              <td className="candb-num candb-blue">{formatNum(s.initial_value)}</td>
-                              <td className="candb-num candb-blue">{formatNum(s.factor)}</td>
-                              <td className="candb-num candb-blue">{formatNum(s.offset)}</td>
-                              <td className="candb-num candb-blue">{formatNum(s.min)}</td>
-                              <td className="candb-num candb-blue">{formatNum(s.max)}</td>
+                              <td className="dbcv-num">{s.start_bit}</td>
+                              <td className="dbcv-num dbcv-blue">{s.length}</td>
+                              <td className="dbcv-blue">{formatByteOrder(s.byte_order)}</td>
+                              <td className="dbcv-blue">{formatValueType(s.value_type)}</td>
+                              <td className="dbcv-num dbcv-blue">{formatNum(s.initial_value)}</td>
+                              <td className="dbcv-num dbcv-blue">{formatNum(s.factor)}</td>
+                              <td className="dbcv-num dbcv-blue">{formatNum(s.offset)}</td>
+                              <td className="dbcv-num dbcv-blue">{formatNum(s.min)}</td>
+                              <td className="dbcv-num dbcv-blue">{formatNum(s.max)}</td>
                               <td>{s.unit}</td>
                               <td title={formatValueTableSummary(s.value_table)}>
                                 {formatValueTableSummary(s.value_table)}
@@ -1853,7 +1853,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
               )}
 
               {activeView.kind === "messages" && (
-                <table className="candb-table">
+                <table className="dbcv-table">
                   <thead>
                     <tr>
                       {renderColHeader("msg_name", "Name")}
@@ -1871,7 +1871,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                   <tbody>
                     {sortedMessageRows.length === 0 ? (
                       <tr>
-                        <td colSpan={activeView.showDir ? 10 : 9} className="candb-empty-cell">
+                        <td colSpan={activeView.showDir ? 10 : 9} className="dbcv-empty-cell">
                           {q ? "未找到匹配的报文" : "暂无报文"}
                         </td>
                       </tr>
@@ -1917,24 +1917,24 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                               setSelectedRowKey(null);
                             }}
                           >
-                            <td className="candb-name-cell" title={m.name}>
+                            <td className="dbcv-name-cell" title={m.name}>
                               <IconMessage isFd={m.is_fd} />
                               <span>{m.name}</span>
                             </td>
-                            <td className="candb-mono candb-blue">
+                            <td className="dbcv-mono dbcv-blue">
                               {formatCanId(m.id, m.is_extended, hexMode)}
                             </td>
                             {activeView.showDir && (
-                              <td className={dir === "Tx" ? "candb-blue" : ""}>{dir}</td>
+                              <td className={dir === "Tx" ? "dbcv-blue" : ""}>{dir}</td>
                             )}
-                            <td className="candb-blue">{formatFrameType(m)}</td>
-                            <td className="candb-num candb-blue">{m.dlc}</td>
+                            <td className="dbcv-blue">{formatFrameType(m)}</td>
+                            <td className="dbcv-num dbcv-blue">{m.dlc}</td>
                             <td>{m.transmitter}</td>
-                            <td className="candb-num candb-blue">
+                            <td className="dbcv-num dbcv-blue">
                               {m.cycle_time_ms != null ? m.cycle_time_ms : "-"}
                             </td>
-                            <td className="candb-blue">{m.send_type ?? "-"}</td>
-                            <td className="candb-num candb-blue">{m.signals.length}</td>
+                            <td className="dbcv-blue">{m.send_type ?? "-"}</td>
+                            <td className="dbcv-num dbcv-blue">{m.signals.length}</td>
                             <td title={m.comment}>{m.comment}</td>
                           </tr>
                         );
@@ -1945,7 +1945,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
               )}
 
               {activeView.kind === "nodes" && (
-                <table className="candb-table">
+                <table className="dbcv-table">
                   <thead>
                     <tr>
                       {renderColHeader("name", "Name", false)}
@@ -1959,7 +1959,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                   <tbody>
                     {activeView.rows.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="candb-empty-cell">
+                        <td colSpan={6} className="dbcv-empty-cell">
                           暂无网络节点定义 (BU_)
                         </td>
                       </tr>
@@ -1980,14 +1980,14 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                             setSelectedRowKey(null);
                           }}
                         >
-                          <td className="candb-name-cell">
+                          <td className="dbcv-name-cell">
                             <IconNode />
                             <span>{row.name}</span>
                           </td>
-                          <td className="candb-num candb-blue">{row.txMsgs}</td>
-                          <td className="candb-num candb-blue">{row.rxMsgs}</td>
-                          <td className="candb-num candb-blue">{row.txSigs}</td>
-                          <td className="candb-num candb-blue">{row.rxSigs}</td>
+                          <td className="dbcv-num dbcv-blue">{row.txMsgs}</td>
+                          <td className="dbcv-num dbcv-blue">{row.rxMsgs}</td>
+                          <td className="dbcv-num dbcv-blue">{row.txSigs}</td>
+                          <td className="dbcv-num dbcv-blue">{row.rxSigs}</td>
                           <td title={row.comment}>{row.comment}</td>
                         </tr>
                       ))
@@ -1997,7 +1997,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
               )}
 
               {activeView.kind === "networks" && data && (
-                <table className="candb-table">
+                <table className="dbcv-table">
                   <thead>
                     <tr>
                       <th style={{ width: 200 }}>Attribute</th>
@@ -2007,11 +2007,11 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                   <tbody>
                     <tr>
                       <td>Database File</td>
-                      <td className="candb-blue">{data.file_name}</td>
+                      <td className="dbcv-blue">{data.file_name}</td>
                     </tr>
                     <tr>
                       <td>Resolved Path</td>
-                      <td className="candb-mono">{data.resolved_path || "-"}</td>
+                      <td className="dbcv-mono">{data.resolved_path || "-"}</td>
                     </tr>
                     <tr>
                       <td>CAN Bus</td>
@@ -2019,27 +2019,27 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                     </tr>
                     <tr>
                       <td>Protocol / BusType</td>
-                      <td className="candb-blue">{data.bus_type || (data.messages.some((m) => m.is_fd) ? "CAN FD" : "CAN")}</td>
+                      <td className="dbcv-blue">{data.bus_type || (data.messages.some((m) => m.is_fd) ? "CAN FD" : "CAN")}</td>
                     </tr>
                     <tr>
                       <td>Version</td>
-                      <td className="candb-blue">{data.version || "-"}</td>
+                      <td className="dbcv-blue">{data.version || "-"}</td>
                     </tr>
                     <tr>
                       <td>Baudrate</td>
-                      <td className="candb-blue">{data.baudrate ? `${data.baudrate} bps` : "-"}</td>
+                      <td className="dbcv-blue">{data.baudrate ? `${data.baudrate} bps` : "-"}</td>
                     </tr>
                     <tr>
                       <td>Network Nodes</td>
-                      <td className="candb-blue">{model.nodes.length}</td>
+                      <td className="dbcv-blue">{model.nodes.length}</td>
                     </tr>
                     <tr>
                       <td>Messages</td>
-                      <td className="candb-blue">{data.messages.length}</td>
+                      <td className="dbcv-blue">{data.messages.length}</td>
                     </tr>
                     <tr>
                       <td>Signals</td>
-                      <td className="candb-blue">{model.allSignals.length}</td>
+                      <td className="dbcv-blue">{model.allSignals.length}</td>
                     </tr>
                     <tr>
                       <td>Comment</td>
@@ -2053,11 +2053,11 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
             {/* Optional Bottom Drawer: Message Bit Layout & Signal Value Table Inspector */}
             {showBottomDrawer && (
               <>
-                <div className="candb-splitter-h" onMouseDown={startResizeBottom} />
-                <div className="candb-bottom-drawer" style={{ height: bottomHeight }}>
+                <div className="dbcv-splitter-h" onMouseDown={startResizeBottom} />
+                <div className="dbcv-bottom-drawer" style={{ height: bottomHeight }}>
                   {showBitLayout && (
-                    <div className="candb-drawer-section" style={{ flex: showInspector ? 1.35 : 1 }}>
-                      <div className="candb-drawer-hdr">
+                    <div className="dbcv-drawer-section" style={{ flex: showInspector ? 1.35 : 1 }}>
+                      <div className="dbcv-drawer-hdr">
                         <span>
                           <Grid3X3 size={12} /> Message Bit Layout
                           {layoutMessage
@@ -2069,14 +2069,14 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                             : ""}
                         </span>
                         <button
-                          className="candb-drawer-close"
+                          className="dbcv-drawer-close"
                           onClick={() => setShowBitLayout(false)}
                           title="关闭位布局视图"
                         >
                           <X size={12} />
                         </button>
                       </div>
-                      <div className="candb-drawer-body">
+                      <div className="dbcv-drawer-body">
                         {layoutMessage ? (
                           <MessageBitLayout
                             message={layoutMessage}
@@ -2086,7 +2086,7 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                             }}
                           />
                         ) : (
-                          <div className="candb-muted-pad">
+                          <div className="dbcv-muted-pad">
                             请选择一条报文或信号以查看其 CAN / CAN-FD 字节位布局矩阵。
                           </div>
                         )}
@@ -2095,25 +2095,25 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
                   )}
 
                   {showInspector && (
-                    <div className="candb-drawer-section" style={{ flex: 1 }}>
-                      <div className="candb-drawer-hdr">
+                    <div className="dbcv-drawer-section" style={{ flex: 1 }}>
+                      <div className="dbcv-drawer-hdr">
                         <span>
                           <Info size={12} /> Signal Details & Value Table
                           {selectedSignalRow ? ` — ${selectedSignalRow.signal.name}` : ""}
                         </span>
                         <button
-                          className="candb-drawer-close"
+                          className="dbcv-drawer-close"
                           onClick={() => setShowInspector(false)}
                           title="关闭详情面板"
                         >
                           <X size={12} />
                         </button>
                       </div>
-                      <div className="candb-drawer-body">
+                      <div className="dbcv-drawer-body">
                         {selectedSignalRow ? (
                           <SignalDetailInspector row={selectedSignalRow} hexMode={hexMode} />
                         ) : (
-                          <div className="candb-muted-pad">请选择一条信号以查看值表 (VAL_) 与详细注释。</div>
+                          <div className="dbcv-muted-pad">请选择一条信号以查看值表 (VAL_) 与详细注释。</div>
                         )}
                       </div>
                     </div>
@@ -2125,14 +2125,14 @@ export const DbcViewerPanel: React.FC<DbcViewerPanelProps> = ({ busId, dbcPath }
         </div>
       )}
 
-      {/* Classic Vector CANdb++ Two-Line Bottom Status Bar */}
-      <div className="candb-context-bar">{activeView.statusPath}</div>
-      <div className="candb-statusbar">
-        <span className="candb-status-left">{loading ? "Loading..." : "Ready"}</span>
-        <div className="candb-status-right">
-          <span className="candb-status-cell">{itemCountText}</span>
-          <span className="candb-status-cell">{hexMode ? "HEX" : "DEC"}</span>
-          <span className="candb-status-cell">NUM</span>
+      {/* Two-Line Bottom Status Bar */}
+      <div className="dbcv-context-bar">{activeView.statusPath}</div>
+      <div className="dbcv-statusbar">
+        <span className="dbcv-status-left">{loading ? "Loading..." : "Ready"}</span>
+        <div className="dbcv-status-right">
+          <span className="dbcv-status-cell">{itemCountText}</span>
+          <span className="dbcv-status-cell">{hexMode ? "HEX" : "DEC"}</span>
+          <span className="dbcv-status-cell">NUM</span>
         </div>
       </div>
     </div>
@@ -2176,7 +2176,7 @@ const MessageBitLayout: React.FC<{
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-      <table className="candb-bit-table">
+      <table className="dbcv-bit-table">
         <thead>
           <tr>
             <th style={{ width: 58 }}>Byte \ Bit</th>
@@ -2188,7 +2188,7 @@ const MessageBitLayout: React.FC<{
         <tbody>
           {grid.map((row, byteIdx) => (
             <tr key={byteIdx}>
-              <td className="candb-bit-byte">Byte {byteIdx}</td>
+              <td className="dbcv-bit-byte">Byte {byteIdx}</td>
               {[7, 6, 5, 4, 3, 2, 1, 0].map((bitInByte) => {
                 const cell = row[bitInByte];
                 const absBit = byteIdx * 8 + bitInByte;
@@ -2196,7 +2196,7 @@ const MessageBitLayout: React.FC<{
                 return (
                   <td
                     key={bitInByte}
-                    className={`candb-bit-cell ${isActive ? "active" : ""}`}
+                    className={`dbcv-bit-cell ${isActive ? "active" : ""}`}
                     style={
                       cell
                         ? {
@@ -2214,9 +2214,9 @@ const MessageBitLayout: React.FC<{
                     }
                     onClick={() => cell && onSelectSignal(cell.sigName)}
                   >
-                    <span className="candb-bit-idx">{absBit}</span>
+                    <span className="dbcv-bit-idx">{absBit}</span>
                     {cell && (
-                      <span className="candb-bit-sig">
+                      <span className="dbcv-bit-sig">
                         {cell.isMsb && !cell.isLsb
                           ? `M:${cell.sigName}`
                           : cell.isLsb && !cell.isMsb
@@ -2241,7 +2241,7 @@ const SignalDetailInspector: React.FC<{ row: SignalRow; hexMode: boolean }> = ({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 11.5 }}>
-      <div className="candb-detail-kv">
+      <div className="dbcv-detail-kv">
         <span>
           <b>Message:</b> {row.message.name} ({formatCanId(row.message.id, row.message.is_extended, hexMode)})
         </span>
@@ -2259,13 +2259,13 @@ const SignalDetailInspector: React.FC<{ row: SignalRow; hexMode: boolean }> = ({
       </div>
 
       {s.comment && (
-        <div className="candb-detail-comment">
+        <div className="dbcv-detail-comment">
           <b>Comment:</b> {s.comment}
         </div>
       )}
 
       {vtEntries.length > 0 ? (
-        <table className="candb-table" style={{ border: "1px solid #cbd5e1" }}>
+        <table className="dbcv-table" style={{ border: "1px solid #cbd5e1" }}>
           <thead>
             <tr>
               <th style={{ width: 90 }}>Raw Value</th>
@@ -2275,7 +2275,7 @@ const SignalDetailInspector: React.FC<{ row: SignalRow; hexMode: boolean }> = ({
           <tbody>
             {vtEntries.map(([k, v]) => (
               <tr key={k}>
-                <td className="candb-mono candb-blue">
+                <td className="dbcv-mono dbcv-blue">
                   {hexMode ? `0x${Number(k).toString(16).toUpperCase()} (${k})` : k}
                 </td>
                 <td>{v}</td>

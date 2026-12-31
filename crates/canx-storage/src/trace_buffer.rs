@@ -819,7 +819,7 @@ mod tests {
             dlc: 2,
             data: vec![0xAA, 0xBB],
             direction: FrameDirection::Rx,
-            source: "VN1630-VIRT-0001:ch1".into(),
+            source: "CANX-VIRT-0001:ch1".into(),
         };
         buf.push(
             data_frame,
@@ -843,7 +843,7 @@ mod tests {
             dlc: 0,
             data: vec![],
             direction: FrameDirection::Rx,
-            source: "VN1630-VIRT-0001:ch1".into(),
+            source: "CANX-VIRT-0001:ch1".into(),
         };
         buf.push(err_frame, None, vec![]);
 

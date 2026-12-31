@@ -50,7 +50,7 @@ import type {
 } from "../../types/canx";
 
 const DEFAULT_REPORT_CONFIG: TestReportConfig = {
-  theme: "canoe_classic",
+  theme: "industrial_classic",
   language: "en",
   report_title: null,
   logo_path: null,
@@ -69,6 +69,18 @@ const DEFAULT_REPORT_CONFIG: TestReportConfig = {
   default_engineer_info: [],
   default_setup_info: [],
 };
+
+function normalizeReportTheme(
+  theme: TestReportConfig["theme"] | undefined | null
+): "industrial_classic" | "industrial_compact" | "modern_light" {
+  if (theme === "canoe_compact" || theme === "industrial_compact") {
+    return "industrial_compact";
+  }
+  if (theme === "modern_light") {
+    return "modern_light";
+  }
+  return "industrial_classic";
+}
 
 function renderReportBlockPreview(block: ReportBlock): React.ReactNode {
   switch (block.kind) {
@@ -843,6 +855,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
     setReportDraft({
       ...DEFAULT_REPORT_CONFIG,
       ...(cur ?? {}),
+      theme: normalizeReportTheme(cur?.theme),
       auto_save_formats: cur?.auto_save_formats?.length ? [...cur.auto_save_formats] : ["html"],
       default_sut_info: cur?.default_sut_info ? cur.default_sut_info.map((p) => [p[0], p[1]]) : [],
       default_engineer_info: cur?.default_engineer_info
@@ -889,7 +902,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         );
         const title =
           format === "html"
-            ? "导出 CANoe 风格 HTML 测试报告"
+            ? "导出工业风格 HTML 测试报告"
             : format === "junit_xml"
             ? "导出 JUnit XML 测试报告"
             : "导出 JSON 测试结果";
@@ -1320,7 +1333,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
           <button
             className="btn"
             onClick={openReportSettings}
-            title="配置 CANoe 报告主题、语言、Logo、默认元信息、自动归档与模板"
+            title="配置工业风格 HTML 报告主题、语言、Logo、默认元信息、自动归档与模板"
           >
             <Settings size={12} /> 报告设置
           </button>
@@ -1357,7 +1370,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         </div>
       )}
 
-      {/* CANoe-style Tab Strip */}
+      {/* Tab Strip */}
       <div className="tm-tabbar">
         <button
           className={`tm-tab ${activeTab === "cases" ? "active" : ""}`}
@@ -1620,7 +1633,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         )}
       </div>
 
-      {/* CANoe-style Bottom Action & Transport Bar */}
+      {/* Bottom Action & Transport Bar */}
       <div className="tm-bottom-strip">
         <div className="tm-bottom-icons">
           <button
@@ -1675,7 +1688,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
             className="tm-icon-btn"
             disabled={!snapshot}
             onClick={() => handleExportReport("html")}
-            title="导出 CANoe 风格独立 HTML 测试报告（导出后自动在浏览器打开）"
+            title="导出工业风格独立 HTML 测试报告（导出后自动在浏览器打开）"
           >
             <FileText size={14} color="#005fb8" />
           </button>
@@ -1888,12 +1901,12 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
         </div>
       )}
 
-      {/* CANoe Report Settings Modal */}
+      {/* Report Settings Modal */}
       {reportCfgOpen && (
         <div className="tm-modal-backdrop" onClick={() => setReportCfgOpen(false)}>
           <div className="tm-modal" style={{ width: 640 }} onClick={(e) => e.stopPropagation()}>
             <div className="tm-modal-hdr">
-              <strong>CANoe 风格测试报告设置</strong>
+              <strong>工业风格 HTML 测试报告设置</strong>
               <button className="tm-icon-btn" onClick={() => setReportCfgOpen(false)}>
                 <X size={14} />
               </button>
@@ -1903,7 +1916,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
                 <span>报告主题 (Theme)</span>
                 <select
                   className="input"
-                  value={reportDraft.theme}
+                  value={normalizeReportTheme(reportDraft.theme)}
                   onChange={(e) =>
                     setReportDraft((p) => ({
                       ...p,
@@ -1911,8 +1924,8 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
                     }))
                   }
                 >
-                  <option value="canoe_classic">CANoe Classic（经典蓝灰双栏）</option>
-                  <option value="canoe_compact">CANoe Compact（紧凑工程视图）</option>
+                  <option value="industrial_classic">Industrial Classic（经典蓝灰双栏）</option>
+                  <option value="industrial_compact">Industrial Compact（紧凑工程视图）</option>
                   <option value="modern_light">Modern Light（现代亮色）</option>
                 </select>
               </label>
@@ -1929,7 +1942,7 @@ export const TestModulePanel: React.FC<Props> = ({ nodeId }) => {
                     }))
                   }
                 >
-                  <option value="en">English (CANoe Native)</option>
+                  <option value="en">English (Standard)</option>
                   <option value="zh">中文（工程报告）</option>
                 </select>
               </label>

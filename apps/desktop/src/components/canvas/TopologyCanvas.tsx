@@ -838,7 +838,7 @@ const CanxModuleNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
 
 /**
  * Custom Multi-Port Module Node:
- * Unified CANoe-style industrial card matching standard CanxModuleNode aesthetics,
+ * Unified industrial card matching standard CanxModuleNode aesthetics,
  * with non-overlapping dedicated connector rails (Top / Bottom) and dual-column port rows (Left / Right),
  * semantic protocol badges (CAN / SIG / EVT / JSON), physically oriented flow arrows, and unclipped pins.
  */

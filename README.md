@@ -1,6 +1,6 @@
 # CanX — AI-Native Automotive CAN / CAN-FD Workbench
 
-**CanX** 是一款面向汽车总线仿真、分析与自动化测试的 **AI 原生桌面工作台**（Vector CANoe 的现代化开源替代方案），基于 **Rust 实时内核 + Tauri v2 + React 19 (TypeScript) + 隔离 Python 运行时** 构建。
+**CanX** 是一款面向汽车总线仿真、分析、实时控制与自动化测试的 **AI 原生开源桌面工作台**，基于 **Rust 实时内核 + Tauri v2 + React 19 (TypeScript) + 隔离 Python 运行时** 构建，提供硬件解耦的通道映射、可视化总线拓扑、独立回放隔离、高密度 Trace/示波器、多用例 Python 测试与 MCP 工具接口，并兼容 `.dbc`、`.asc`、`.csv` 等行业标准格式及用户本地已安装的第三方物理硬件驱动。
 
 ---
 
@@ -8,7 +8,7 @@
 
 ### 1. 硬件解耦的 CAN 通道映射（Channel Mapping）
 - 画布中不直接绑定具体硬件盒子，而是放置硬件无关的逻辑 **`CAN Channel`** 模块。
-- 支持一键映射到 **内置 4 通道虚拟 VN1630（无需实物即可完整仿真/测试，支持总线负载统计、虚拟环回与丢帧/延迟/Bus-Off/错误帧注入）**、**真实 Vector VN1630 / Vector XL（基于 `vxlapi64.dll` 完整实现设备/通道动态枚举、Classic CAN & CAN-FD 位定时配置、只听模式与完整收发）**，以及后续扩展的 PCAN / ZLG / Kvaser 硬件——切换硬件无需重连拓扑。
+- 支持一键映射到 **内置 4 通道 CanX Virtual CAN（`CANX-VIRT-0001`，无需实物即可完整仿真/测试，支持总线负载统计、虚拟环回与丢帧/延迟/Bus-Off/错误帧注入）**、**真实 Vector VN1630 / Vector XL（仅在用户本机已安装官方驱动时通过 `vxlapi64.dll` 动态加载实现设备/通道枚举、Classic CAN & CAN-FD 位定时配置、只听模式与完整收发；CanX 本身不打包或分发任何厂商专有 DLL/头文件）**，以及后续扩展的 PCAN / ZLG / Kvaser 硬件——切换硬件无需重连拓扑。
 
 ### 2. Simulink 风格可视化拓扑画布
 - **可调长度横线 CAN 总线**：拖动总线左右端点自由调整长度，无固定接线点；从模块拖线至总线任意位置自动吸附，生成可沿总线微调的圆点，并保持连线**垂直贴合总线**与圆角正交走线。
@@ -46,7 +46,7 @@
 CanX/
 ├── crates/
 │   ├── canx-core/        # 拓扑模型、自定义端口校验、Replay 防冲突规则、CAN/CAN-FD 帧、SysVars
-│   ├── canx-hal/         # CanDriver 抽象、4 通道 Virtual VN1630、Vector XL (vxlapi64.dll) 驱动
+│   ├── canx-hal/         # CanDriver 抽象、4 通道 CanX Virtual CAN、Vector XL (vxlapi64.dll) 动态互操作驱动
 │   ├── canx-codec/       # DBC 解析与 Intel/Motorola 编解码、.asc/.csv 日志读写
 │   ├── canx-storage/     # Trace 环形缓冲（时序/固定位置差分）与 Scope Min-Max 降采样存储
 │   ├── canx-pybridge/    # Rust ↔ Python Worker TCP JSON-Lines 桥接与 .pyi 存根生成器
@@ -117,3 +117,12 @@ npm run build
 - [ ] Trace 10 万+ 行虚拟滚动与 `.blf` 二进制日志读写；示波器触发捕获与 PNG/CSV 导出
 - [ ] 扩展 MCP 拓扑编辑与故障注入工具
 - [ ] CDD / ODX 与 ISO-TP / UDS 诊断引擎支持
+
+---
+
+## 第三方组件与免责声明
+
+- **专有驱动与插件不分发声明**：CanX 不包含、不打包亦不以任何形式再分发任何第三方厂商专有二进制文件或 SDK 头文件（包括但不限于 `vxlapi64.dll` 及各 ECU 厂商 Seed&Key DLL）。相关动态库仅在用户自行合法安装后，由 CanX 在运行时按需动态加载以实现硬件或协议互操作。
+- **第三方开源组件**：本项目所直接使用的 Rust Crates、npm 开源包与 Python 运行时依赖清单及对应开源许可协议，请参阅仓库根目录的 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+> **商标声明 / Trademark Notice**：本文中提及的 Vector、VN1630、CANoe、CANdb++、CANape、CAPL 等名称均为 Vector Informatik GmbH 或其各自所有者的注册商标。CanX 与上述商标所有者无任何隶属、合作或背书关系；文中及代码中的相关名称仅用于客观说明文件格式（如 `.dbc`、`.asc`、`.mdf`）与第三方物理硬件驱动（如用户自行安装的 `vxlapi64.dll`）的兼容性。

@@ -1,7 +1,8 @@
 export type MeasurementState = "idle" | "running" | "paused";
 export type BusMode = "live" | "replay";
 export type HardwareKind =
-  | "virtual_vn1630"
+  | "canx_virtual"
+  | "virtual_vn1630" // legacy read compatibility
   | "vector_vn1630"
   | "pcan"
   | "zlg_can"
@@ -43,7 +44,12 @@ export interface CanBusConfig {
 }
 
 export interface TestReportConfig {
-  theme: "canoe_classic" | "canoe_compact" | "modern_light";
+  theme:
+    | "industrial_classic"
+    | "industrial_compact"
+    | "modern_light"
+    | "canoe_classic" // legacy read compatibility
+    | "canoe_compact"; // legacy read compatibility
   language: "en" | "zh";
   report_title?: string | null;
   logo_path?: string | null;

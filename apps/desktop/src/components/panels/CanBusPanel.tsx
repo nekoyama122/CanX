@@ -276,7 +276,7 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
                     cfg.dbc_files.length === 1 ? cfg.dbc_files[0] : undefined
                   )
                 }
-                title="在独立窗口中以 Vector CANdb++ 风格查看解析后的节点、报文与信号"
+                title="在独立窗口中以 DBC 整体视图查看解析后的节点、报文与信号"
               >
                 {cfg.dbc_files.length > 1 ? <Layers size={12} /> : <ExternalLink size={12} />}
                 {cfg.dbc_files.length > 1 ? "打开总线合并 DBC 视图" : "打开 DBC 解析窗口"}
@@ -366,7 +366,7 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
                   }
                   onClick={() => setSelectedDbcPath(file)}
                   onDoubleClick={() => openDbcViewerWindow(activeBus.id, activeBus.name, file)}
-                  title="双击打开独立 DBC 解析窗口 (CANdb++ Overall View)"
+                  title="双击打开独立 DBC 解析窗口 (DBC Overall View)"
                 >
                   <div className="dbc-mounted-meta">
                     <div className="dbc-mounted-title">
@@ -400,7 +400,7 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
                         e.stopPropagation();
                         openDbcViewerWindow(activeBus.id, activeBus.name, file);
                       }}
-                      title="打开独立 DBC 解析窗口（CANdb++ 风格）"
+                      title="打开独立 DBC 解析窗口（DBC 整体视图）"
                     >
                       <ExternalLink size={12} color="#005fb8" /> 解析视图
                     </button>
@@ -422,7 +422,7 @@ export const CanBusPanel: React.FC<CanBusPanelProps> = ({ nodeId }) => {
         )}
 
         <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-          提示：双击已挂载的 DBC 条目或点击「解析视图」，将在独立窗口中打开 Vector CANdb++ 风格的整体视图（左侧节点/报文树 + 右侧信号属性表 + 位布局）。
+          提示：双击已挂载的 DBC 条目或点击「解析视图」，将在独立窗口中打开 DBC 整体视图（左侧节点/报文树 + 右侧信号属性表 + 位布局）。
         </div>
       </div>
     </div>

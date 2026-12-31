@@ -675,7 +675,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "automation_export_report",
-            "description": "Export the latest test run snapshot of an Automation Test Module to a CANoe-style HTML report, JSON snapshot, or JUnit XML file.",
+            "description": "Export the latest test run snapshot of an Automation Test Module to an industrial-style HTML report, JSON snapshot, or JUnit XML file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

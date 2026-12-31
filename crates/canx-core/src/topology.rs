@@ -40,10 +40,14 @@ pub enum BusMode {
     Replay,
 }
 
+pub const CANX_VIRTUAL_SERIAL: &str = "CANX-VIRT-0001";
+pub const LEGACY_VIRTUAL_SERIAL: &str = "VN1630-VIRT-0001";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareKind {
-    VirtualVn1630,
+    #[serde(rename = "canx_virtual", alias = "virtual_vn1630")]
+    CanxVirtual,
     VectorVn1630,
     Pcan,
     ZlgCan,
@@ -52,21 +56,50 @@ pub enum HardwareKind {
 }
 
 /// Hardware-agnostic mapping target for a logical CAN Channel module.
-/// Switching between Virtual VN1630, Real VN1630, PCAN, ZLG, etc. only changes this mapping—no canvas rewiring!
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Switching between CanX Virtual CAN, Vector XL, PCAN, ZLG, etc. only changes this mapping—no canvas rewiring!
+#[derive(Debug, Clone, Serialize)]
 pub struct ChannelMappingTarget {
     pub driver_kind: HardwareKind,
     pub device_serial: String,
-    /// 1-based hardware or virtual channel index (e.g., 1..=4 for VN1630)
+    /// 1-based hardware or virtual channel index (e.g., 1..=4)
     pub hardware_channel: u8,
     pub is_virtual: bool,
+}
+
+impl<'de> Deserialize<'de> for ChannelMappingTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawChannelMappingTarget {
+            driver_kind: HardwareKind,
+            device_serial: String,
+            hardware_channel: u8,
+            is_virtual: bool,
+        }
+
+        let mut raw = RawChannelMappingTarget::deserialize(deserializer)?;
+        if raw.device_serial == LEGACY_VIRTUAL_SERIAL
+            && (raw.is_virtual || raw.driver_kind == HardwareKind::CanxVirtual)
+        {
+            raw.device_serial = CANX_VIRTUAL_SERIAL.to_string();
+        }
+
+        Ok(Self {
+            driver_kind: raw.driver_kind,
+            device_serial: raw.device_serial,
+            hardware_channel: raw.hardware_channel,
+            is_virtual: raw.is_virtual,
+        })
+    }
 }
 
 impl Default for ChannelMappingTarget {
     fn default() -> Self {
         Self {
-            driver_kind: HardwareKind::VirtualVn1630,
-            device_serial: "VN1630-VIRT-0001".to_string(),
+            driver_kind: HardwareKind::CanxVirtual,
+            device_serial: CANX_VIRTUAL_SERIAL.to_string(),
             hardware_channel: 1,
             is_virtual: true,
         }
@@ -164,7 +197,23 @@ impl Default for CanBusConfig {
 }
 
 fn default_report_theme() -> String {
-    "canoe_classic".to_string()
+    "industrial_classic".to_string()
+}
+
+pub fn normalize_report_theme(theme: &str) -> String {
+    match theme.trim() {
+        "" | "canoe_classic" => "industrial_classic".to_string(),
+        "canoe_compact" => "industrial_compact".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn deserialize_report_theme<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(normalize_report_theme(&raw))
 }
 
 fn default_report_language() -> String {
@@ -181,7 +230,10 @@ fn default_auto_save_formats() -> Vec<String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReportConfig {
-    #[serde(default = "default_report_theme")]
+    #[serde(
+        default = "default_report_theme",
+        deserialize_with = "deserialize_report_theme"
+    )]
     pub theme: String,
     #[serde(default = "default_report_language")]
     pub language: String,
@@ -271,7 +323,7 @@ pub struct ScriptNodeConfig {
     /// Stop executing remaining testcases on first failure
     #[serde(default)]
     pub stop_on_fail: bool,
-    /// CANoe-style report generation & customization config
+    /// Industrial-style HTML report generation & customization config
     #[serde(default)]
     pub report_config: TestReportConfig,
 }
@@ -1770,6 +1822,64 @@ mod tests {
         assert_eq!(serialized["runtime"], "rhai");
         let round_trip: ScriptNodeConfig = serde_json::from_value(serialized).unwrap();
         assert_eq!(round_trip.runtime, ScriptRuntime::Rhai);
+    }
+
+    #[test]
+    fn test_legacy_virtual_hardware_and_report_theme_backward_compat() {
+        // 1. Legacy virtual_vn1630 + VN1630-VIRT-0001 normalizes to CanxVirtual + CANX-VIRT-0001
+        let legacy_mapping: ChannelMappingTarget = serde_json::from_value(serde_json::json!({
+            "driver_kind": "virtual_vn1630",
+            "device_serial": "VN1630-VIRT-0001",
+            "hardware_channel": 2,
+            "is_virtual": true
+        }))
+        .expect("legacy virtual mapping must deserialize");
+        assert_eq!(legacy_mapping.driver_kind, HardwareKind::CanxVirtual);
+        assert_eq!(legacy_mapping.device_serial, CANX_VIRTUAL_SERIAL);
+        assert_eq!(legacy_mapping.hardware_channel, 2);
+        assert!(legacy_mapping.is_virtual);
+
+        let reserialized = serde_json::to_value(&legacy_mapping).unwrap();
+        assert_eq!(reserialized["driver_kind"], "canx_virtual");
+        assert_eq!(reserialized["device_serial"], CANX_VIRTUAL_SERIAL);
+
+        // 2. Physical Vector XL hardware mapping remains untouched
+        let real_hw: ChannelMappingTarget = serde_json::from_value(serde_json::json!({
+            "driver_kind": "vector_vn1630",
+            "device_serial": "SN-123456",
+            "hardware_channel": 1,
+            "is_virtual": false
+        }))
+        .expect("real hardware mapping must deserialize");
+        assert_eq!(real_hw.driver_kind, HardwareKind::VectorVn1630);
+        assert_eq!(real_hw.device_serial, "SN-123456");
+        assert!(!real_hw.is_virtual);
+
+        // 3. Default ChannelMappingTarget uses CanxVirtual + CANX-VIRT-0001
+        let def_mapping = ChannelMappingTarget::default();
+        assert_eq!(def_mapping.driver_kind, HardwareKind::CanxVirtual);
+        assert_eq!(def_mapping.device_serial, CANX_VIRTUAL_SERIAL);
+        assert!(def_mapping.is_virtual);
+
+        // 4. Legacy report themes ("canoe_classic", "canoe_compact", empty) normalize cleanly
+        let classic: TestReportConfig =
+            serde_json::from_value(serde_json::json!({ "theme": "canoe_classic" })).unwrap();
+        assert_eq!(classic.theme, "industrial_classic");
+
+        let compact: TestReportConfig =
+            serde_json::from_value(serde_json::json!({ "theme": "canoe_compact" })).unwrap();
+        assert_eq!(compact.theme, "industrial_compact");
+
+        let empty_theme: TestReportConfig =
+            serde_json::from_value(serde_json::json!({ "theme": "" })).unwrap();
+        assert_eq!(empty_theme.theme, "industrial_classic");
+
+        let omitted_theme: TestReportConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(omitted_theme.theme, "industrial_classic");
+
+        let modern: TestReportConfig =
+            serde_json::from_value(serde_json::json!({ "theme": "modern_light" })).unwrap();
+        assert_eq!(modern.theme, "modern_light");
     }
 }
 

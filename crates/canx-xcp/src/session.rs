@@ -25,7 +25,7 @@ use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Transport bridge implemented by `CanxEngine` so `canx-xcp` sends CAN frames through
-/// CanX's Live CAN Bus (Virtual or Vector VN1630 hardware) and updates global SysVars.
+/// CanX's Live CAN Bus (virtual or physical hardware) and updates global SysVars.
 pub trait XcpHostBridge: Send + Sync + 'static {
     fn send_can_frame(&self, frame: CanFrame) -> BoxFut<'_, Result<(), String>>;
     fn bus_bitrate(&self, bus_id: &str) -> (u32, u32, bool);

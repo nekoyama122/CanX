@@ -297,8 +297,8 @@ export const App: React.FC = () => {
             silent: false,
             self_ack: false,
             mapping: {
-              driver_kind: "virtual_vn1630",
-              device_serial: "VN1630-VIRT-0001",
+              driver_kind: "canx_virtual",
+              device_serial: "CANX-VIRT-0001",
               hardware_channel: 1,
               is_virtual: true,
             },

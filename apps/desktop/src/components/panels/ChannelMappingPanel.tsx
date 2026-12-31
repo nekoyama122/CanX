@@ -87,12 +87,12 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
     } else if (xl.driver_loaded) {
       pushToast(
         "info",
-        `已加载 ${xl.dll_version ?? "vxlapi64.dll"}，未检测到已连接的物理设备（仅 Virtual VN1630 可用）`
+        `已加载 ${xl.dll_version ?? "vxlapi64.dll"}，未检测到已连接的物理设备（仅 CanX Virtual CAN 可用）`
       );
     } else {
       pushToast(
         "error",
-        xl.error ?? "未检测到 Vector XL 驱动 (vxlapi64.dll)，当前仅 Virtual VN1630 可用"
+        xl.error ?? "未检测到 Vector XL 驱动 (vxlapi64.dll)，当前仅 CanX Virtual CAN 可用"
       );
     }
   };
@@ -151,7 +151,10 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
     pushToast("success", `已将 ${activeNode.name} 映射到 ${dev.model} [${dev.serial}]`);
   };
 
-  const currentDevice = devices.find((d) => d.serial === cfg.mapping.device_serial) ?? devices[0];
+  const matchedDevice = devices.find(
+    (d) => d.serial === cfg.mapping.device_serial || (cfg.mapping.is_virtual && d.is_virtual)
+  );
+  const channelCapDevice = matchedDevice ?? devices[0];
   const stats = cfg.mapping.is_virtual
     ? virtualStats.find((s) => s.channel_index === cfg.mapping.hardware_channel)
     : undefined;
@@ -218,9 +221,14 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
             <label>映射设备（虚拟 / 物理硬件）</label>
             <select
               className="select"
-              value={cfg.mapping.device_serial}
+              value={matchedDevice?.serial ?? cfg.mapping.device_serial}
               onChange={(e) => handleDeviceChange(e.target.value)}
             >
+              {!cfg.mapping.is_virtual && !matchedDevice && (
+                <option value={cfg.mapping.device_serial} disabled>
+                  {cfg.mapping.device_serial} (未连接 / 已保存配置)
+                </option>
+              )}
               {devices.map((d) => (
                 <option key={d.serial} value={d.serial}>
                   {d.model} [{d.serial}]
@@ -239,7 +247,7 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
                 })
               }
             >
-              {(currentDevice?.channels ?? [1, 2, 3, 4].map((i) => ({ channel_index: i, label: `CH${i}` }))).map(
+              {(channelCapDevice?.channels ?? [1, 2, 3, 4].map((i) => ({ channel_index: i, label: `CH${i}` }))).map(
                 (ch) => (
                   <option key={ch.channel_index} value={ch.channel_index}>
                     {ch.label}
@@ -403,7 +411,7 @@ export const ChannelMappingPanel: React.FC<ChannelMappingPanelProps> = ({ nodeId
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
             <b style={{ fontSize: 13, color: "#1a73e8" }}>
-              Virtual VN1630 状态与故障注入（CH{cfg.mapping.hardware_channel}）
+              CanX Virtual CAN 状态与故障注入（CH{cfg.mapping.hardware_channel}）
             </b>
             {stats && (
               <div style={{ display: "flex", gap: 14, fontFamily: "var(--font-mono)", fontSize: 12 }}>

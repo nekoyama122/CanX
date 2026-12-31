@@ -1,6 +1,6 @@
 use canx_codec::DbcDatabase;
 use canx_core::{CanFrame, FrameDirection, SysVarValue};
-use canx_hal::{CanDriver, ChannelBitTiming, VirtualVn1630Driver};
+use canx_hal::{CanDriver, CanxVirtualDriver, ChannelBitTiming};
 use canx_rt::bridge::testing::MockRtHostBridge;
 use canx_rt::{
     monotonic_ns, verify_e2e, ByteMaskMatch, CompareOp, CycleMonitorConfig, CyclicFault,
@@ -28,9 +28,9 @@ BO_ 512 VCU_Cmd: 8 VCU
  SG_ EnableDrive : 16|1@1+ (1,0) [0|1] "" MCU
 "#;
 
-/// Virtual VN1630A-backed synchronous RtHostBridge simulating a real 2-channel loopback harness.
-struct VirtualVn1630RtBridge {
-    driver: Arc<VirtualVn1630Driver>,
+/// CanX Virtual CAN-backed synchronous RtHostBridge simulating a real 2-channel loopback harness.
+struct CanxVirtualRtBridge {
+    driver: Arc<CanxVirtualDriver>,
     bus_to_ch: HashMap<String, u8>,
     ch_to_bus: HashMap<u8, String>,
     dbc: RwLock<HashMap<String, DbcDatabase>>,
@@ -41,8 +41,8 @@ struct VirtualVn1630RtBridge {
     start_ns: u64,
 }
 
-impl VirtualVn1630RtBridge {
-    fn new(driver: Arc<VirtualVn1630Driver>) -> Self {
+impl CanxVirtualRtBridge {
+    fn new(driver: Arc<CanxVirtualDriver>) -> Self {
         let mut bus_to_ch = HashMap::new();
         bus_to_ch.insert("bus_tx".to_string(), 1);
         bus_to_ch.insert("bus_rx".to_string(), 2);
@@ -95,7 +95,7 @@ impl VirtualVn1630RtBridge {
     }
 }
 
-impl RtHostBridge for VirtualVn1630RtBridge {
+impl RtHostBridge for CanxVirtualRtBridge {
     fn send_frame(&self, mut frame: CanFrame) -> Result<(), String> {
         let ch = *self
             .bus_to_ch
@@ -194,8 +194,8 @@ impl RtHostBridge for VirtualVn1630RtBridge {
     }
 }
 
-fn setup_virtual_harness() -> (Arc<VirtualVn1630Driver>, Arc<VirtualVn1630RtBridge>, Arc<RealtimeManager>) {
-    let driver = Arc::new(VirtualVn1630Driver::new("VN1630-RT-E2E"));
+fn setup_virtual_harness() -> (Arc<CanxVirtualDriver>, Arc<CanxVirtualRtBridge>, Arc<RealtimeManager>) {
+    let driver = Arc::new(CanxVirtualDriver::new("CANX-RT-E2E"));
     let timing = ChannelBitTiming {
         is_fd: true,
         bitrate: 500_000,
@@ -211,7 +211,7 @@ fn setup_virtual_harness() -> (Arc<VirtualVn1630Driver>, Arc<VirtualVn1630RtBrid
     driver.start_channel(1).unwrap();
     driver.start_channel(2).unwrap();
 
-    let bridge = Arc::new(VirtualVn1630RtBridge::new(Arc::clone(&driver)));
+    let bridge = Arc::new(CanxVirtualRtBridge::new(Arc::clone(&driver)));
     let dbc = DbcDatabase::parse(TEST_DBC).unwrap();
     bridge.set_dbc("bus_tx", dbc.clone());
     bridge.set_dbc("bus_rx", dbc);

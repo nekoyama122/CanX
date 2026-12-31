@@ -6,8 +6,8 @@ use canx_core::{
     TopologyNode,
 };
 use canx_hal::{
-    scan_all_hardware, set_custom_vxlapi_path, CanDriver, ChannelBitTiming, ChannelRuntimeStats,
-    DetectedDevice, HalError, HardwareScanResult, VectorXlChannelSession, VirtualVn1630Driver,
+    scan_all_hardware, set_custom_vxlapi_path, CanDriver, CanxVirtualDriver, ChannelBitTiming,
+    ChannelRuntimeStats, DetectedDevice, HalError, HardwareScanResult, VectorXlChannelSession,
 };
 use canx_mcp::{BoxFuture, McpBackend};
 use canx_pybridge::{
@@ -133,7 +133,7 @@ pub struct CanxEngine {
     pub sysvars: Arc<SysVarStore>,
     pub trace: Arc<TraceBuffer>,
     pub scope: Arc<ScopeBuffer>,
-    pub virtual_vn1630: Arc<VirtualVn1630Driver>,
+    pub virtual_can: Arc<CanxVirtualDriver>,
     pub state: RwLock<MeasurementState>,
     pub start_instant: RwLock<Option<Instant>>,
     pub safe_mode_unlocked: AtomicBool,
@@ -219,7 +219,7 @@ impl CanxEngine {
             sysvars,
             trace: Arc::new(TraceBuffer::new(200_000)),
             scope: Arc::new(ScopeBuffer::new(50_000)),
-            virtual_vn1630: Arc::new(VirtualVn1630Driver::new("VN1630-VIRT-0001")),
+            virtual_can: Arc::new(CanxVirtualDriver::new(canx_core::CANX_VIRTUAL_SERIAL)),
             state: RwLock::new(MeasurementState::Idle),
             start_instant: RwLock::new(None),
             safe_mode_unlocked: AtomicBool::new(false),
@@ -300,7 +300,7 @@ impl CanxEngine {
 
     fn spawn_background_loops(self: &Arc<Self>) {
         // 1. Periodic virtual bus-load ticker (1 Hz, zero idle wakeups when Idle)
-        let drv = self.virtual_vn1630.clone();
+        let drv = self.virtual_can.clone();
         let mut meas_rx = self.measurement_active_rx.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -1869,8 +1869,8 @@ impl CanxEngine {
 
     pub fn apply_virtual_channel_settings(&self) {
         for ch in 1..=4 {
-            let _ = self.virtual_vn1630.set_channel_mode(ch, false, false);
-            let _ = self.virtual_vn1630.set_loopback_partner(ch, None);
+            let _ = self.virtual_can.set_channel_mode(ch, false, false);
+            let _ = self.virtual_can.set_loopback_partner(ch, None);
         }
         let proj = self.project.read();
         for node in &proj.nodes {
@@ -1879,18 +1879,18 @@ impl CanxEngine {
                     continue;
                 }
                 if ch.mapping.is_virtual {
-                    self.virtual_vn1630.set_fault_params(
+                    self.virtual_can.set_fault_params(
                         ch.fault_drop_rate_pct,
                         ch.fault_latency_us,
                         ch.fault_bus_off,
                     );
-                    let _ = self.virtual_vn1630.set_channel_mode(
+                    let _ = self.virtual_can.set_channel_mode(
                         ch.mapping.hardware_channel,
                         ch.silent,
                         ch.self_ack,
                     );
                     let _ = self
-                        .virtual_vn1630
+                        .virtual_can
                         .set_loopback_partner(ch.mapping.hardware_channel, ch.virtual_loopback_to);
                 }
             }
@@ -1987,7 +1987,7 @@ impl CanxEngine {
         let _ = self.measurement_events.send(MeasurementState::Running);
         self.apply_virtual_channel_settings();
 
-        // Configure & start all mapped CAN channels (both Virtual VN1630 and Real Vector XL hardware)
+        // Configure & start all mapped CAN channels (both CanX Virtual CAN and Real Vector XL hardware)
         self.close_all_real_xl_sessions();
         self.real_rx_stop.store(false, Ordering::SeqCst);
 
@@ -2025,10 +2025,10 @@ impl CanxEngine {
 
                 if ch_cfg.mapping.is_virtual {
                     let _ = self
-                        .virtual_vn1630
+                        .virtual_can
                         .configure_channel(ch_cfg.mapping.hardware_channel, timing);
                     let _ = self
-                        .virtual_vn1630
+                        .virtual_can
                         .start_channel(ch_cfg.mapping.hardware_channel);
                 } else {
                     let Some(bus_id) = buses.first().cloned() else {
@@ -2370,11 +2370,11 @@ impl CanxEngine {
             }
         }
         for ch in 1..=4 {
-            let _ = self.virtual_vn1630.stop_channel(ch);
+            let _ = self.virtual_can.stop_channel(ch);
         }
         // Reset virtual bus_load_pct cleanly to 0.0% before entering Idle (no 1Hz ticks while Idle)
-        self.virtual_vn1630.tick_bus_load();
-        self.virtual_vn1630.tick_bus_load();
+        self.virtual_can.tick_bus_load();
+        self.virtual_can.tick_bus_load();
         self.push_log("system", "info", "Measurement stopped");
         Ok(())
     }
@@ -3589,7 +3589,7 @@ impl CanxEngine {
         if let Some((logical_ch, hw_ch, is_silent)) = mapped_virtual_ch {
             frame.channel = logical_ch;
             if !is_silent {
-                match self.virtual_vn1630.transmit(hw_ch, frame.clone()) {
+                match self.virtual_can.transmit(hw_ch, frame.clone()) {
                     Ok(loopback_frames) => {
                         for mut lf in loopback_frames {
                             if lf.source.ends_with("->self_ack") {
@@ -3616,19 +3616,19 @@ impl CanxEngine {
                             dlc: 0,
                             data: Vec::new(),
                             direction: FrameDirection::Tx,
-                            source: format!("VN1630-VIRT-0001:ch{}:bus_off", hw_ch),
+                            source: format!("{}:ch{}:bus_off", canx_core::CANX_VIRTUAL_SERIAL, hw_ch),
                         };
                         self.record_decoded_frame(err_frame);
                         let _ = self.trace_events.send(());
                         self.push_log(
                             &frame.bus_id,
                             "error",
-                            "Virtual VN1630 TX error: Hardware channel is Bus-Off",
+                            "CanX Virtual CAN TX error: Hardware channel is Bus-Off",
                         );
                         return Err(HalError::BusOff.to_string());
                     }
                     Err(e) => {
-                        self.push_log(&frame.bus_id, "error", format!("Virtual VN1630 TX error: {}", e));
+                        self.push_log(&frame.bus_id, "error", format!("CanX Virtual CAN TX error: {}", e));
                         return Err(e.to_string());
                     }
                 }
@@ -3796,7 +3796,7 @@ impl CanxEngine {
     pub fn inject_virtual_error(&self, hw_channel: u8, bus_id: &str) -> Result<(), String> {
         let logical_ch = self.resolve_virtual_logical_channel(bus_id, hw_channel);
         let mut err_frame = self
-            .virtual_vn1630
+            .virtual_can
             .inject_error_frame(hw_channel, bus_id, self.now_us())
             .map_err(|e| e.to_string())?;
         err_frame.channel = logical_ch;
@@ -4649,7 +4649,7 @@ impl CanxEngine {
         saved
     }
 
-    /// Export the latest test run snapshot of a Test Module to a CANoe-style HTML, JSON, or JUnit XML report.
+    /// Export the latest test run snapshot of a Test Module to an industrial-style HTML, JSON, or JUnit XML report.
     pub fn export_test_report(
         &self,
         node_id: &str,
@@ -4783,7 +4783,7 @@ impl CanxEngine {
                     "hardware",
                     "warn",
                     format!(
-                        "已加载 {} [{}]，但未检测到已连接的物理 Vector 硬件（当前仅内置 Virtual VN1630 可用）",
+                        "已加载 {} [{}]，但未检测到已连接的物理 Vector 硬件（当前仅内置 CanX Virtual CAN 可用）",
                         ver, dll
                     ),
                 );
@@ -4827,7 +4827,7 @@ impl CanxEngine {
 
     pub fn virtual_channel_stats(&self) -> Vec<ChannelRuntimeStats> {
         (1..=4)
-            .filter_map(|ch| self.virtual_vn1630.channel_stats(ch))
+            .filter_map(|ch| self.virtual_can.channel_stats(ch))
             .collect()
     }
 
@@ -4927,7 +4927,7 @@ impl McpBackend for CanxEngine {
         let cached_hw = self.last_hardware_scan.read().clone();
         let (hw_devices, hw_diag) = match cached_hw {
             Some(hw) => (hw.devices, Some(hw.vector_xl)),
-            None => (vec![self.virtual_vn1630.info()], None),
+            None => (vec![self.virtual_can.info()], None),
         };
         json!({
             "state": *self.state.read(),
@@ -7594,7 +7594,7 @@ with suite.group("Sequence"):
     }
 
     #[tokio::test]
-    async fn test_rich_canoe_report_capture_autosave_and_junit() {
+    async fn test_rich_html_report_capture_autosave_and_junit() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
         let sdk_dir = repo_root.join("python");
@@ -7632,8 +7632,8 @@ BO_ 256 BMS_Status: 8 BMS
                 "silent": false,
                 "self_ack": true,
                 "mapping": {
-                    "driver_kind": "virtual_vn1630",
-                    "device_serial": "VN1630-VIRT-0001",
+                    "driver_kind": "canx_virtual",
+                    "device_serial": "CANX-VIRT-0001",
                     "hardware_channel": 1,
                     "is_virtual": true
                 }
@@ -7647,7 +7647,7 @@ BO_ 256 BMS_Status: 8 BMS
             "connect_to_bus": "bus_pt",
             "config": {
                 "report_config": {
-                    "theme": "canoe_classic",
+                    "theme": "industrial_classic",
                     "language": "en",
                     "auto_capture_trace_on_fail": true,
                     "auto_capture_trace_count": 5,
@@ -7658,7 +7658,7 @@ BO_ 256 BMS_Status: 8 BMS
             },
             "script_code": r#"from canx_sdk import TestContext, TestSuite
 
-suite = TestSuite("Rich_CANoe_Suite")
+suite = TestSuite("Rich_Report_Suite")
 suite.report.add_engineer_info("Tester", "Bot")
 
 TINY_PNG = (
@@ -7767,8 +7767,8 @@ BO_ 0 NMT_Zero: 2 ECU
                     "silent": false,
                     "self_ack": false,
                     "mapping": {
-                        "driver_kind": "virtual_vn1630",
-                        "device_serial": "VN1630-VIRT-0001",
+                        "driver_kind": "canx_virtual",
+                        "device_serial": "CANX-VIRT-0001",
                         "hardware_channel": 1,
                         "is_virtual": true
                     }
@@ -7836,7 +7836,7 @@ BO_ 0 NMT_Zero: 2 ECU
         assert!(bus_off_entry.frame.is_error);
         assert_eq!(bus_off_entry.frame.direction, FrameDirection::Tx);
         assert_eq!(bus_off_entry.frame.channel, 2);
-        assert_eq!(bus_off_entry.frame.source, "VN1630-VIRT-0001:ch1:bus_off");
+        assert_eq!(bus_off_entry.frame.source, "CANX-VIRT-0001:ch1:bus_off");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -7882,8 +7882,8 @@ BO_ 256 BMS_Status: 8 BMS
                     "silent": false,
                     "self_ack": false,
                     "mapping": {
-                        "driver_kind": "virtual_vn1630",
-                        "device_serial": "VN1630-VIRT-0001",
+                        "driver_kind": "canx_virtual",
+                        "device_serial": "CANX-VIRT-0001",
                         "hardware_channel": 1,
                         "is_virtual": true
                     }
@@ -7926,7 +7926,7 @@ BO_ 256 BMS_Status: 8 BMS
         assert_eq!(page2.total, 3, "Expected original TX + self_ack RX + second TX");
         assert!(page2.entries.iter().any(|e| {
             e.frame.direction == FrameDirection::Rx
-                && e.frame.source == "VN1630-VIRT-0001:ch1->self_ack"
+                && e.frame.source == "CANX-VIRT-0001:ch1->self_ack"
                 && e.message_name.as_deref() == Some("BMS_Status")
         }));
         let scope2 = engine.query_scope(&["bus_live::BMS_Status.PackSOC".into()], None, None, 100);
@@ -9166,7 +9166,7 @@ ASAP2_VERSION 1 71
     }
 
     #[tokio::test]
-    async fn test_m4_rhai_ecu_node_virtual_vn1630_and_rt_status() {
+    async fn test_m4_rhai_ecu_node_canx_virtual_and_rt_status() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
         let sdk_dir = repo_root.join("python");
@@ -9260,7 +9260,7 @@ fn on_stop() {
         eng.start_measurement().await.unwrap();
         assert!(rt_ev_rx.try_recv().is_ok(), "start_measurement should emit rt_events");
 
-        // Wait for timer frames on VirtualVn1630
+        // Wait for timer frames on CanxVirtual
         for _ in 0..30 {
             if eng
                 .query_trace(&TraceQuery {
@@ -9291,7 +9291,7 @@ fn on_stop() {
         let virt_stats = eng.virtual_channel_stats();
         assert!(
             virt_stats.iter().any(|s| s.channel_index == 1 && s.tx_count >= 1),
-            "VirtualVn1630 CH1 must record TX from Rhai node"
+            "CanX Virtual CAN CH1 must record TX from Rhai node"
         );
 
         let status_json = eng.rt_get_status_json();
@@ -9454,7 +9454,7 @@ async def tc_rt_full(ctx: TestContext) -> None:
     ctx.expect_eq(list(resp), [0x50, 0x01], "ISO-TP response payload matches")
     await ctx.sysvar.set("PyRt::IsoTpOk", 1)
 
-    # 4. CANoe-style RT assertions -> write CheckTable blocks to Test Report
+    # 4. Structured RT assertions -> write CheckTable blocks to Test Report
     await ctx.assert_cycle_timing(c_mon, max_jitter_ms=50.0, max_violations=2, min_samples=3, message="Cycle 0x400 Timing")
     await ctx.assert_latency(l_mon, max_p99_ms=100.0, max_timeouts=0, min_samples=4, message="Trigger 0x500->0x501 RTT")
 
@@ -9765,6 +9765,178 @@ async def tc_rt_ghost(ctx: TestContext) -> None:
         assert!(bridge.validate_owner_bus("mcp", "bus_virt").is_ok());
 
         eng.rt_cleanup_owner("mcp");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_project_config_backward_compatibility() {
+        use canx_core::{HardwareKind, CANX_VIRTUAL_SERIAL};
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+        let sdk_dir = repo_root.join("python");
+        let tmp_dir = std::env::temp_dir().join(format!("canx_legacy_compat_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        std::fs::create_dir_all(tmp_dir.join("tests")).unwrap();
+        std::fs::write(
+            tmp_dir.join("tests/legacy.py"),
+            r#"from canx_sdk import TestContext, TestSuite
+
+suite = TestSuite("Legacy_Classic_Suite")
+
+@suite.testcase("TC_Legacy_Pass", id="tc_leg_1")
+async def tc_leg_1(ctx: TestContext):
+    ctx.pass_step("Legacy report step ok")
+"#,
+        )
+        .unwrap();
+        std::fs::write(tmp_dir.join("tests/legacy_compact.py"), "").unwrap();
+
+        // Write a legacy project.canx.yaml containing old virtual_vn1630 / VN1630-VIRT-0001 / canoe_classic / canoe_compact
+        let legacy_yaml = r#"
+name: Legacy_Project
+version: 0.1.0
+description: Legacy project backward compatibility test
+nodes:
+  - id: bus_pt
+    name: PT_CAN
+    position: { x: 200.0, y: 120.0 }
+    kind: can_bus
+    config:
+      enabled: true
+      mode: live
+      is_fd: true
+      bitrate: 500000
+      data_bitrate: 2000000
+      sample_point: 80.0
+      data_sample_point: 75.0
+      sjw: 1
+      termination_resistor: true
+      dbc_files: []
+  - id: ch_1
+    name: CAN_CH1
+    position: { x: 20.0, y: 120.0 }
+    kind: can_channel
+    config:
+      logical_channel: 1
+      enabled: true
+      silent: false
+      self_ack: true
+      mapping:
+        driver_kind: virtual_vn1630
+        device_serial: VN1630-VIRT-0001
+        hardware_channel: 1
+        is_virtual: true
+  - id: tm_legacy_classic
+    name: Legacy_Classic_Suite
+    position: { x: 400.0, y: 100.0 }
+    kind: automation_script
+    config:
+      script_path: tests/legacy.py
+      enabled: true
+      report_config:
+        theme: canoe_classic
+        language: en
+  - id: tm_legacy_compact
+    name: Legacy_Compact_Suite
+    position: { x: 400.0, y: 220.0 }
+    kind: automation_script
+    config:
+      script_path: tests/legacy_compact.py
+      enabled: true
+      report_config:
+        theme: canoe_compact
+        language: zh
+edges:
+  - id: e_ch1_bus
+    source: ch_1
+    target: bus_pt
+"#;
+        std::fs::write(tmp_dir.join("project.canx.yaml"), legacy_yaml).unwrap();
+
+        let eng = CanxEngine::new(tmp_dir.clone(), sdk_dir);
+        let proj = eng.project.read().clone();
+        assert_eq!(proj.name, "Legacy_Project");
+
+        // Verify channel mapping normalized to HardwareKind::CanxVirtual and CANX-VIRT-0001
+        let ch_node = proj.nodes.iter().find(|n| n.id == "ch_1").expect("ch_1 loaded");
+        match &ch_node.kind {
+            NodeKind::CanChannel(cfg) => {
+                assert_eq!(cfg.mapping.driver_kind, HardwareKind::CanxVirtual);
+                assert_eq!(cfg.mapping.device_serial, CANX_VIRTUAL_SERIAL);
+                assert!(cfg.mapping.is_virtual);
+                assert!(cfg.self_ack);
+            }
+            other => panic!("unexpected node kind: {:?}", other),
+        }
+
+        // Verify legacy report themes normalized cleanly
+        let classic_cfg = eng.get_report_config_for_node("tm_legacy_classic").unwrap();
+        assert_eq!(classic_cfg.theme, "industrial_classic");
+        let compact_cfg = eng.get_report_config_for_node("tm_legacy_compact").unwrap();
+        assert_eq!(compact_cfg.theme, "industrial_compact");
+
+        // Verify adding a channel via JSON API with legacy driver_kind/device_serial also normalizes
+        eng.add_topology_node(json!({
+            "id": "ch_2",
+            "kind": "can_channel",
+            "name": "CH2",
+            "connect_to_bus": "bus_pt",
+            "config": {
+                "logical_channel": 2,
+                "enabled": true,
+                "silent": false,
+                "self_ack": false,
+                "mapping": {
+                    "driver_kind": "virtual_vn1630",
+                    "device_serial": "VN1630-VIRT-0001",
+                    "hardware_channel": 2,
+                    "is_virtual": true
+                }
+            }
+        }))
+        .unwrap();
+        {
+            let p2 = eng.project.read();
+            let ch2 = p2.nodes.iter().find(|n| n.id == "ch_2").unwrap();
+            if let NodeKind::CanChannel(cfg2) = &ch2.kind {
+                assert_eq!(cfg2.mapping.driver_kind, HardwareKind::CanxVirtual);
+                assert_eq!(cfg2.mapping.device_serial, CANX_VIRTUAL_SERIAL);
+            } else {
+                panic!("ch_2 must be CanChannel");
+            }
+        }
+
+        // Verify measurement + TX/self-ack works seamlessly on normalized CanX Virtual CAN
+        eng.start_measurement().await.unwrap();
+        let mut f = CanFrame::new_data("bus_pt", 0x123, vec![0xAA, 0xBB], false, false, "legacy_test");
+        f.timestamp_us = eng.now_us();
+        eng.route_live_frame(f, None).await.unwrap();
+        let stats = eng.virtual_channel_stats();
+        let ch1_stats = stats.iter().find(|s| s.channel_index == 1).unwrap();
+        assert_eq!(ch1_stats.tx_count, 1);
+        assert_eq!(ch1_stats.rx_count, 1);
+
+        let page = eng.query_trace(&TraceQuery::default());
+        assert!(page.entries.iter().any(|e| e.frame.source == "CANX-VIRT-0001:ch1->self_ack"));
+
+        // Verify test suite runs and renders HTML report with --canx-* vars and zero --canoe-
+        let run_res = eng
+            .run_automation_script_with_options("tm_legacy_classic", None, Some(false))
+            .await
+            .expect("legacy suite executes");
+        assert!(run_res.passed);
+        let html_path = tmp_dir.join("legacy_report.html");
+        eng.export_test_report("tm_legacy_classic", "html", &html_path.to_string_lossy())
+            .unwrap();
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("class=\"layout theme-classic\""));
+        assert!(html.contains("--canx-navy"));
+        assert!(!html.contains("--canoe-"));
+        assert!(html.contains("TC_Legacy_Pass"));
+
+        eng.stop_measurement().await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -49,8 +49,8 @@ impl Default for VirtualChannelState {
     }
 }
 
-/// High-fidelity 4-channel software twin of Vector VN1630A for hardware-less testing.
-pub struct VirtualVn1630Driver {
+/// High-fidelity 4-channel virtual CAN/CAN-FD software driver for hardware-less testing.
+pub struct CanxVirtualDriver {
     serial: String,
     channels: RwLock<[VirtualChannelState; 4]>,
     fault_drop_rate_pct: RwLock<f32>,
@@ -58,7 +58,7 @@ pub struct VirtualVn1630Driver {
     rng_state: AtomicU64,
 }
 
-impl VirtualVn1630Driver {
+impl CanxVirtualDriver {
     pub fn new(serial: impl Into<String>) -> Self {
         Self {
             serial: serial.into(),
@@ -159,14 +159,14 @@ fn channel_to_idx(channel: u8) -> Result<usize, HalError> {
     }
 }
 
-impl CanDriver for VirtualVn1630Driver {
+impl CanDriver for CanxVirtualDriver {
     fn info(&self) -> DetectedDevice {
         DetectedDevice {
-            kind: HardwareKind::VirtualVn1630,
-            model: "Virtual VN1630 (Software Twin)".to_string(),
+            kind: HardwareKind::CanxVirtual,
+            model: "CanX Virtual CAN".to_string(),
             serial: self.serial.clone(),
             is_virtual: true,
-            driver_version: "CanX Virtual XL v1.0".to_string(),
+            driver_version: "CanX Virtual CAN v1.0".to_string(),
             channels: (1..=4)
                 .map(|ch| ChannelCapability {
                     channel_index: ch,
@@ -334,8 +334,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_virtual_vn1630_loopback_and_bus_off() {
-        let drv = VirtualVn1630Driver::new("VN1630-VIRT-TEST");
+    fn test_canx_virtual_loopback_and_bus_off() {
+        let drv = CanxVirtualDriver::new("CANX-VIRT-TEST");
         drv.start_channel(1).unwrap();
         drv.start_channel(2).unwrap();
         drv.set_loopback_partner(1, Some(2)).unwrap();
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn test_virtual_rx_queue_bounded_no_leak() {
-        let drv = VirtualVn1630Driver::new("VN1630-VIRT-BOUND");
+        let drv = CanxVirtualDriver::new("CANX-VIRT-BOUND");
         drv.start_channel(1).unwrap();
         drv.start_channel(2).unwrap();
         drv.set_loopback_partner(1, Some(2)).unwrap();
@@ -369,8 +369,8 @@ mod tests {
     }
 
     #[test]
-    fn test_virtual_vn1630_self_ack_and_silent_mode() {
-        let drv = VirtualVn1630Driver::new("VN1630-VIRT-MODE");
+    fn test_canx_virtual_self_ack_and_silent_mode() {
+        let drv = CanxVirtualDriver::new("CANX-VIRT-MODE");
         drv.start_channel(1).unwrap();
 
         let frame = CanFrame::new_data("bus_pt", 0x123, vec![0x11, 0x22], false, false, "ecu");
@@ -391,13 +391,13 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].direction, FrameDirection::Rx);
         assert_eq!(emitted[0].channel, 1);
-        assert_eq!(emitted[0].source, "VN1630-VIRT-MODE:ch1->self_ack");
+        assert_eq!(emitted[0].source, "CANX-VIRT-MODE:ch1->self_ack");
 
         let rx = drv.poll_rx(1).unwrap();
         assert_eq!(rx.len(), 1);
         assert_eq!(rx[0].id, 0x123);
         assert_eq!(rx[0].direction, FrameDirection::Rx);
-        assert_eq!(rx[0].source, "VN1630-VIRT-MODE:ch1->self_ack");
+        assert_eq!(rx[0].source, "CANX-VIRT-MODE:ch1->self_ack");
 
         let st1 = drv.channel_stats(1).unwrap();
         assert!(!st1.silent);
@@ -418,8 +418,8 @@ mod tests {
     }
 
     #[test]
-    fn test_virtual_vn1630_can20_blocks_fd_frames() {
-        let drv = VirtualVn1630Driver::new("VN1630-VIRT-CAN20");
+    fn test_canx_virtual_can20_blocks_fd_frames() {
+        let drv = CanxVirtualDriver::new("CANX-VIRT-CAN20");
         drv.configure_channel(
             1,
             ChannelBitTiming {
@@ -451,8 +451,8 @@ mod tests {
     }
 
     #[test]
-    fn test_virtual_vn1630_hw_timestamp_ns_preserve_and_populate() {
-        let drv = VirtualVn1630Driver::new("VN1630-VIRT-TS");
+    fn test_canx_virtual_hw_timestamp_ns_preserve_and_populate() {
+        let drv = CanxVirtualDriver::new("CANX-VIRT-TS");
         drv.start_channel(1).unwrap();
         drv.start_channel(2).unwrap();
         drv.set_channel_mode(1, false, true).unwrap();

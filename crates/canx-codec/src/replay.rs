@@ -20,7 +20,7 @@ pub struct LogRecording {
 }
 
 impl LogRecording {
-    /// Load either `.asc` (Vector CANoe ASCII log) or `.csv` log file.
+    /// Load either `.asc` (ASCII CAN/CAN-FD log) or `.csv` log file.
     pub fn load_file(path: impl AsRef<Path>, bus_id: &str) -> Result<Self, LogError> {
         let p = path.as_ref();
         let ext = p
@@ -43,7 +43,7 @@ impl LogRecording {
         })
     }
 
-    /// Export frames to Vector-compatible `.asc` format.
+    /// Export frames to standard ASCII `.asc` format.
     pub fn write_asc(path: impl AsRef<Path>, frames: &[CanFrame]) -> Result<(), LogError> {
         let file = File::create(path)?;
         let mut w = BufWriter::new(file);

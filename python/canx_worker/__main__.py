@@ -1,6 +1,6 @@
 """
 CanX Python Worker Host — runs isolated ECU simulation nodes, Custom Modules,
-and multi-case CANoe-style Automation Test Suites, communicating with the Rust
+and multi-case Automation Test Suites, communicating with the Rust
 Core Engine over local TCP JSON-Lines.
 
 Also supports `--discover <script_path>` for lightweight one-shot TestSuite tree

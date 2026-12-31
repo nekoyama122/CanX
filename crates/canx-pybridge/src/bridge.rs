@@ -33,7 +33,7 @@ pub enum TestNodeKind {
     Case,
 }
 
-/// Key-value metadata pair for CANoe-style Test Report tables.
+/// Key-value metadata pair for Test Report tables.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReportKeyValue {
     pub key: String,

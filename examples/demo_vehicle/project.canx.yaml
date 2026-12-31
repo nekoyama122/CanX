@@ -1,6 +1,6 @@
 name: Demo Vehicle Powertrain
 version: 0.1.0
-description: Demo CanX project showcasing Hardware-Agnostic CAN Channel Mapping (Virtual VN1630), Horizontal Bus Topology, Python ECU Nodes, Automation Script, Trace, Oscilloscope, and Isolated Replay Bus.
+description: Demo CanX project showcasing Hardware-Agnostic CAN Channel Mapping (CanX Virtual CAN), Horizontal Bus Topology, Python ECU Nodes, Automation Script, Trace, Oscilloscope, and Isolated Replay Bus.
 ide:
   preferred_ide: vscode
   custom_command: null
@@ -18,8 +18,8 @@ nodes:
     silent: false
     self_ack: false
     mapping:
-      driver_kind: virtual_vn1630
-      device_serial: VN1630-VIRT-0001
+      driver_kind: canx_virtual
+      device_serial: CANX-VIRT-0001
       hardware_channel: 1
       is_virtual: true
     virtual_loopback_to: null

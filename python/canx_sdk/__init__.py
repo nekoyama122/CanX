@@ -1,5 +1,5 @@
 """
-CanX Python SDK — Write CANoe-style ECU Network Nodes, Custom Modules, and
+CanX Python SDK — Write ECU Network Nodes, Custom Modules, and
 Multi-Case Automation Test Suites in pure Python.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 
-# --- Decorators (CAPL-inspired, modern async Python) ---
+# --- Event & Lifecycle Decorators (modern async Python) ---
 
 def on_start(fn: Callable[..., Any]) -> Callable[..., Any]:
     setattr(fn, "_canx_hook", ("on_start", {}))
@@ -680,7 +680,7 @@ class Context:
                     pass
 
 
-# --- CANoe-style Test Suite & TestContext API ---
+# --- Automation Test Suite & TestContext API ---
 
 class TestAssertionError(AssertionError):
     """Raised when a fatal test expectation or ctx.fail() fails."""
@@ -734,7 +734,7 @@ class SuiteReportRecorder:
 
 
 class ReportClient:
-    """Rich CANoe-style reporting client attached to `ctx.report`."""
+    """Rich structured test reporting client attached to `ctx.report`."""
 
     def __init__(self, ctx: "TestContext"):
         self._ctx = ctx
@@ -765,15 +765,15 @@ class ReportClient:
         self._emit_meta("title", value=str(title))
 
     def add_sut_info(self, key: str, value: Any) -> None:
-        """Add System Under Test (ECU) metadata row (like CAPL TestReportAddSUTInfo)."""
+        """Add System Under Test (ECU) metadata row to the report overview."""
         self._emit_meta("sut_info", key=str(key), value=str(value))
 
     def add_engineer_info(self, key: str, value: Any) -> None:
-        """Add Test Engineer metadata row (like CAPL TestReportAddEngineerInfo)."""
+        """Add Test Engineer metadata row to the report overview."""
         self._emit_meta("engineer_info", key=str(key), value=str(value))
 
     def add_setup_info(self, key: str, value: Any) -> None:
-        """Add Test Setup / Bench metadata row (like CAPL TestReportAddSetupInfo)."""
+        """Add Test Setup / Bench metadata row to the report overview."""
         self._emit_meta("setup_info", key=str(key), value=str(value))
 
     def add_external_ref(self, title: str, url: str, description: str = "", *, ident: Optional[str] = None) -> None:
@@ -797,7 +797,7 @@ class ReportClient:
         self._emit_meta("case_requirement", key=str(req_id), value=str(title), extra=url, case_scoped=True)
 
     def add_comment(self, text: str, *, ident: Optional[str] = None) -> None:
-        """Add a highlighted comment callout inside the current testcase (like CAPL TestCaseComment)."""
+        """Add a highlighted comment callout inside the current testcase."""
         self._emit_meta("case_comment", value=str(text), case_scoped=True)
         self._ctx._record_step(
             "info",
@@ -816,7 +816,7 @@ class ReportClient:
         status: Optional[str] = None,
         ident: Optional[str] = None,
     ) -> None:
-        """Embed a CANoe-style gridded data table (like CAPL TestInfoTable)."""
+        """Embed a gridded data table into the test report."""
         block = {
             "kind": "table",
             "title": str(title),
@@ -918,7 +918,7 @@ class ReportClient:
         mime_type: str = "image/png",
         ident: Optional[str] = None,
     ) -> None:
-        """Embed an image file path or raw PNG/JPEG bytes (like CAPL TestReportAddImage)."""
+        """Embed an image file path or raw PNG/JPEG bytes into the test report."""
         path_val: Optional[str] = None
         data_uri: Optional[str] = None
         if isinstance(path_or_bytes, (bytes, bytearray, memoryview)):
@@ -1010,7 +1010,7 @@ class ReportClient:
         self._ctx._record_step("info", str(title), ident=ident, block=block)
 
     def add_html(self, html: str, *, title: str = "", ident: Optional[str] = None) -> None:
-        """Embed a sanitized HTML fragment (like CAPL TestReportAddExtendedInfo)."""
+        """Embed a sanitized HTML fragment into the test report."""
         block = {
             "kind": "html",
             "title": str(title),
@@ -1293,7 +1293,7 @@ class TestContext(Context):
         fatal: bool = True,
         ident: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Verify CycleMonitor timing metrics, record a CANoe check table, and assert verdict."""
+        """Verify CycleMonitor timing metrics, record a verification check table, and assert verdict."""
         stats = await self.rt.monitor.cycle_stats(monitor_id)
         sample_count = int(stats.get("sample_count", 0))
         delta_count = int(stats.get("delta_count", 0))
@@ -1389,7 +1389,7 @@ class TestContext(Context):
         fatal: bool = True,
         ident: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Verify LatencyMonitor RTT metrics, record a CANoe check table, and assert verdict."""
+        """Verify LatencyMonitor RTT metrics, record a verification check table, and assert verdict."""
         stats = await self.rt.monitor.latency_stats(monitor_id)
         sample_count = int(stats.get("sample_count", 0))
         timeouts = int(stats.get("timeouts", 0))
@@ -1648,7 +1648,7 @@ class TestGroup:
 
 class TestSuite:
     """
-    CANoe-style Automation Test Suite defined in a single master Python test module.
+    Automation Test Suite defined in a single master Python test module.
 
     Example:
         suite = TestSuite("Powertrain_Test_Module")
